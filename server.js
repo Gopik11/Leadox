@@ -39,6 +39,17 @@ const TERRITORY_MANAGEMENT_ENABLED = territorySetting === "true";
 if (CURRENCY.trim().length === 0 || CURRENCY.length > 8) {
   throw new Error("CURRENCY_SYMBOL must contain between 1 and 8 characters");
 }
+const placeholderBootstrapPasswords = [];
+["ADMIN_PASSWORD", "SUPERADMIN_PASSWORD"].forEach(function (name) {
+  const value = (process.env[name] || "").trim();
+  if (/^replace-with-/i.test(value)) {
+    console.warn("[configuration] " + name + " is still set to a placeholder password.");
+    placeholderBootstrapPasswords.push(name);
+  }
+});
+if (placeholderBootstrapPasswords.length && process.env.NODE_ENV === "production") {
+  throw new Error("Replace placeholder bootstrap passwords before production startup");
+}
 const SESSION_HOURS = 12;
 const STAGES = ["New", "Contacted", "Qualified", "Proposal", "Negotiation", "Won", "Lost"];
 const OPEN_STAGES = ["New", "Contacted", "Qualified", "Proposal", "Negotiation"];

@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file=.env server.js",
     "dev": "node --env-file=.env server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "reset:bootstrap-passwords": "node --env-file=.env scripts/reset-bootstrap-passwords.js"
   },
   "engines": {
     "node": ">=20.6"

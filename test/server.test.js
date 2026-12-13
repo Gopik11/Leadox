@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const bcrypt = require("bcryptjs");
 const Database = require("better-sqlite3");
 const ExcelJS = require("exceljs");
 const http = require("node:http");
@@ -66,6 +67,22 @@ async function request(url, method, body, cookie) {
 
 async function json(response) {
   return response.json();
+}
+
+function runNode(args, env) {
+  return new Promise(function (resolve, reject) {
+    const proc = spawn(process.execPath, args, {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: Object.assign({}, process.env, env)
+    });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", function (chunk) { stdout += chunk; });
+    proc.stderr.on("data", function (chunk) { stderr += chunk; });
+    proc.once("error", reject);
+    proc.once("close", function (code) { resolve({ code: code, stdout: stdout, stderr: stderr }); });
+  });
 }
 
 async function waitReady(proc, url) {
@@ -538,7 +555,7 @@ test("disables territory routes while retaining direct target allocation", async
   }
 });
 
-test("rejects invalid discount configuration before startup", async function () {
+test("rejects invalid production configuration and placeholder bootstrap passwords", async function () {
   const port = await unusedPort();
   const proc = spawn(process.execPath, ["server.js"], {
     cwd: root,
@@ -571,6 +588,83 @@ test("rejects invalid discount configuration before startup", async function () 
   });
   const insecureResult = await once(insecureProc, "exit");
   assert.notEqual(insecureResult[0], 0);
+
+  const placeholderResult = await runNode(["server.js"], {
+    PORT: String(await unusedPort()),
+    DB_PATH: path.join(tempDir, "placeholder-passwords.db"),
+    NODE_ENV: "production",
+    COOKIE_SECURE: "true",
+    MAX_DISCOUNT: "0.15",
+    ADMIN_EMAIL: "admin@example.test",
+    ADMIN_PASSWORD: "replace-with-a-random-password-of-at-least-16-characters",
+    SUPERADMIN_EMAIL: "superadmin@example.test",
+    SUPERADMIN_PASSWORD: "replace-with-a-different-random-password-of-at-least-16-characters"
+  });
+  assert.notEqual(placeholderResult.code, 0);
+  assert.match(placeholderResult.stderr, /ADMIN_PASSWORD is still set to a placeholder/i);
+  assert.match(placeholderResult.stderr, /SUPERADMIN_PASSWORD is still set to a placeholder/i);
+  assert.match(placeholderResult.stderr, /Replace placeholder bootstrap passwords/i);
+});
+
+test("bootstrap password reset is dry-run by default, updates hashes atomically, and revokes sessions", async function () {
+  const resetDbPath = path.join(tempDir, "bootstrap-password-reset.db");
+  const oldAdminPassword = "old-admin-password-2026";
+  const oldSuperadminPassword = "old-superadmin-password-2026";
+  const nextAdminPassword = "new-admin-password-2026";
+  const nextSuperadminPassword = "new-superadmin-password-2026";
+  const initialAdminHash = bcrypt.hashSync(oldAdminPassword, 4);
+  const initialSuperadminHash = bcrypt.hashSync(oldSuperadminPassword, 4);
+  const setupDb = new Database(resetDbPath);
+  setupDb.exec(
+    "CREATE TABLE tenants (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL);" +
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, role TEXT NOT NULL, " +
+    "active INTEGER NOT NULL, tenant_id INTEGER, password_hash TEXT NOT NULL);" +
+    "CREATE TABLE sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL);"
+  );
+  setupDb.prepare("INSERT INTO tenants (id, slug, status) VALUES (1, 'default', 'active')").run();
+  setupDb.prepare("INSERT INTO users (id, email, role, active, tenant_id, password_hash) VALUES (?, ?, ?, 1, ?, ?)").run(
+    1, "admin@example.test", "admin", 1, initialAdminHash
+  );
+  setupDb.prepare("INSERT INTO users (id, email, role, active, tenant_id, password_hash) VALUES (?, ?, ?, 1, ?, ?)").run(
+    2, "superadmin@example.test", "superadmin", null, initialSuperadminHash
+  );
+  setupDb.prepare("INSERT INTO sessions (user_id) VALUES (?), (?)").run(1, 2);
+  setupDb.close();
+
+  const resetScript = path.join(root, "scripts", "reset-bootstrap-passwords.js");
+  const env = {
+    DB_PATH: resetDbPath,
+    ADMIN_EMAIL: "admin@example.test",
+    ADMIN_PASSWORD: nextAdminPassword,
+    SUPERADMIN_EMAIL: "superadmin@example.test",
+    SUPERADMIN_PASSWORD: nextSuperadminPassword
+  };
+  const dryRun = await runNode([resetScript], env);
+  assert.equal(dryRun.code, 0, dryRun.stderr);
+  assert.match(dryRun.stdout, /Dry run only/);
+  let verifyDb = new Database(resetDbPath, { readonly: true });
+  assert.equal(verifyDb.prepare("SELECT password_hash FROM users WHERE id = 1").get().password_hash, initialAdminHash);
+  assert.equal(verifyDb.prepare("SELECT COUNT(*) AS count FROM sessions").get().count, 2);
+  verifyDb.close();
+
+  const applied = await runNode([resetScript, "--apply"], env);
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.match(applied.stdout, /Updated mismatched password hashes/);
+  verifyDb = new Database(resetDbPath, { readonly: true });
+  assert.equal(bcrypt.compareSync(nextAdminPassword, verifyDb.prepare("SELECT password_hash FROM users WHERE id = 1").get().password_hash), true);
+  assert.equal(bcrypt.compareSync(nextSuperadminPassword, verifyDb.prepare("SELECT password_hash FROM users WHERE id = 2").get().password_hash), true);
+  assert.equal(verifyDb.prepare("SELECT COUNT(*) AS count FROM sessions").get().count, 0);
+  const adminHashAfterReset = verifyDb.prepare("SELECT password_hash FROM users WHERE id = 1").get().password_hash;
+  verifyDb.close();
+
+  const placeholderRun = await runNode([resetScript, "--apply"], Object.assign({}, env, {
+    ADMIN_PASSWORD: "replace-with-a-random-password-of-at-least-16-characters"
+  }));
+  assert.notEqual(placeholderRun.code, 0);
+  assert.match(placeholderRun.stderr, /still a placeholder/i);
+  verifyDb = new Database(resetDbPath, { readonly: true });
+  assert.equal(verifyDb.prepare("SELECT password_hash FROM users WHERE id = 1").get().password_hash, adminHashAfterReset);
+  verifyDb.close();
 });
 
 test("migrates an existing single-tenant database without orphaning business data or sessions", async function () {
