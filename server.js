@@ -71,6 +71,81 @@ db.exec([
   "  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),",
   "  created_at TEXT NOT NULL",
   ");",
+  "CREATE TABLE IF NOT EXISTS platform_audit_log (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  occurred_at TEXT NOT NULL,",
+  "  actor_id INTEGER,",
+  "  actor_email TEXT NOT NULL,",
+  "  actor_role TEXT NOT NULL DEFAULT 'superadmin' CHECK (actor_role IN ('superadmin','system')),",
+  "  tenant_id INTEGER NOT NULL,",
+  "  tenant_name TEXT NOT NULL,",
+  "  tenant_slug TEXT NOT NULL,",
+  "  action TEXT NOT NULL CHECK (action IN ('tenant_created','tenant_suspended','tenant_reactivated','feature_enabled','feature_disabled','subscription_created','subscription_changed')),",
+  "  feature_code TEXT,",
+  "  previous_override INTEGER CHECK (previous_override IN (0,1)),",
+  "  new_override INTEGER CHECK (new_override IN (0,1)),",
+  "  previous_enabled INTEGER CHECK (previous_enabled IN (0,1)),",
+  "  new_enabled INTEGER CHECK (new_enabled IN (0,1)),",
+  "  subscription_id INTEGER,",
+  "  subscription_before TEXT,",
+  "  subscription_after TEXT",
+  ");",
+  "CREATE TRIGGER IF NOT EXISTS platform_audit_no_update BEFORE UPDATE ON platform_audit_log",
+  "BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS platform_audit_no_delete BEFORE DELETE ON platform_audit_log",
+  "BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;",
+  "CREATE TABLE IF NOT EXISTS platform_activity (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  event_type TEXT NOT NULL,",
+  "  workspace_id INTEGER,",
+  "  workspace_slug TEXT,",
+  "  performed_by INTEGER,",
+  "  performed_by_role TEXT NOT NULL,",
+  "  description TEXT NOT NULL,",
+  "  metadata_json TEXT NOT NULL,",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_platform_activity_time ON platform_activity(created_at DESC, id DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_platform_activity_workspace ON platform_activity(workspace_id, created_at DESC, id DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_platform_activity_event ON platform_activity(event_type, created_at DESC, id DESC);",
+  "CREATE TABLE IF NOT EXISTS feature_flags (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  code TEXT NOT NULL UNIQUE,",
+  "  name TEXT NOT NULL,",
+  "  description TEXT NOT NULL,",
+  "  category TEXT NOT NULL,",
+  "  default_enabled INTEGER NOT NULL CHECK (default_enabled IN (0,1)),",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS tenant_features (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  workspace_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  feature_flag_id INTEGER NOT NULL REFERENCES feature_flags(id),",
+  "  enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),",
+  "  enabled_by INTEGER NOT NULL REFERENCES users(id),",
+  "  enabled_at TEXT NOT NULL,",
+  "  UNIQUE (workspace_id, feature_flag_id)",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_tenant_features_flag ON tenant_features(feature_flag_id, workspace_id);",
+  "CREATE TABLE IF NOT EXISTS plans (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  code TEXT NOT NULL UNIQUE,",
+  "  name TEXT NOT NULL,",
+  "  description TEXT NOT NULL,",
+  "  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS subscriptions (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  workspace_id INTEGER NOT NULL UNIQUE REFERENCES tenants(id),",
+  "  plan_id INTEGER NOT NULL REFERENCES plans(id),",
+  "  status TEXT NOT NULL CHECK (status IN ('trial','active','suspended','expired')),",
+  "  start_date TEXT NOT NULL,",
+  "  renewal_date TEXT CHECK (renewal_date IS NULL OR renewal_date >= start_date),",
+  "  created_at TEXT NOT NULL,",
+  "  updated_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_subscriptions_renewal ON subscriptions(renewal_date);",
   "CREATE TABLE IF NOT EXISTS territories (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
   "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
@@ -220,6 +295,30 @@ function tableSql(table) {
 }
 
 const migration = db.transaction(function () {
+  if (tableSql("platform_audit_log").indexOf("'subscription_created'") < 0) {
+    const auditColumns = tableColumns("platform_audit_log");
+    const oldColumn = function (column, fallback) { return auditColumns.indexOf(column) >= 0 ? column : fallback; };
+    db.exec([
+      "CREATE TABLE platform_audit_log_new (",
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor_id INTEGER,",
+      "  actor_email TEXT NOT NULL, actor_role TEXT NOT NULL DEFAULT 'superadmin' CHECK (actor_role IN ('superadmin','system')),",
+      "  tenant_id INTEGER NOT NULL, tenant_name TEXT NOT NULL, tenant_slug TEXT NOT NULL,",
+      "  action TEXT NOT NULL CHECK (action IN ('tenant_created','tenant_suspended','tenant_reactivated','feature_enabled','feature_disabled','subscription_created','subscription_changed')),",
+      "  feature_code TEXT, previous_override INTEGER CHECK (previous_override IN (0,1)),",
+      "  new_override INTEGER CHECK (new_override IN (0,1)), previous_enabled INTEGER CHECK (previous_enabled IN (0,1)),",
+      "  new_enabled INTEGER CHECK (new_enabled IN (0,1)),",
+      "  subscription_id INTEGER, subscription_before TEXT, subscription_after TEXT",
+      ");",
+      "INSERT INTO platform_audit_log_new (id, occurred_at, actor_id, actor_email, actor_role, tenant_id, tenant_name, tenant_slug, action, feature_code, previous_override, new_override, previous_enabled, new_enabled, subscription_id, subscription_before, subscription_after)",
+      "SELECT id, occurred_at, actor_id, actor_email, " + oldColumn("actor_role", "'superadmin'") + ", tenant_id, tenant_name, tenant_slug, action, " +
+        ["feature_code", "previous_override", "new_override", "previous_enabled", "new_enabled", "subscription_id", "subscription_before", "subscription_after"]
+          .map(function (column) { return oldColumn(column, "NULL"); }).join(", ") + " FROM platform_audit_log;",
+      "DROP TABLE platform_audit_log;",
+      "ALTER TABLE platform_audit_log_new RENAME TO platform_audit_log;",
+      "CREATE TRIGGER platform_audit_no_update BEFORE UPDATE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;",
+      "CREATE TRIGGER platform_audit_no_delete BEFORE DELETE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;"
+    ].join("\n"));
+  }
   let leadColumns = tableColumns("leads");
   addColumn("leads", leadColumns, "country", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "region", "TEXT NOT NULL DEFAULT ''");
@@ -326,6 +425,8 @@ migration();
 db.pragma("foreign_keys = ON");
 const foreignKeyErrors = db.pragma("foreign_key_check");
 if (foreignKeyErrors.length) throw new Error("Database migration left foreign-key violations");
+db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_feature ON platform_audit_log(tenant_id, feature_code, id DESC)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_subscription ON platform_audit_log(subscription_id, id DESC)");
 db.exec([
   "CREATE INDEX IF NOT EXISTS idx_users_manager ON users(manager_id);",
   "CREATE INDEX IF NOT EXISTS idx_users_territory ON users(territory_id);",
@@ -393,6 +494,101 @@ db.exec([
 ].join("\n"));
 
 function now() { return new Date().toISOString(); }
+
+const FEATURE_CATALOG = Object.freeze([
+  { code: "AI_COPILOT", name: "AI Copilot", description: "Future AI assistant capabilities.", category: "AI", defaultEnabled: 0 },
+  { code: "AI_INSIGHTS", name: "AI Insights", description: "Future AI-generated insights.", category: "AI", defaultEnabled: 0 },
+  { code: "FORECASTING", name: "Forecasting", description: "Revenue forecasting and weighted target projections.", category: "Sales", defaultEnabled: 1 },
+  { code: "WHATSAPP", name: "WhatsApp Integration", description: "Future WhatsApp integration.", category: "Integrations", defaultEnabled: 0 },
+  { code: "LINKEDIN_SYNC", name: "LinkedIn Integration", description: "Future LinkedIn integration.", category: "Integrations", defaultEnabled: 0 },
+  { code: "EMAIL_AUTOMATION", name: "Email Automation", description: "Future automated email capabilities.", category: "Integrations", defaultEnabled: 0 },
+  { code: "ADVANCED_ANALYTICS", name: "Advanced Analytics", description: "Future advanced analytics capabilities.", category: "Analytics", defaultEnabled: 0 },
+  { code: "API_ACCESS", name: "API Access", description: "Future external API access, not the existing application API.", category: "Platform", defaultEnabled: 0 }
+]);
+const PLAN_CATALOG = Object.freeze([
+  { code: "STARTER", name: "Starter", description: "Starter plan." },
+  { code: "PROFESSIONAL", name: "Professional", description: "Professional plan." },
+  { code: "ENTERPRISE", name: "Enterprise", description: "Enterprise plan." }
+]);
+const SUBSCRIPTION_STATUSES = ["trial", "active", "suspended", "expired"];
+db.transaction(function () {
+  const insert = db.prepare("INSERT OR IGNORE INTO feature_flags (code, name, description, category, default_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)");
+  const timestamp = now();
+  FEATURE_CATALOG.forEach(function (feature) {
+    insert.run(feature.code, feature.name, feature.description, feature.category, feature.defaultEnabled, timestamp);
+  });
+  const insertPlan = db.prepare("INSERT OR IGNORE INTO plans (code, name, description, is_active, created_at) VALUES (?, ?, ?, 1, ?)");
+  PLAN_CATALOG.forEach(function (plan) { insertPlan.run(plan.code, plan.name, plan.description, timestamp); });
+})();
+
+const PLATFORM_EVENTS = Object.freeze({
+  WORKSPACE_CREATED: { description: "Workspace created", status: "success", roles: ["superadmin"] },
+  WORKSPACE_SUSPENDED: { description: "Workspace suspended", status: "success", roles: ["superadmin"] },
+  WORKSPACE_REACTIVATED: { description: "Workspace reactivated", status: "success", roles: ["superadmin"] },
+  TENANT_ADMIN_CREATED: { description: "Tenant admin created", status: "success", roles: ["superadmin", "admin"] },
+  TENANT_ADMIN_LOGIN: { description: "Tenant admin logged in", status: "success", roles: ["admin"] },
+  FEATURE_ENABLED: { description: "Feature enabled", status: "success", roles: ["superadmin"],
+    metadata: { feature_code: FEATURE_CATALOG.map(function (feature) { return feature.code; }), previous_override: ["default", "enabled", "disabled"], new_override: ["default", "enabled", "disabled"] },
+    requiredMetadata: ["feature_code", "previous_override", "new_override"] },
+  FEATURE_DISABLED: { description: "Feature disabled", status: "success", roles: ["superadmin"],
+    metadata: { feature_code: FEATURE_CATALOG.map(function (feature) { return feature.code; }), previous_override: ["default", "enabled", "disabled"], new_override: ["default", "enabled", "disabled"] },
+    requiredMetadata: ["feature_code", "previous_override", "new_override"] },
+  SUBSCRIPTION_CREATED: { description: "Subscription created", status: "success", roles: ["superadmin", "system"],
+    metadata: { plan_code: PLAN_CATALOG.map(function (plan) { return plan.code; }), subscription_status: SUBSCRIPTION_STATUSES },
+    requiredMetadata: ["plan_code", "subscription_status"] },
+  SUBSCRIPTION_CHANGED: { description: "Subscription changed", status: "success", roles: ["superadmin"],
+    metadata: { plan_code: PLAN_CATALOG.map(function (plan) { return plan.code; }), subscription_status: SUBSCRIPTION_STATUSES },
+    requiredMetadata: ["plan_code", "subscription_status"] },
+  SUBSCRIPTION_RENEWED: { description: "Subscription renewed", status: "success", roles: ["superadmin"],
+    metadata: { plan_code: PLAN_CATALOG.map(function (plan) { return plan.code; }), subscription_status: SUBSCRIPTION_STATUSES },
+    requiredMetadata: ["plan_code", "subscription_status"] },
+  SUBSCRIPTION_SUSPENDED: { description: "Subscription suspended", status: "success", roles: ["superadmin"],
+    metadata: { plan_code: PLAN_CATALOG.map(function (plan) { return plan.code; }), subscription_status: SUBSCRIPTION_STATUSES },
+    requiredMetadata: ["plan_code", "subscription_status"] }
+});
+
+function publishPlatformActivity(eventType, actor, workspace, createdAt, metadata) {
+  const definition = Object.prototype.hasOwnProperty.call(PLATFORM_EVENTS, eventType) && PLATFORM_EVENTS[eventType];
+  const platformScope = definition && definition.scope === "platform";
+  const values = metadata === undefined ? {} : metadata;
+  const allowedMetadata = definition && definition.metadata ? definition.metadata : {};
+  if (!db.inTransaction || !definition || !actor || definition.roles.indexOf(actor.role) < 0 ||
+      ["superadmin", "admin", "manager", "sales", "system"].indexOf(actor.role) < 0 ||
+      (actor.role === "system" ? actor.id !== null : !Number.isSafeInteger(actor.id) || actor.id < 1) ||
+      (platformScope ? workspace !== null : !workspace || !Number.isSafeInteger(workspace.id) || workspace.id < 1 || typeof workspace.slug !== "string" || !workspace.slug) ||
+      (["admin", "manager", "sales"].indexOf(actor.role) >= 0 && (!workspace || actor.tenant_id !== workspace.id)) ||
+      ((actor.role === "superadmin" || actor.role === "system") && actor.tenant_id !== null) ||
+      ["success", "failure", "pending"].indexOf(definition.status) < 0 ||
+      !values || typeof values !== "object" || Array.isArray(values) ||
+      (definition.requiredMetadata || []).some(function (key) { return !Object.prototype.hasOwnProperty.call(values, key); }) ||
+      Object.keys(values).some(function (key) {
+        return key === "status" || !Object.prototype.hasOwnProperty.call(allowedMetadata, key) ||
+          ["string", "number", "boolean"].indexOf(typeof values[key]) < 0 ||
+          (typeof values[key] === "number" && !Number.isFinite(values[key])) ||
+          !Array.isArray(allowedMetadata[key]) || allowedMetadata[key].indexOf(values[key]) < 0;
+      })) {
+    throw new Error("Invalid platform activity context");
+  }
+  const metadataJson = JSON.stringify(Object.assign({}, values, { status: definition.status }));
+  try {
+    db.prepare(
+      "INSERT INTO platform_activity (event_type, workspace_id, workspace_slug, performed_by, performed_by_role, description, metadata_json, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(eventType, workspace ? workspace.id : null, workspace ? workspace.slug : null, actor.id, actor.role,
+      definition.description, metadataJson, createdAt);
+  } catch (error) {
+    throw new Error("Unable to record platform activity", { cause: error });
+  }
+}
+
+function featureEnabled(workspaceId, code) {
+  const row = db.prepare(
+    "SELECT COALESCE(tf.enabled, f.default_enabled) AS enabled FROM feature_flags f " +
+    "LEFT JOIN tenant_features tf ON tf.feature_flag_id = f.id AND tf.workspace_id = ? WHERE f.code = ?"
+  ).get(workspaceId, code);
+  if (!row) throw new Error("Unknown feature flag: " + code);
+  return Boolean(row.enabled);
+}
 
 class HttpError extends Error {
   constructor(status, message, extra) {
@@ -527,10 +723,15 @@ function parseCookies(req) {
 }
 function sha(t) { return crypto.createHash("sha256").update(t).digest("hex"); }
 
-function startSession(res, userId) {
+function startSession(res, user) {
   const token = crypto.randomBytes(32).toString("hex");
-  db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now());
-  db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000);
+  db.transaction(function () {
+    db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now());
+    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), user.id, Date.now() + SESSION_HOURS * 3600 * 1000);
+    if (user.role === "admin") {
+      publishPlatformActivity("TENANT_ADMIN_LOGIN", user, { id: user.tenant_id, slug: user.tenant_slug }, now());
+    }
+  })();
   res.setHeader("Set-Cookie", "sid=" + token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + (SESSION_HOURS * 3600) + (COOKIE_SECURE ? "; Secure" : ""));
 }
 
@@ -556,6 +757,9 @@ function auth(req, res, next) {
   }
   req.user = user;
   req.tokenHash = sha(token);
+  if (user.role !== "superadmin") {
+    res.setHeader("X-LeadOx-Forecasting", featureEnabled(user.tenant_id, "FORECASTING") ? "enabled" : "disabled");
+  }
   next();
 }
 function adminOnly(req, res, next) {
@@ -583,7 +787,8 @@ function sessionInfo(u) {
     config: {
       currency: CURRENCY,
       max_discount: MAX_DISCOUNT,
-      territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED
+      territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
+      features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING") }
     }
   };
 }
@@ -616,7 +821,7 @@ app.post("/api/login", loginLimiter, h(function (req, res) {
   const ok = bcrypt.compareSync(password, user ? user.password_hash : DUMMY_HASH);
   if (!user || !ok) throw new HttpError(401, "Wrong email or password");
   if (user.role !== "superadmin" && user.tenant_status !== "active") throw new HttpError(403, "This workspace is suspended");
-  startSession(res, user.id);
+  startSession(res, user);
   res.json(sessionInfo(user));
 }));
 
@@ -632,9 +837,304 @@ app.get("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) {
   res.json(db.prepare(
     "SELECT t.id, t.slug, t.name, t.status, t.created_at, " +
     "(SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id) AS user_count, " +
-    "(SELECT COUNT(*) FROM leads l WHERE l.tenant_id = t.id) AS lead_count " +
-    "FROM tenants t ORDER BY t.created_at, t.id"
+    "(SELECT COUNT(*) FROM leads l WHERE l.tenant_id = t.id) AS lead_count, " +
+    "s.id AS subscription_id, s.status AS subscription_status, s.renewal_date, p.name AS plan_name " +
+    "FROM tenants t LEFT JOIN subscriptions s ON s.workspace_id = t.id LEFT JOIN plans p ON p.id = s.plan_id " +
+    "ORDER BY t.created_at, t.id"
   ).all());
+}));
+
+app.get("/api/superadmin/audit-log", auth, superadminOnly, h(function (req, res) {
+  const page = positiveInt(req.query.page, 1, "Page", Math.floor(Number.MAX_SAFE_INTEGER / 100));
+  const pageSize = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const total = db.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count;
+  const items = db.prepare(
+    "SELECT id, occurred_at, actor_id, actor_email, actor_role, tenant_id, tenant_name, tenant_slug, action, " +
+    "feature_code, previous_override, new_override, previous_enabled, new_enabled " +
+    "FROM platform_audit_log ORDER BY id DESC LIMIT ? OFFSET ?"
+  ).all(pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) });
+}));
+
+app.get("/api/superadmin/activity", auth, superadminOnly, h(function (req, res) {
+  const page = positiveInt(req.query.page, 1, "Page", Math.floor(Number.MAX_SAFE_INTEGER / 100));
+  const pageSize = positiveInt(req.query.page_size, 10, "Page size", 100);
+  const from = dateOrNull(req.query.from);
+  const to = dateOrNull(req.query.to);
+  if (from && to && from > to) throw new HttpError(400, "From date must not be after to date");
+  const workspaceId = req.query.workspace_id === undefined || req.query.workspace_id === ""
+    ? null : positiveInt(req.query.workspace_id, null, "Workspace", Number.MAX_SAFE_INTEGER);
+  const eventType = req.query.event_type === undefined ? "" : req.query.event_type;
+  if (typeof eventType !== "string" || (eventType && !/^[A-Z][A-Z0-9_]{0,79}$/.test(eventType))) {
+    throw new HttpError(400, "Event type must contain uppercase letters, digits, or underscores");
+  }
+  const conditions = [];
+  const params = [];
+  if (from) { conditions.push("a.created_at >= ?"); params.push(from + "T00:00:00.000Z"); }
+  if (to) { conditions.push("a.created_at <= ?"); params.push(to + "T23:59:59.999Z"); }
+  if (workspaceId !== null) { conditions.push("a.workspace_id = ?"); params.push(workspaceId); }
+  if (eventType) { conditions.push("a.event_type = ?"); params.push(eventType); }
+  const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
+  const total = db.prepare("SELECT COUNT(*) AS count FROM platform_activity a" + where).get(...params).count;
+  const items = db.prepare(
+    "SELECT a.id, a.event_type, a.workspace_id, a.workspace_slug, t.name AS workspace_name, " +
+    "a.performed_by, a.performed_by_role, a.description, a.metadata_json, a.created_at " +
+    "FROM platform_activity a LEFT JOIN tenants t ON t.id = a.workspace_id" + where +
+    " ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?"
+  ).all(...params, pageSize, (page - 1) * pageSize).map(function (item) {
+    const metadata = JSON.parse(item.metadata_json);
+    return Object.assign(item, { status: metadata.status, feature_code: metadata.feature_code || null });
+  });
+  res.json({ items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) });
+}));
+
+function logPlatformAction(actor, tenant, action, occurredAt, feature, subscription) {
+  try {
+    db.prepare(
+      "INSERT INTO platform_audit_log (occurred_at, actor_id, actor_email, actor_role, tenant_id, tenant_name, tenant_slug, action, " +
+      "feature_code, previous_override, new_override, previous_enabled, new_enabled, subscription_id, subscription_before, subscription_after) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(occurredAt, actor.id, actor.email, actor.role, tenant.id, tenant.name, tenant.slug, action,
+      feature ? feature.code : null, feature ? feature.previousOverride : null, feature ? feature.newOverride : null,
+      feature ? feature.previousEnabled : null, feature ? feature.newEnabled : null,
+      subscription ? subscription.id : null, subscription && subscription.before ? JSON.stringify(subscription.before) : null,
+      subscription ? JSON.stringify(subscription.after) : null);
+  } catch (error) {
+    throw new Error("Unable to record platform audit event", { cause: error });
+  }
+}
+
+function subscriptionById(id) {
+  return db.prepare(
+    "SELECT s.id, s.workspace_id, t.name AS workspace_name, t.slug AS workspace_slug, " +
+    "s.plan_id, p.code AS plan_code, p.name AS plan_name, s.status, s.start_date, s.renewal_date, s.created_at, s.updated_at " +
+    "FROM subscriptions s JOIN tenants t ON t.id = s.workspace_id JOIN plans p ON p.id = s.plan_id WHERE s.id = ?"
+  ).get(id);
+}
+
+function subscriptionSnapshot(subscription) {
+  return { plan_id: subscription.plan_id, plan_code: subscription.plan_code, status: subscription.status,
+    start_date: subscription.start_date, renewal_date: subscription.renewal_date };
+}
+
+function createSubscription(tenant, actor, timestamp) {
+  if (!db.inTransaction || !actor || ["superadmin", "system"].indexOf(actor.role) < 0 || actor.tenant_id !== null) {
+    throw new Error("Subscription creation requires a platform transaction");
+  }
+  const plan = db.prepare("SELECT id FROM plans WHERE code = 'PROFESSIONAL' AND is_active = 1").get();
+  if (!plan) throw new Error("The active Professional plan is required to create subscriptions");
+  const result = db.prepare(
+    "INSERT INTO subscriptions (workspace_id, plan_id, status, start_date, renewal_date, created_at, updated_at) VALUES (?, ?, 'active', ?, NULL, ?, ?)"
+  ).run(tenant.id, plan.id, timestamp.slice(0, 10), timestamp, timestamp);
+  const subscription = subscriptionById(Number(result.lastInsertRowid));
+  logPlatformAction(actor, tenant, "subscription_created", timestamp, null,
+    { id: subscription.id, before: null, after: subscriptionSnapshot(subscription) });
+  publishPlatformActivity("SUBSCRIPTION_CREATED", actor, tenant, timestamp,
+    { plan_code: subscription.plan_code, subscription_status: subscription.status });
+  return subscription;
+}
+
+db.transaction(function () {
+  const missing = db.prepare(
+    "SELECT t.id, t.name, t.slug FROM tenants t LEFT JOIN subscriptions s ON s.workspace_id = t.id WHERE s.id IS NULL ORDER BY t.id"
+  ).all();
+  const actor = { id: null, email: "System", role: "system", tenant_id: null };
+  missing.forEach(function (tenant) { createSubscription(tenant, actor, now()); });
+})();
+
+function updateSubscription(id, actor, body) {
+  if (!actor || actor.role !== "superadmin" || actor.tenant_id !== null) throw new Error("Subscription updates require a Superadmin");
+  const fields = ["plan_id", "status", "start_date", "renewal_date"];
+  const keys = Object.keys(body);
+  if (!keys.length || keys.some(function (key) { return fields.indexOf(key) < 0; })) throw new HttpError(400, "Provide valid subscription fields");
+  return db.transaction(function () {
+    const current = subscriptionById(id);
+    if (!current) throw new HttpError(404, "Subscription not found");
+    const planId = Object.prototype.hasOwnProperty.call(body, "plan_id") ? body.plan_id : current.plan_id;
+    if (!Number.isSafeInteger(planId) || planId < 1) throw new HttpError(400, "Plan must be a valid ID");
+    const plan = db.prepare("SELECT id, code FROM plans WHERE id = ? AND is_active = 1").get(planId);
+    if (!plan || !PLAN_CATALOG.some(function (item) { return item.code === plan.code; })) throw new HttpError(400, "Plan must be an active registered plan");
+    const status = Object.prototype.hasOwnProperty.call(body, "status") ? body.status : current.status;
+    if (SUBSCRIPTION_STATUSES.indexOf(status) < 0) throw new HttpError(400, "Invalid subscription status");
+    const startDate = Object.prototype.hasOwnProperty.call(body, "start_date") ? dateOrNull(body.start_date) : current.start_date;
+    const renewalDate = Object.prototype.hasOwnProperty.call(body, "renewal_date") && body.renewal_date !== null
+      ? dateOrNull(body.renewal_date) : Object.prototype.hasOwnProperty.call(body, "renewal_date") ? null : current.renewal_date;
+    if (!startDate) throw new HttpError(400, "Start date is required");
+    if (renewalDate && renewalDate < startDate) throw new HttpError(400, "Renewal date must not precede start date");
+    if (planId === current.plan_id && status === current.status && startDate === current.start_date && renewalDate === current.renewal_date) {
+      return { updated: false, subscription: current };
+    }
+    const timestamp = now();
+    db.prepare("UPDATE subscriptions SET plan_id = ?, status = ?, start_date = ?, renewal_date = ?, updated_at = ? WHERE id = ?")
+      .run(planId, status, startDate, renewalDate, timestamp, id);
+    const updated = subscriptionById(id);
+    const tenant = { id: current.workspace_id, name: current.workspace_name, slug: current.workspace_slug };
+    logPlatformAction(actor, tenant, "subscription_changed", timestamp, null,
+      { id: id, before: subscriptionSnapshot(current), after: subscriptionSnapshot(updated) });
+    const metadata = { plan_code: updated.plan_code, subscription_status: updated.status };
+    publishPlatformActivity("SUBSCRIPTION_CHANGED", actor, tenant, timestamp, metadata);
+    if (current.renewal_date && renewalDate && renewalDate > current.renewal_date) {
+      publishPlatformActivity("SUBSCRIPTION_RENEWED", actor, tenant, timestamp, metadata);
+    }
+    if (status === "suspended" && current.status !== "suspended") {
+      publishPlatformActivity("SUBSCRIPTION_SUSPENDED", actor, tenant, timestamp, metadata);
+    }
+    return { updated: true, subscription: updated };
+  })();
+}
+
+app.get("/api/superadmin/plans", auth, superadminOnly, h(function (req, res) {
+  res.json(db.prepare("SELECT id, code, name, description, is_active, created_at FROM plans ORDER BY id").all()
+    .map(function (plan) { plan.is_active = Boolean(plan.is_active); return plan; }));
+}));
+
+app.get("/api/superadmin/subscriptions", auth, superadminOnly, h(function (req, res) {
+  const page = positiveInt(req.query.page, 1, "Page", Math.floor(Number.MAX_SAFE_INTEGER / 100));
+  const pageSize = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const today = now().slice(0, 10);
+  const end = new Date(Date.parse(today + "T00:00:00.000Z") + 30 * 86400000).toISOString().slice(0, 10);
+  const summary = db.prepare(
+    "SELECT COUNT(*) AS total, COALESCE(SUM(status = 'trial'), 0) AS trial, COALESCE(SUM(status = 'active'), 0) AS active, " +
+    "COALESCE(SUM(status = 'suspended'), 0) AS suspended, COALESCE(SUM(status = 'expired'), 0) AS expired, " +
+    "COALESCE(SUM(renewal_date >= ? AND renewal_date <= ?), 0) AS upcoming_renewals FROM subscriptions"
+  ).get(today, end);
+  const items = db.prepare(
+    "SELECT s.id, s.workspace_id, t.name AS workspace_name, t.slug AS workspace_slug, s.plan_id, p.code AS plan_code, " +
+    "p.name AS plan_name, s.status, s.start_date, s.renewal_date, s.created_at, s.updated_at " +
+    "FROM subscriptions s JOIN tenants t ON t.id = s.workspace_id JOIN plans p ON p.id = s.plan_id ORDER BY s.id LIMIT ? OFFSET ?"
+  ).all(pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: summary.total, page: page, page_size: pageSize, pages: Math.ceil(summary.total / pageSize),
+    summary: summary, renewal_window: { from: today, to: end } });
+}));
+
+app.get("/api/superadmin/subscriptions/:id", auth, superadminOnly, h(function (req, res) {
+  const subscription = subscriptionById(idParam(req));
+  if (!subscription) throw new HttpError(404, "Subscription not found");
+  const page = positiveInt(req.query.history_page, 1, "History page", Math.floor(Number.MAX_SAFE_INTEGER / 100));
+  const pageSize = positiveInt(req.query.history_page_size, 10, "History page size", 100);
+  const total = db.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE subscription_id = ?").get(subscription.id).count;
+  const items = db.prepare(
+    "SELECT id, occurred_at, actor_id, actor_email, actor_role, action, subscription_before, subscription_after " +
+    "FROM platform_audit_log WHERE subscription_id = ? ORDER BY id DESC LIMIT ? OFFSET ?"
+  ).all(subscription.id, pageSize, (page - 1) * pageSize).map(function (item) {
+    item.before = item.subscription_before === null ? null : JSON.parse(item.subscription_before);
+    item.after = JSON.parse(item.subscription_after);
+    delete item.subscription_before; delete item.subscription_after;
+    return item;
+  });
+  res.json({ subscription: subscription, history: { items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) } });
+}));
+
+app.patch("/api/superadmin/subscriptions/:id", auth, superadminOnly, h(function (req, res) {
+  res.json(updateSubscription(idParam(req), req.user, bodyObject(req)));
+}));
+
+function workspaceForFeatureManagement(id) {
+  const tenant = db.prepare("SELECT id, name, slug, status FROM tenants WHERE id = ?").get(id);
+  if (!tenant) throw new HttpError(404, "Workspace not found");
+  return tenant;
+}
+
+function listTenantFeatures(tenant, page, pageSize) {
+  const features = db.prepare(
+    "SELECT f.id, f.code, f.name, f.description, f.category, f.default_enabled, " +
+    "tf.enabled AS override_enabled, COALESCE(tf.enabled, f.default_enabled) AS enabled, " +
+    "tf.enabled_by, tf.enabled_at FROM feature_flags f " +
+    "LEFT JOIN tenant_features tf ON tf.feature_flag_id = f.id AND tf.workspace_id = ? ORDER BY f.name, f.id"
+  ).all(tenant.id).map(function (item) {
+    item.default_enabled = Boolean(item.default_enabled);
+    item.enabled = Boolean(item.enabled);
+    item.override_enabled = item.override_enabled === null ? null : Boolean(item.override_enabled);
+    item.source = item.override_enabled === null ? "default" : "override";
+    return item;
+  });
+  const total = db.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE tenant_id = ? AND feature_code IS NOT NULL").get(tenant.id).count;
+  const items = db.prepare(
+    "SELECT id, occurred_at, actor_id, actor_email, action, feature_code, previous_override, new_override, previous_enabled, new_enabled " +
+    "FROM platform_audit_log WHERE tenant_id = ? AND feature_code IS NOT NULL ORDER BY id DESC LIMIT ? OFFSET ?"
+  ).all(tenant.id, pageSize, (page - 1) * pageSize);
+  return { workspace: tenant, features: features, history: { items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) } };
+}
+
+function overrideLabel(value) {
+  return value === null ? "default" : value ? "enabled" : "disabled";
+}
+
+function updateTenantFeatures(tenant, actor, changes) {
+  if (!actor || actor.role !== "superadmin" || actor.tenant_id !== null) {
+    throw new Error("Feature updates require a Superadmin");
+  }
+  if (!Array.isArray(changes) || changes.length === 0 || changes.length > 100) {
+    throw new HttpError(400, "Provide between 1 and 100 feature changes");
+  }
+  const seen = new Set();
+  const prepared = changes.map(function (change) {
+    if (!change || typeof change !== "object" || Array.isArray(change) ||
+        typeof change.code !== "string" || !Object.prototype.hasOwnProperty.call(change, "enabled") ||
+        (change.enabled !== null && typeof change.enabled !== "boolean")) {
+      throw new HttpError(400, "Each change requires a feature code and boolean or null enabled value");
+    }
+    if (seen.has(change.code)) throw new HttpError(400, "Feature codes must be unique in a bulk update");
+    seen.add(change.code);
+    if (!FEATURE_CATALOG.some(function (feature) { return feature.code === change.code; })) {
+      throw new HttpError(400, "Unknown feature code");
+    }
+    const feature = db.prepare("SELECT id, code, default_enabled FROM feature_flags WHERE code = ?").get(change.code);
+    if (!feature) throw new Error("Registered feature flag is missing: " + change.code);
+    return { feature: feature, enabled: change.enabled === null ? null : Number(change.enabled) };
+  });
+  return db.transaction(function () {
+    let updated = 0;
+    prepared.forEach(function (change) {
+      const current = db.prepare("SELECT enabled FROM tenant_features WHERE workspace_id = ? AND feature_flag_id = ?").get(tenant.id, change.feature.id);
+      const previousOverride = current ? current.enabled : null;
+      if (previousOverride === change.enabled) return;
+      const previousEnabled = previousOverride === null ? change.feature.default_enabled : previousOverride;
+      const newEnabled = change.enabled === null ? change.feature.default_enabled : change.enabled;
+      const timestamp = now();
+      if (change.enabled === null) {
+        db.prepare("DELETE FROM tenant_features WHERE workspace_id = ? AND feature_flag_id = ?").run(tenant.id, change.feature.id);
+      } else {
+        db.prepare(
+          "INSERT INTO tenant_features (workspace_id, feature_flag_id, enabled, enabled_by, enabled_at) VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(workspace_id, feature_flag_id) DO UPDATE SET enabled = excluded.enabled, enabled_by = excluded.enabled_by, enabled_at = excluded.enabled_at"
+        ).run(tenant.id, change.feature.id, change.enabled, actor.id, timestamp);
+      }
+      logPlatformAction(actor, tenant, newEnabled ? "feature_enabled" : "feature_disabled", timestamp, {
+        code: change.feature.code, previousOverride: previousOverride, newOverride: change.enabled,
+        previousEnabled: previousEnabled, newEnabled: newEnabled
+      });
+      publishPlatformActivity(newEnabled ? "FEATURE_ENABLED" : "FEATURE_DISABLED", actor, tenant, timestamp, {
+        feature_code: change.feature.code, previous_override: overrideLabel(previousOverride), new_override: overrideLabel(change.enabled)
+      });
+      updated++;
+    });
+    return updated;
+  })();
+}
+
+app.get("/api/superadmin/features", auth, superadminOnly, h(function (req, res) {
+  const rows = db.prepare(
+    "SELECT f.id, f.code, f.name, f.description, f.category, f.default_enabled, f.created_at, " +
+    "(SELECT COUNT(*) FROM tenants t LEFT JOIN tenant_features tf ON tf.workspace_id = t.id AND tf.feature_flag_id = f.id " +
+    "WHERE COALESCE(tf.enabled, f.default_enabled) = 1) AS enabled_tenants, " +
+    "(SELECT COUNT(*) FROM tenants t LEFT JOIN tenant_features tf ON tf.workspace_id = t.id AND tf.feature_flag_id = f.id " +
+    "WHERE COALESCE(tf.enabled, f.default_enabled) = 0) AS disabled_tenants FROM feature_flags f ORDER BY f.name, f.id"
+  ).all().map(function (item) { item.default_enabled = Boolean(item.default_enabled); return item; });
+  res.json(rows);
+}));
+
+app.get("/api/superadmin/tenants/:id/features", auth, superadminOnly, h(function (req, res) {
+  const tenant = workspaceForFeatureManagement(idParam(req));
+  const page = positiveInt(req.query.history_page, 1, "History page", Math.floor(Number.MAX_SAFE_INTEGER / 100));
+  const pageSize = positiveInt(req.query.history_page_size, 10, "History page size", 100);
+  res.json(listTenantFeatures(tenant, page, pageSize));
+}));
+
+app.patch("/api/superadmin/tenants/:id/features", auth, superadminOnly, h(function (req, res) {
+  const tenant = workspaceForFeatureManagement(idParam(req));
+  const updated = updateTenantFeatures(tenant, req.user, bodyObject(req).features);
+  res.json({ updated: updated });
 }));
 
 app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) {
@@ -650,15 +1150,21 @@ app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) 
   if (!/^[^@\s]+@[^@\s]+$/.test(adminEmail)) throw new HttpError(400, "Enter a valid tenant admin email");
   const temporaryPassword = crypto.randomBytes(24).toString("hex");
   const created = db.transaction(function () {
+    const timestamp = now();
     const tenantInfo = db.prepare(
       "INSERT INTO tenants (slug, name, status, created_at) VALUES (?, ?, 'active', ?)"
-    ).run(slug, name, now());
+    ).run(slug, name, timestamp);
     const tenantId = Number(tenantInfo.lastInsertRowid);
     db.prepare(
       "INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, must_change_password) " +
       "VALUES (?, ?, ?, 'admin', 1, ?, ?, 1)"
-    ).run(adminName, adminEmail, bcrypt.hashSync(temporaryPassword, 12), now(), tenantId);
-    return db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(tenantId);
+    ).run(adminName, adminEmail, bcrypt.hashSync(temporaryPassword, 12), timestamp, tenantId);
+    const tenant = db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(tenantId);
+    logPlatformAction(req.user, tenant, "tenant_created", timestamp);
+    publishPlatformActivity("WORKSPACE_CREATED", req.user, tenant, timestamp);
+    publishPlatformActivity("TENANT_ADMIN_CREATED", req.user, tenant, timestamp);
+    createSubscription(tenant, req.user, timestamp);
+    return tenant;
   })();
   res.status(201).json({ tenant: created, admin_email: adminEmail, temporary_password: temporaryPassword });
 }));
@@ -669,9 +1175,19 @@ app.patch("/api/superadmin/tenants/:id", auth, superadminOnly, h(function (req, 
   if (body.status !== "active" && body.status !== "suspended") {
     throw new HttpError(400, "Status must be active or suspended");
   }
-  const result = db.prepare("UPDATE tenants SET status = ? WHERE id = ?").run(body.status, id);
-  if (!result.changes) throw new HttpError(404, "Workspace not found");
-  res.json(db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(id));
+  const tenant = db.transaction(function () {
+    const current = db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(id);
+    if (!current) throw new HttpError(404, "Workspace not found");
+    if (current.status !== body.status) {
+      db.prepare("UPDATE tenants SET status = ? WHERE id = ?").run(body.status, id);
+      const timestamp = now();
+      logPlatformAction(req.user, current, body.status === "suspended" ? "tenant_suspended" : "tenant_reactivated", timestamp);
+      publishPlatformActivity(body.status === "suspended" ? "WORKSPACE_SUSPENDED" : "WORKSPACE_REACTIVATED", req.user, current, timestamp);
+      current.status = body.status;
+    }
+    return current;
+  })();
+  res.json(tenant);
 }));
 
 app.post("/api/password", auth, h(function (req, res) {
@@ -730,8 +1246,15 @@ app.post("/api/users", auth, adminOnly, h(function (req, res) {
   const territoryId = territoryIdFor(role, b.territory_id, undefined, req.user.tenant_id);
   const targetWeight = targetWeightFor(b.target_weight === undefined ? 1 : b.target_weight);
   const teamTargetWeight = targetWeightFor(b.team_target_weight === undefined ? 1 : b.team_target_weight);
-  const info = db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, manager_id, territory_id, target_weight, team_target_weight) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)")
-    .run(name, email, bcrypt.hashSync(password, 12), role, now(), req.user.tenant_id, managerId, territoryId, targetWeight, teamTargetWeight);
+  const info = db.transaction(function () {
+    const timestamp = now();
+    const result = db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, manager_id, territory_id, target_weight, team_target_weight) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)")
+      .run(name, email, bcrypt.hashSync(password, 12), role, timestamp, req.user.tenant_id, managerId, territoryId, targetWeight, teamTargetWeight);
+    if (role === "admin") {
+      publishPlatformActivity("TENANT_ADMIN_CREATED", req.user, { id: req.user.tenant_id, slug: req.user.tenant_slug }, timestamp);
+    }
+    return result;
+  })();
   res.status(201).json(db.prepare(
     "SELECT u.id, u.name, u.email, u.role, u.active, u.created_at, u.manager_id, m.name AS manager_name, " +
     "u.territory_id, t.name AS territory_name, u.target_weight, u.team_target_weight " +
@@ -1786,12 +2309,13 @@ function targetReport(user, year) {
     "FROM leads l JOIN lead_lines ll ON ll.lead_id = l.id " +
     "WHERE l.stage = 'Won' AND l.closed_at >= ? AND l.closed_at < ?" + scopeSql + " GROUP BY month"
   ).all(yearStart, yearEnd, ...scope.params);
-  const forecastRows = db.prepare(
+  const forecastingEnabled = featureEnabled(user.tenant_id, "FORECASTING");
+  const forecastRows = forecastingEnabled ? db.prepare(
     "SELECT CAST(substr(l.expected_close_date, 6, 2) AS INTEGER) AS month, l.stage, " +
     "SUM(ll.qty * ll.unit_price) AS value FROM leads l JOIN lead_lines ll ON ll.lead_id = l.id " +
     "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date >= ? AND l.expected_close_date < ?" +
     scopeSql + " GROUP BY month, l.stage"
-  ).all(yearStart, yearEnd, ...scope.params);
+  ).all(yearStart, yearEnd, ...scope.params) : [];
   const actuals = Array(12).fill(0);
   const forecasts = Array(12).fill(0);
   actualRows.forEach(function (row) { actuals[row.month - 1] = row.value || 0; });
@@ -1808,7 +2332,7 @@ function targetReport(user, year) {
       weight: plan.weights[index],
       target: monthTarget,
       actual: actuals[index],
-      weighted_forecast: forecasts[index],
+      weighted_forecast: forecastingEnabled ? forecasts[index] : null,
       variance: actuals[index] - monthTarget,
       attainment: monthTarget > 0 ? actuals[index] / monthTarget * 100 : null
     };
@@ -1823,7 +2347,7 @@ function targetReport(user, year) {
     totals: {
       target: target,
       actual: actuals.reduce(function (sum, value) { return sum + value; }, 0),
-      weighted_forecast: forecasts.reduce(function (sum, value) { return sum + value; }, 0)
+      weighted_forecast: forecastingEnabled ? forecasts.reduce(function (sum, value) { return sum + value; }, 0) : null
     }
   };
   if (user.role === "admin") {
@@ -1977,6 +2501,9 @@ app.get("/api/leads", auth, h(function (req, res) { res.json(listLeads(req.user,
 
 app.get("/api/overview", auth, h(function (req, res) { res.json(overview(req.user)); }));
 app.get("/api/forecast", auth, h(function (req, res) {
+  if (!featureEnabled(req.user.tenant_id, "FORECASTING")) {
+    throw new HttpError(403, "Forecasting is not enabled for this workspace", { code: "FEATURE_DISABLED", feature: "FORECASTING" });
+  }
   const period = req.query.period === undefined ? "month" : req.query.period;
   res.json(revenueForecast(req.user, period));
 }));

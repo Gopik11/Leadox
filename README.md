@@ -16,6 +16,158 @@
 
 The default workspace admin manages sales users and business data in the default tenant. The Superadmin signs in through the same local URL but manages tenants only; it cannot access tenant leads or other business records. Create tenant workspaces from the Superadmin screen. Each new tenant receives a generated temporary admin password that is shown once and must be changed before accessing workspace data.
 
+The Superadmin workspace overview shows total, active and suspended workspaces, and total tenant users (including inactive users). The workspace table displays tenant metadata and counts, with suspend/reactivate controls. It does not expose tenant business records.
+
+The Superadmin can open the platform audit log on the workspace overview. It records successful workspace creation, suspension, reactivation, feature-override changes, and subscription creation and changes from the time each capability is installed; earlier history is not reconstructed. Each entry contains the time (UTC), actor ID and email or system label, workspace ID, name and slug, and action. Feature entries also record the code, previous/new overrides, and previous/new effective values; subscription entries record before/after subscription snapshots. It excludes tenant business records and credentials. Repeated status requests that do not change the status are not logged. The change and its audit entry commit together; if logging fails, the change is rolled back. Entries are retained without automatic deletion, and database triggers block ordinary updates and deletes; this is not tamper-proof against database administrators. Include the log in SQLite backups and monitor database growth.
+
+## Platform activity foundation
+
+The Superadmin overview displays a filterable, paginated timeline of platform metadata. It records successful `WORKSPACE_CREATED`, `WORKSPACE_SUSPENDED`, `WORKSPACE_REACTIVATED`, `TENANT_ADMIN_CREATED`, `TENANT_ADMIN_LOGIN`, `FEATURE_ENABLED`, `FEATURE_DISABLED`, `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_CHANGED`, `SUBSCRIPTION_RENEWED`, and `SUBSCRIPTION_SUSPENDED` events. Workspace provisioning emits workspace, tenant-admin, and subscription creation events; creating another tenant admin through user management emits `TENANT_ADMIN_CREATED`. A successful tenant-admin login is recorded even when the admin must change a temporary password. Failed or suspended logins, no-op status changes, bootstrap user creation, user invitations, and tenant business operations are not recorded by this version. Subscription backfills generate system-attributed creation events at migration time; earlier subscription history is not reconstructed.
+
+### Migration and architecture
+
+The activity migration adds the `platform_activity` table and indexes for time, workspace/time, and event/time with `CREATE IF NOT EXISTS`; it does not reconstruct earlier activity. Rows contain the event type, workspace ID and slug, actor ID and role, fixed description, JSON metadata, and UTC timestamp. Workspace names in the API are resolved from current tenant metadata; if a workspace is unavailable, the UI uses the recorded slug. System-attributed subscription backfills have a null actor ID.
+
+```text
+Workspace/admin operation or successful tenant-admin login
+                  |
+                  v
+       SQLite transaction
+       +-- domain change / session
+       +-- audit log (workspace and feature changes)
+       +-- approved platform activity event(s)
+                  |
+                commit
+                  v
+ Superadmin-only activity API -> filtered timeline
+```
+
+Activity and its originating write commit together. If activity insertion fails, workspace changes, admin creation, or the login session are rolled back; the request fails and the server logs the error. This deliberately makes activity storage a dependency of successful tenant-admin login. Activity is retained without automatic deletion; monitor database growth and include it in SQLite-aware backups. Unlike the separate audit log, activity has no append-only triggers and must not be treated as a tamper-proof audit trail.
+
+### Activity API
+
+`GET /api/superadmin/activity` requires an authenticated Superadmin. Optional query parameters:
+
+| Parameter | Meaning |
+| --- | --- |
+| `page` | Positive integer, default `1` |
+| `page_size` | Positive integer from `1` to `100`, default `10` |
+| `from`, `to` | Inclusive UTC dates in `YYYY-MM-DD` form; `from` cannot be later than `to` |
+| `workspace_id` | Exact positive workspace ID |
+| `event_type` | Exact uppercase event identifier, e.g. `TENANT_ADMIN_LOGIN` |
+
+Results are ordered by `created_at` descending, then ID descending. Pagination uses offsets, so new events arriving between page requests can shift results; refresh to see the newest events. The response is:
+
+```json
+{
+  "items": [{
+    "id": 42,
+    "event_type": "WORKSPACE_CREATED",
+    "workspace_id": 3,
+    "workspace_slug": "example-workspace",
+    "workspace_name": "Example Workspace",
+    "performed_by": 2,
+    "performed_by_role": "superadmin",
+    "description": "Workspace created",
+    "metadata_json": "{\"status\":\"success\"}",
+    "created_at": "2026-01-02T15:04:05.000Z",
+    "status": "success",
+    "feature_code": null
+  }],
+  "total": 1,
+  "page": 1,
+  "page_size": 10,
+  "pages": 1
+}
+```
+
+`metadata_json` is a JSON-encoded string; `status` and the nullable `feature_code` are also exposed as conveniences. This version only emits `success`. Empty results have `items: []` and `pages: 0`. Invalid filters return 400, unauthenticated requests return 401, and tenant users return 403. Responses use the existing `Cache-Control: no-store` policy.
+
+### Security review and publishing guidelines
+
+- The API is guarded by the existing session and Superadmin checks. Tenant admins, managers, and sales users cannot read platform activity. The timeline uses text nodes, not HTML injection.
+- Events contain actor IDs and roles, not actor email, names, credentials, tenant user details, lead/customer information, communications, or arbitrary request bodies. Workspace names and slugs are platform metadata. Login timestamps and user IDs still reveal administrative activity and require restricted Superadmin/database access and secure backups.
+- Only registered event types, allowed actor roles, fixed descriptions/statuses, and explicitly enumerated primitive metadata values may pass `publishPlatformActivity`. Feature events allow only registered feature codes and enumerated override states; subscription events allow only registered plan codes and subscription statuses. Other current events accept no caller metadata. Tenant actors must belong to the referenced workspace. Each publisher must run inside the same SQLite transaction as its originating write.
+- To add an event, register a stable uppercase type with a fixed description, status and allowed roles in `PLATFORM_EVENTS`. For a platform-wide event use `scope: "platform"`, a null workspace, and, if applicable, an explicit `{ id: null, role: "system", tenant_id: null }` actor. For workspace events pass the trusted workspace ID/slug and authenticated actor. If additional metadata is essential, define a per-key array of approved primitive values in the definition; never permit free text, credentials, emails, request bodies, business data, or sensitive identifiers. Reserved `status` is set by the definition, not the caller. Register new event labels in the UI when adding filter options.
+- Publish exactly once per real state change, not on rejected requests or no-op retries; use transactional idempotency if future modules introduce retries. Add access-control, minimization, rollback, event-specific and UI tests. Do not publish speculative AI or monitoring events until those modules exist.
+- SQLite file access can alter or delete activity, and the feed does not record failed authentication attempts. It is not a security monitoring or tamper-evident system. Establish a retention policy and any external security logging separately before relying on it for compliance.
+
+## Tenant feature flags
+
+The Superadmin feature panel searches, filters, and sorts the catalog and shows enabled/disabled workspace counts, including suspended workspaces. Use a workspace's **Features** action to set several overrides together or restore inheritance and review paginated activation history. Counts reflect effective status, not whether a module has been built.
+
+The system default applies when there is no tenant override; an override wins even if it equals the default. `FORECASTING` defaults to enabled to preserve the existing application. The other seeded flags (`AI_COPILOT`, `AI_INSIGHTS`, `WHATSAPP`, `LINKEDIN_SYNC`, `EMAIL_AUTOMATION`, `ADVANCED_ANALYTICS`, `API_ACCESS`) default to disabled. They represent future entitlements only: enabling one does not install or activate an unimplemented module. `API_ACCESS` is reserved for a future external API and does not disable the application's own API.
+
+For `FORECASTING`, the server resolves the effective value on each request. When disabled, `/api/forecast` returns 403 with `code: "FEATURE_DISABLED"`; target reports and target-save responses return `null` for forecast values rather than fabricated zeros. Other lead, target, and dashboard functions remain available. The UI hides forecast sections after it receives an authenticated response reflecting the change. Reload the page after enabling forecasting to load newly available data.
+
+### Migration and ERD
+
+Startup creates `feature_flags` and `tenant_features` idempotently and seeds missing catalog entries without overwriting existing defaults or tenant overrides. `tenant_features` has a unique `(workspace_id, feature_flag_id)` pair and foreign keys to the workspace, feature, and updating Superadmin. `enabled_by` and `enabled_at` identify the last override update, including disabling; deleting an override restores inheritance. No override rows are created for inherited defaults.
+
+The migration transaction rebuilds the old `platform_audit_log` only when needed to add feature actions and the feature/override/effective-value columns. Existing audit IDs and rows are copied, and update/delete protection triggers are recreated. It adds a workspace/feature history index. Stop older application processes, take and verify a SQLite-aware backup before upgrading, and restart on the new version; do not run old and new application versions against the database during migration.
+
+```text
+tenants 1 ─── * tenant_features * ─── 1 feature_flags
+                      *
+                      └────────────── 1 users (enabled_by)
+tenants 1 ─── * platform_audit_log     (feature_code and before/after values)
+tenants 1 ─── * platform_activity      (approved feature metadata)
+```
+
+### Feature API
+
+All endpoints require a Superadmin session. PATCH requests require JSON and the existing `X-Requested-With: fetch` header.
+
+- `GET /api/superadmin/features` returns an array of catalog entries: `id`, `code`, `name`, `description`, `category`, boolean `default_enabled`, `created_at`, `enabled_tenants`, and `disabled_tenants`.
+- `GET /api/superadmin/tenants/:id/features?history_page=1&history_page_size=10` returns `{ workspace, features, history }`. Each feature includes the boolean `default_enabled`, nullable boolean `override_enabled`, effective boolean `enabled`, `source` (`default` or `override`), and nullable `enabled_by`/`enabled_at`. History contains `items`, `total`, `page`, `page_size`, and `pages`; items contain audit actor/time, feature code, and previous/new override and effective values as `0`/`1` (override values are nullable for inheritance). History page size is 1–100.
+- `PATCH /api/superadmin/tenants/:id/features` accepts `{ "features": [{ "code": "FORECASTING", "enabled": false }, { "code": "AI_COPILOT", "enabled": null }] }`. `true`/`false` set an override; `null` removes it. Supply 1–100 unique registered codes. The response is `{ "updated": 2 }`, counting actual override changes.
+
+Invalid input returns 400, missing workspaces 404, unauthenticated callers 401, and tenant users 403. The entire batch, audit entries, and matching `FEATURE_ENABLED`/`FEATURE_DISABLED` activity events commit together; on failure none commit. Repeating an identical override is a no-op. Creating or clearing an override that happens to equal the default is still a configuration change and is recorded; its event name describes the resulting effective status.
+
+### Security review and extension guide
+
+Only Superadmins can list or change feature settings and view activation history. Tenant requests cannot set flags, and the server—not the UI—enforces the existing forecasting entitlement using the authenticated tenant ID. Audit entries include administrative actor metadata; activity includes only the approved feature code and override states, not tenant business content or credentials. Existing SQLite access controls and audit triggers are not a boundary against a host/database administrator: restrict filesystem access, retain verified backups, and do not edit the database directly. This is not a tamper-evident audit system.
+
+To introduce a feature, register its stable uppercase code, metadata, category, and safe default in `FEATURE_CATALOG`; deploy through the migration/seed path rather than editing SQLite. Add server-side checks with `featureEnabled(authenticatedTenantId, code)` to every relevant endpoint, derived report, and background job before exposing functionality. A UI toggle alone is never authorization. Add the user-facing module only when it exists, preserve old defaults deliberately, and test inheritance, overrides, tenant isolation, unauthorized access, retries, atomic logging, and enforcement. Feature activity metadata accepts only catalog codes and defined override states.
+
+## Subscription management foundation
+
+The Superadmin overview shows counts by subscription status and upcoming renewals. The workspace table includes the plan, subscription status and renewal date; select **Subscription** to edit the plan, status, start or renewal date and inspect paginated history. Subscription status is independent of workspace access and feature flags: changing it does not suspend access, enable entitlements, collect payment or trigger automatic expiry. Subscription renewal dates are administrative records, not evidence of payment.
+
+Exactly one current subscription is provisioned for each workspace, with one of `trial`, `active`, `suspended`, or `expired`. Here "current" describes the single record, not necessarily an `active` status. New and existing workspaces receive Professional/active, a start date equal to the UTC creation or migration date, and no renewal date. Set renewal dates explicitly; no billing cadence is assumed. The upcoming-renewal count includes **all statuses** with a renewal date from today through 30 days ahead, inclusive, in UTC.
+
+### Migration summary and ERD
+
+Startup creates `plans` and `subscriptions` and seeds missing `STARTER`, `PROFESSIONAL`, and `ENTERPRISE` plans without overwriting existing catalog records. A foreign key links each subscription to its workspace and plan; a unique workspace constraint enforces at most one row. The backfill transaction creates one Professional/active subscription for each workspace missing a row, together with a `subscription_created` audit entry and `SUBSCRIPTION_CREATED` activity event attributed to `system` (null actor ID). It preserves existing subscription rows, and subsequent startups do not create duplicates. Workspace provisioning creates its subscription in the same transaction as the workspace and tenant admin.
+
+The migration transaction rebuilds older `platform_audit_log` schemas to add subscription actions, nullable actor ID, actor role and before/after snapshots. Existing IDs and feature history are preserved and append-only triggers restored. Schema upgrades and subscription backfill are separate transactions; a failed backfill rolls back its subscription records and events and prevents startup, and the next startup retries missing workspaces. Stop old processes, take and verify a SQLite-aware backup before upgrading, and do not run old and new application versions against the database together. Subscription data, platform audit and activity must be included in backups.
+
+```text
+tenants 1 ───── 1 subscriptions * ───── 1 plans
+   │                     │
+   ├──── * platform_activity     (workspace metadata and approved event metadata)
+   └──── * platform_audit_log    (subscription ID and before/after snapshots)
+```
+
+The unique constraint enforces at most one subscription, while startup backfill and transactional application provisioning establish one for each workspace. Direct database modifications are unsupported and can break this invariant.
+
+### Subscription API
+
+All routes require an authenticated Superadmin. Mutations require JSON and `X-Requested-With: fetch`. Invalid input returns 400, an unknown subscription returns 404, unauthenticated callers return 401, and tenant users return 403.
+
+- `GET /api/superadmin/plans` returns an array of `{ id, code, name, description, is_active, created_at }`; `is_active` is boolean.
+- `GET /api/superadmin/subscriptions?page=1&page_size=25` returns `{ items, total, page, page_size, pages, summary, renewal_window }`. Page size is 1–100. Each item includes subscription ID, workspace ID/name/slug, plan ID/code/name, status, start/renewal dates and creation/update timestamps. `summary` contains `total`, `trial`, `active`, `suspended`, `expired`, and `upcoming_renewals`; `renewal_window` gives inclusive UTC `from` and `to` dates. Summary counts cover all subscriptions, not just the current page.
+- `GET /api/superadmin/subscriptions/:id?history_page=1&history_page_size=10` returns `{ subscription, history }`, where history contains paginated `items`, `total`, `page`, `page_size`, and `pages`. Entries contain time, actor ID/email/role, action, and nullable `before` and `after` snapshots (`plan_id`, `plan_code`, `status`, `start_date`, `renewal_date`).
+- `PATCH /api/superadmin/subscriptions/:id` accepts any non-empty subset of `{ "plan_id": 1, "status": "trial", "start_date": "2026-01-01", "renewal_date": "2026-12-31" }`. Plan IDs must be active registered plans; dates must be valid `YYYY-MM-DD`, and renewal cannot precede start. Use `null` or an empty string to clear renewal; start is required. The response is `{ updated, subscription }`; an identical update returns `updated: false` and creates no audit or activity.
+
+Every real update writes one `subscription_changed` audit record and `SUBSCRIPTION_CHANGED` activity event. A transition into suspended additionally publishes `SUBSCRIPTION_SUSPENDED`. Extending an already-set renewal date additionally publishes `SUBSCRIPTION_RENEWED`; setting a first renewal date does not. These describe administrative edits, not billing transactions. The subscription change, audit record and all resulting events commit or roll back together.
+
+### Security review and future billing integration
+
+Only Superadmins can read plans, subscriptions and subscription history or make changes. Tenant roles cannot use these endpoints, and subscription data contains no leads, customers, communications, credentials, or payment information. Audit history includes administrative identity and workspace metadata; activity only allows registered plan codes and enumerated statuses. Logs are not tamper-proof against database or host administrators. Restrict SQLite files and backups, control Superadmin access and monitor retained log growth.
+
+Future billing work should introduce its own payment provider identifiers, billing records and verified webhooks, enforce idempotency, explicitly define renewal/trial/access policies and reconcile failures before linking payments to subscription state. Use the existing transaction, audit and activity publishing path for authenticated state transitions; register new event types and bounded metadata before publishing. Any future plan-to-feature mapping must use server-side entitlement checks rather than UI visibility. This phase implements no gateway, invoicing, usage billing, trial automation, access enforcement, revenue analytics, or AI.
+
 The database is created at `data/leads.db` by default. Keep `.env`, `data/`, and database files out of version control. The local HTTP configuration uses `COOKIE_SECURE=false`; do not use that setting for a production deployment. Email addresses are globally unique across the installation so each login identifies exactly one user.
 
 Run the integration tests with `npm test`.

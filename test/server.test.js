@@ -254,6 +254,8 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   });
   assert.equal(salesLogin.status, 200);
   const salesCookie = salesLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/superadmin/activity", "GET", undefined, salesCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/features", "GET", undefined, salesCookie)).status, 403);
 
   const rejectedDiscount = await request("/api/leads", "POST", {
     company: "Discounted",
@@ -291,6 +293,8 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   });
   assert.equal(managerLogin.status, 200);
   const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/superadmin/activity", "GET", undefined, managerCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/features", "GET", undefined, managerCookie)).status, 403);
   const team = await json(await request("/api/team", "GET", undefined, managerCookie));
   assert.equal(team.length, 2);
   assert.ok(team.some(function (member) { return member.id === salesUser.id && member.manager_id === manager.id; }));
@@ -731,11 +735,20 @@ test("migrates an existing single-tenant database without orphaning business dat
     .run(legacyTimestamp);
   legacyDb.prepare("INSERT INTO annual_targets (year,amount,month_weights,weight_source,updated_at,updated_by) VALUES (?,?,?,?,?,?)")
     .run(new Date().getFullYear(), 12000, JSON.stringify(Array(12).fill(100 / 12)), "manual", legacyTimestamp, 1);
+  legacyDb.exec(
+    "CREATE TABLE platform_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor_id INTEGER NOT NULL, " +
+    "actor_email TEXT NOT NULL, tenant_id INTEGER NOT NULL, tenant_name TEXT NOT NULL, tenant_slug TEXT NOT NULL, " +
+    "action TEXT NOT NULL CHECK (action IN ('tenant_created','tenant_suspended','tenant_reactivated')));" +
+    "CREATE TRIGGER platform_audit_no_update BEFORE UPDATE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;" +
+    "CREATE TRIGGER platform_audit_no_delete BEFORE DELETE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;"
+  );
+  legacyDb.prepare("INSERT INTO platform_audit_log (id,occurred_at,actor_id,actor_email,tenant_id,tenant_name,tenant_slug,action) VALUES (7,?,99,'platform@example.test',1,'Default Workspace','default','tenant_created')")
+    .run(legacyTimestamp);
   legacyDb.close();
 
   const port = await unusedPort();
   const url = "http://127.0.0.1:" + port;
-  const proc = spawn(process.execPath, ["server.js"], {
+  const legacyOptions = {
     cwd: root,
     stdio: "ignore",
     env: Object.assign({}, process.env, {
@@ -748,11 +761,19 @@ test("migrates an existing single-tenant database without orphaning business dat
       SUPERADMIN_EMAIL: "legacy-superadmin@example.test",
       SUPERADMIN_PASSWORD: "legacy-superadmin-password-2026"
     })
-  });
+  };
+  let proc = spawn(process.execPath, ["server.js"], legacyOptions);
 
   try {
     await waitReady(proc, url);
     const migratedDb = new Database(legacyPath);
+    assert.deepEqual(migratedDb.prepare("SELECT id, action, feature_code FROM platform_audit_log").get(), { id: 7, action: "tenant_created", feature_code: null });
+    assert.throws(function () { migratedDb.prepare("DELETE FROM platform_audit_log WHERE id = 7").run(); }, /append-only/);
+    assert.deepEqual(migratedDb.prepare("SELECT event_type, performed_by, performed_by_role FROM platform_activity").get(),
+      { event_type: "SUBSCRIPTION_CREATED", performed_by: null, performed_by_role: "system" });
+    assert.deepEqual(migratedDb.prepare(
+      "SELECT p.code, s.status, s.renewal_date FROM subscriptions s JOIN plans p ON p.id = s.plan_id WHERE s.workspace_id = 1"
+    ).get(), { code: "PROFESSIONAL", status: "active", renewal_date: null });
     const columns = migratedDb.pragma("table_info(users)");
     const admin = migratedDb.prepare("SELECT role, email, tenant_id FROM users WHERE id = 1").get();
     const session = migratedDb.prepare("SELECT user_id FROM sessions WHERE token_hash = ?").get("legacy-session-hash");
@@ -786,6 +807,59 @@ test("migrates an existing single-tenant database without orphaning business dat
     migratedDb.prepare("INSERT INTO users (name,email,password_hash,role,active,created_at,tenant_id) VALUES (?,?,?,?,1,?,1)")
       .run("New Manager", "new-manager@example.test", "hash", "manager", new Date().toISOString());
     migratedDb.close();
+    const superLogin = await requestAt(url, "/api/login", "POST", {
+      email: "legacy-superadmin@example.test", password: "legacy-superadmin-password-2026"
+    });
+    assert.equal(superLogin.status, 200);
+    const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
+    const created = await requestAt(url, "/api/superadmin/tenants", "POST", {
+      name: "Migration Workspace", slug: "migration-workspace", admin_name: "Migration Admin", admin_email: "migration-admin@example.test"
+    }, superCookie);
+    assert.equal(created.status, 201);
+    const workspace = (await json(created)).tenant;
+    assert.equal((await requestAt(url, "/api/superadmin/tenants/" + workspace.id + "/features", "PATCH", {
+      features: [{ code: "AI_COPILOT", enabled: true }]
+    }, superCookie)).status, 200);
+    proc.kill();
+    await once(proc, "exit");
+    const featureEraDb = new Database(legacyPath);
+    featureEraDb.exec(
+      "CREATE TABLE audit_feature_era (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor_id INTEGER NOT NULL, " +
+      "actor_email TEXT NOT NULL, tenant_id INTEGER NOT NULL, tenant_name TEXT NOT NULL, tenant_slug TEXT NOT NULL, " +
+      "action TEXT NOT NULL CHECK (action IN ('tenant_created','tenant_suspended','tenant_reactivated','feature_enabled','feature_disabled')), " +
+      "feature_code TEXT, previous_override INTEGER, new_override INTEGER, previous_enabled INTEGER, new_enabled INTEGER);" +
+      "INSERT INTO audit_feature_era SELECT id,occurred_at,actor_id,actor_email,tenant_id,tenant_name,tenant_slug,action," +
+      "feature_code,previous_override,new_override,previous_enabled,new_enabled FROM platform_audit_log WHERE action NOT LIKE 'subscription_%';" +
+      "DROP TABLE platform_audit_log; ALTER TABLE audit_feature_era RENAME TO platform_audit_log;" +
+      "CREATE TRIGGER platform_audit_no_update BEFORE UPDATE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;" +
+      "CREATE TRIGGER platform_audit_no_delete BEFORE DELETE ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'platform audit log is append-only'); END;" +
+      "DELETE FROM subscriptions; DELETE FROM platform_activity WHERE event_type = 'SUBSCRIPTION_CREATED';"
+    );
+    featureEraDb.close();
+    proc = spawn(process.execPath, ["server.js"], legacyOptions);
+    await waitReady(proc, url);
+    const retained = await json(await requestAt(url, "/api/superadmin/activity?event_type=WORKSPACE_CREATED", "GET", undefined, superCookie));
+    assert.equal(retained.total, 1);
+    assert.equal(retained.items[0].workspace_slug, "migration-workspace");
+    const retainedFeatures = await json(await requestAt(url, "/api/superadmin/tenants/" + workspace.id + "/features", "GET", undefined, superCookie));
+    assert.equal(retainedFeatures.features.find(function (feature) { return feature.code === "AI_COPILOT"; }).enabled, true);
+    assert.equal(retainedFeatures.history.total, 1);
+    assert.equal(retainedFeatures.history.items[0].new_override, 1);
+    const restartedDb = new Database(legacyPath);
+    assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE id = 7").get().count, 1);
+    assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 2);
+    assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM platform_activity WHERE event_type = 'SUBSCRIPTION_CREATED'").get().count, 2);
+    assert.throws(function () { restartedDb.prepare("UPDATE platform_audit_log SET actor_id = 1 WHERE id = 7").run(); }, /append-only/);
+    restartedDb.close();
+    proc.kill();
+    await once(proc, "exit");
+    proc = spawn(process.execPath, ["server.js"], legacyOptions);
+    await waitReady(proc, url);
+    const idempotentDb = new Database(legacyPath);
+    assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 2);
+    assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE action = 'subscription_created'").get().count, 2);
+    assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM platform_activity WHERE event_type = 'SUBSCRIPTION_CREATED'").get().count, 2);
+    idempotentDb.close();
   } finally {
     if (proc.exitCode === null && proc.signalCode === null) {
       proc.kill();
@@ -957,6 +1031,7 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
     email: "superadmin@example.test",
     password: "integration-superadmin-password-2026"
   });
+
   assert.equal(superLogin.status, 200);
   const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
   const superMe = await json(await request("/api/me", "GET", undefined, superCookie));
@@ -999,6 +1074,12 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   });
   assert.equal(defaultLogin.status, 200);
   const defaultCookie = defaultLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/superadmin/audit-log")).status, 401);
+  assert.equal((await request("/api/superadmin/audit-log", "GET", undefined, defaultCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/audit-log", "GET", undefined, tenantCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/activity")).status, 401);
+  assert.equal((await request("/api/superadmin/activity", "GET", undefined, defaultCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/activity", "GET", undefined, tenantCookie)).status, 403);
   const defaultTerritoryResponse = await request("/api/territories", "POST", {
     name: "Shared Territory Name", country: "US"
   }, defaultCookie);
@@ -1099,4 +1180,367 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   assert.equal(suspendedLogin.status, 403);
   assert.equal((await request("/api/superadmin/tenants/" + tenantId, "PATCH", { status: "active" }, superCookie)).status, 200);
   assert.equal((await request("/api/me", "GET", undefined, tenantCookie)).status, 200);
+  assert.equal((await request("/api/superadmin/tenants/" + tenantId, "PATCH", { status: "active" }, superCookie)).status, 200);
+
+  const activityUrl = "/api/superadmin/activity?workspace_id=" + tenantId;
+  const activity = await json(await request(activityUrl + "&page_size=2", "GET", undefined, superCookie));
+  assert.equal(activity.total, 6);
+  assert.equal(activity.pages, 3);
+  assert.deepEqual(activity.items.map(function (item) { return item.event_type; }), ["WORKSPACE_REACTIVATED", "WORKSPACE_SUSPENDED"]);
+  const allActivity = await json(await request(activityUrl + "&page_size=100", "GET", undefined, superCookie));
+  assert.deepEqual(allActivity.items.map(function (item) { return item.event_type; }), [
+    "WORKSPACE_REACTIVATED", "WORKSPACE_SUSPENDED", "TENANT_ADMIN_LOGIN", "SUBSCRIPTION_CREATED", "TENANT_ADMIN_CREATED", "WORKSPACE_CREATED"
+  ]);
+  const loginEvent = allActivity.items.find(function (item) { return item.event_type === "TENANT_ADMIN_LOGIN"; });
+  assert.equal(loginEvent.performed_by, tenantMe.user.id);
+  assert.equal(loginEvent.performed_by_role, "admin");
+  assert.equal(loginEvent.workspace_name, "Northwind Workspace");
+  assert.equal(loginEvent.workspace_slug, "northwind-sales");
+  assert.equal(loginEvent.status, "success");
+  assert.deepEqual(JSON.parse(loginEvent.metadata_json), { status: "success" });
+  assert.ok(!JSON.stringify(allActivity).includes(createdTenant.admin_email));
+  assert.ok(!JSON.stringify(allActivity).includes(createdTenant.temporary_password));
+  assert.ok(!JSON.stringify(allActivity).includes("Northwind Tenant Opportunity"));
+  const filtered = await json(await request(activityUrl + "&event_type=TENANT_ADMIN_LOGIN", "GET", undefined, superCookie));
+  assert.equal(filtered.total, 1);
+  assert.equal((await request(activityUrl + "&page_size=101", "GET", undefined, superCookie)).status, 400);
+  assert.equal((await request(activityUrl + "&workspace_id=1&workspace_id=2", "GET", undefined, superCookie)).status, 400);
+  assert.equal((await request(activityUrl + "&event_type=bad-value", "GET", undefined, superCookie)).status, 400);
+  assert.equal((await request(activityUrl + "&from=2025-02-29", "GET", undefined, superCookie)).status, 400);
+  assert.equal((await request(activityUrl + "&from=2025-03-01&to=2025-02-28", "GET", undefined, superCookie)).status, 400);
+
+  const secondAdmin = await request("/api/users", "POST", {
+    name: "Second Admin", email: "second-admin@example.test", role: "admin", password: "second-admin-password"
+  }, tenantCookie);
+  assert.equal(secondAdmin.status, 201);
+  const createdAdmins = await json(await request(activityUrl + "&event_type=TENANT_ADMIN_CREATED", "GET", undefined, superCookie));
+  assert.equal(createdAdmins.total, 2);
+  assert.equal(createdAdmins.items[0].performed_by, tenantMe.user.id);
+  assert.equal(createdAdmins.items[0].performed_by_role, "admin");
+  assert.ok(!JSON.stringify(createdAdmins).includes("second-admin@example.test"));
+
+  const audit = await json(await request("/api/superadmin/audit-log?page=1&page_size=2", "GET", undefined, superCookie));
+  assert.equal(audit.total, 5);
+  assert.equal(audit.pages, 3);
+  assert.deepEqual(audit.items.map(function (item) { return item.action; }), ["tenant_reactivated", "tenant_suspended"]);
+  const older = await json(await request("/api/superadmin/audit-log?page=2&page_size=2", "GET", undefined, superCookie));
+  assert.equal(older.items[0].action, "subscription_created");
+  assert.equal(older.items[1].action, "tenant_created");
+  assert.equal(older.items[1].actor_id, superMe.user.id);
+  assert.equal(older.items[1].actor_email, "superadmin@example.test");
+  assert.equal(older.items[1].tenant_id, tenantId);
+  assert.equal(older.items[1].tenant_name, "Northwind Workspace");
+  assert.equal(older.items[1].tenant_slug, "northwind-sales");
+  assert.ok(!JSON.stringify(older).includes(createdTenant.admin_email));
+  assert.ok(!JSON.stringify(older).includes(createdTenant.temporary_password));
+  assert.equal((await request("/api/superadmin/audit-log?page_size=101", "GET", undefined, superCookie)).status, 400);
+
+  const auditDb = new Database(dbPath);
+  try {
+    assert.throws(function () { auditDb.prepare("UPDATE platform_audit_log SET action = 'tenant_created'").run(); }, /append-only/);
+    assert.throws(function () { auditDb.prepare("DELETE FROM platform_audit_log").run(); }, /append-only/);
+    auditDb.exec("CREATE TRIGGER test_audit_failure BEFORE INSERT ON platform_audit_log BEGIN SELECT RAISE(ABORT, 'test audit failure'); END");
+    assert.equal((await request("/api/superadmin/tenants/" + tenantId, "PATCH", { status: "suspended" }, superCookie)).status, 500);
+    assert.equal(auditDb.prepare("SELECT status FROM tenants WHERE id = ?").get(tenantId).status, "active");
+    assert.equal((await request("/api/superadmin/tenants", "POST", {
+      name: "Rollback Workspace", slug: "rollback-workspace", admin_name: "Rollback Admin", admin_email: "rollback@example.test"
+    }, superCookie)).status, 500);
+    assert.equal(auditDb.prepare("SELECT COUNT(*) AS count FROM tenants WHERE slug = 'rollback-workspace'").get().count, 0);
+    assert.equal(auditDb.prepare("SELECT COUNT(*) AS count FROM users WHERE email = 'rollback@example.test'").get().count, 0);
+    assert.equal(auditDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count, 5);
+  } finally {
+    auditDb.exec("DROP TRIGGER IF EXISTS test_audit_failure");
+    auditDb.close();
+  }
+
+  const activityDb = new Database(dbPath);
+  try {
+    const insertFixture = activityDb.prepare(
+      "INSERT INTO platform_activity (event_type,workspace_id,workspace_slug,performed_by,performed_by_role,description,metadata_json,created_at) VALUES ('TEST_PLATFORM_EVENT',?,'northwind-sales',?,'superadmin','Test event','{\"status\":\"success\"}',?)"
+    );
+    insertFixture.run(tenantId, superMe.user.id, "2025-01-02T00:00:00.000Z");
+    insertFixture.run(tenantId, superMe.user.id, "2025-01-02T23:59:59.999Z");
+    insertFixture.run(tenantId, superMe.user.id, "2025-01-03T00:00:00.000Z");
+    const boundaryUrl = activityUrl + "&event_type=TEST_PLATFORM_EVENT&from=2025-01-02&to=2025-01-02&page_size=1";
+    const boundaryFirst = await json(await request(boundaryUrl + "&page=1", "GET", undefined, superCookie));
+    const boundarySecond = await json(await request(boundaryUrl + "&page=2", "GET", undefined, superCookie));
+    assert.equal(boundaryFirst.total, 2);
+    assert.equal(boundaryFirst.items[0].created_at, "2025-01-02T23:59:59.999Z");
+    assert.equal(boundarySecond.items[0].created_at, "2025-01-02T00:00:00.000Z");
+    assert.equal((await json(await request("/api/superadmin/activity?workspace_id=1&event_type=TEST_PLATFORM_EVENT", "GET", undefined, superCookie))).total, 0);
+
+    activityDb.exec("CREATE TRIGGER test_activity_failure BEFORE INSERT ON platform_activity BEGIN SELECT RAISE(ABORT, 'test activity failure'); END");
+    const auditCount = activityDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count;
+    const sessionCount = activityDb.prepare("SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?").get(tenantMe.user.id).count;
+    const failedLogin = await request("/api/login", "POST", {
+      email: createdTenant.admin_email, password: "northwind-admin-final-password-2026"
+    });
+    assert.equal(failedLogin.status, 500);
+    assert.equal(failedLogin.headers.get("set-cookie"), null);
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?").get(tenantMe.user.id).count, sessionCount);
+    assert.equal((await request("/api/superadmin/tenants/" + tenantId, "PATCH", { status: "suspended" }, superCookie)).status, 500);
+    assert.equal(activityDb.prepare("SELECT status FROM tenants WHERE id = ?").get(tenantId).status, "active");
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count, auditCount);
+    assert.equal((await request("/api/superadmin/tenants", "POST", {
+      name: "Activity Rollback", slug: "activity-rollback", admin_name: "Rollback", admin_email: "activity-rollback@example.test"
+    }, superCookie)).status, 500);
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM tenants WHERE slug = 'activity-rollback'").get().count, 0);
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM users WHERE email = 'activity-rollback@example.test'").get().count, 0);
+    assert.equal((await request("/api/users", "POST", {
+      name: "Rollback Admin", email: "rollback-admin@example.test", role: "admin", password: "rollback-admin-password"
+    }, tenantCookie)).status, 500);
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM users WHERE email = 'rollback-admin@example.test'").get().count, 0);
+    assert.equal(activityDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count, auditCount);
+  } finally {
+    activityDb.exec("DROP TRIGGER IF EXISTS test_activity_failure");
+    activityDb.close();
+  }
+});
+
+test("manages subscriptions with validation, isolated access and transactional history", async function () {
+  const superLogin = await request("/api/login", "POST", {
+    email: "superadmin@example.test", password: "integration-superadmin-password-2026"
+  });
+  const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
+  const adminLogin = await request("/api/login", "POST", { email: "admin@example.test", password: "integration-test-password-2026" });
+  const adminCookie = adminLogin.headers.get("set-cookie").split(";")[0];
+  const createdResponse = await request("/api/superadmin/tenants", "POST", {
+    name: "Subscription Workspace", slug: "subscription-workspace", admin_name: "Subscription Admin", admin_email: "subscription-admin@example.test"
+  }, superCookie);
+  assert.equal(createdResponse.status, 201);
+  const created = await json(createdResponse);
+  const tenantLogin = await request("/api/login", "POST", { email: created.admin_email, password: created.temporary_password });
+  const tenantCookie = tenantLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/password", "POST", { current: created.temporary_password, next: "subscription-final-password-2026" }, tenantCookie)).status, 200);
+  const plans = await json(await request("/api/superadmin/plans", "GET", undefined, superCookie));
+  assert.deepEqual(plans.map(function (plan) { return plan.code; }), ["STARTER", "PROFESSIONAL", "ENTERPRISE"]);
+  const tenants = await json(await request("/api/superadmin/tenants", "GET", undefined, superCookie));
+  const tenant = tenants.find(function (item) { return item.id === created.tenant.id; });
+  assert.equal(tenant.plan_name, "Professional");
+  assert.equal(tenant.subscription_status, "active");
+  assert.equal(tenant.renewal_date, null);
+  const url = "/api/superadmin/subscriptions/" + tenant.subscription_id;
+  assert.equal((await request("/api/superadmin/plans")).status, 401);
+  for (const endpoint of ["/api/superadmin/plans", "/api/superadmin/subscriptions", url]) {
+    assert.equal((await request(endpoint, "GET", undefined, adminCookie)).status, 403);
+    assert.equal((await request(endpoint, "GET", undefined, tenantCookie)).status, 403);
+  }
+  assert.equal((await request(url, "PATCH", { status: "expired" }, tenantCookie)).status, 403);
+  assert.equal((await request(url, "PATCH", { status: "expired" }, adminCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/subscriptions/999999", "GET", undefined, superCookie)).status, 404);
+  assert.equal((await request("/api/superadmin/subscriptions/999999", "PATCH", { status: "active" }, superCookie)).status, 404);
+  const noCsrf = await fetch(baseUrl + url, { method: "PATCH", headers: { Cookie: superCookie, "Content-Type": "application/json" }, body: JSON.stringify({ status: "trial" }) });
+  assert.equal(noCsrf.status, 403);
+  for (const invalid of [{}, { status: "unknown" }, { plan_id: "1" }, { plan_id: 999999 }, { start_date: "2026-02-31" },
+    { start_date: null }, { renewal_date: "2000-01-01" }, { workspace_id: 1 }, { renewal_date: 4 }]) {
+    assert.equal((await request(url, "PATCH", invalid, superCookie)).status, 400, JSON.stringify(invalid));
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const day = function (offset) { return new Date(Date.parse(today + "T00:00:00Z") + offset * 86400000).toISOString().slice(0, 10); };
+  const before = await json(await request("/api/superadmin/subscriptions?page=1&page_size=1", "GET", undefined, superCookie));
+  assert.equal(before.items.length, 1);
+  assert.equal(before.renewal_window.from, today);
+  assert.equal(before.renewal_window.to, day(30));
+  assert.equal((await request("/api/superadmin/subscriptions?page_size=101", "GET", undefined, superCookie)).status, 400);
+  let detail = await json(await request(url, "GET", undefined, superCookie));
+  assert.equal(detail.history.total, 1);
+  assert.equal(detail.history.items[0].action, "subscription_created");
+  assert.equal(detail.history.items[0].before, null);
+  assert.equal(detail.history.items[0].after.plan_code, "PROFESSIONAL");
+  const change = { plan_id: plans[0].id, status: "trial", start_date: today, renewal_date: day(30) };
+  assert.equal((await json(await request(url, "PATCH", change, superCookie))).updated, true);
+  const after = await json(await request("/api/superadmin/subscriptions", "GET", undefined, superCookie));
+  assert.equal(after.summary.upcoming_renewals, before.summary.upcoming_renewals + 1);
+  assert.equal(after.summary.trial, before.summary.trial + 1);
+  assert.equal((await json(await request(url, "PATCH", change, superCookie))).updated, false);
+  detail = await json(await request(url + "?history_page_size=1", "GET", undefined, superCookie));
+  assert.equal(detail.history.total, 2);
+  assert.equal(detail.history.pages, 2);
+  assert.equal(detail.history.items[0].before.plan_code, "PROFESSIONAL");
+  assert.equal(detail.history.items[0].after.plan_code, "STARTER");
+  assert.equal(detail.history.items[0].actor_role, "superadmin");
+  assert.equal((await request(url, "PATCH", { status: "suspended", renewal_date: day(31) }, superCookie)).status, 200);
+  assert.equal((await request("/api/me", "GET", undefined, tenantCookie)).status, 200);
+  const outside = await json(await request("/api/superadmin/subscriptions", "GET", undefined, superCookie));
+  assert.equal(outside.summary.upcoming_renewals, before.summary.upcoming_renewals);
+  assert.equal(outside.summary.suspended, before.summary.suspended + 1);
+  let events = await json(await request("/api/superadmin/activity?workspace_id=" + tenant.id + "&page_size=100", "GET", undefined, superCookie));
+  assert.equal(events.items.filter(function (item) { return item.event_type === "SUBSCRIPTION_CHANGED"; }).length, 2);
+  assert.equal(events.items.filter(function (item) { return item.event_type === "SUBSCRIPTION_RENEWED"; }).length, 1);
+  assert.equal(events.items.filter(function (item) { return item.event_type === "SUBSCRIPTION_SUSPENDED"; }).length, 1);
+  assert.ok(!JSON.stringify(events).includes(created.admin_email));
+  const db = new Database(dbPath);
+  try {
+    assert.throws(function () {
+      db.prepare("INSERT INTO subscriptions (workspace_id,plan_id,status,start_date,created_at,updated_at) VALUES (?,?,'active',?,?,?)")
+        .run(tenant.id, plans[0].id, today, new Date().toISOString(), new Date().toISOString());
+    }, /UNIQUE/);
+    const auditCount = db.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE subscription_id = ?").get(tenant.subscription_id).count;
+    db.exec("CREATE TRIGGER test_subscription_audit_failure BEFORE INSERT ON platform_audit_log WHEN NEW.action = 'subscription_changed' BEGIN SELECT RAISE(ABORT, 'test audit failure'); END");
+    assert.equal((await request(url, "PATCH", { status: "expired" }, superCookie)).status, 500);
+    db.exec("DROP TRIGGER test_subscription_audit_failure");
+    assert.equal(db.prepare("SELECT status FROM subscriptions WHERE id = ?").get(tenant.subscription_id).status, "suspended");
+    db.exec("CREATE TRIGGER test_subscription_activity_failure BEFORE INSERT ON platform_activity WHEN NEW.event_type = 'SUBSCRIPTION_CHANGED' BEGIN SELECT RAISE(ABORT, 'test activity failure'); END");
+    assert.equal((await request(url, "PATCH", { status: "expired" }, superCookie)).status, 500);
+    assert.equal(db.prepare("SELECT status FROM subscriptions WHERE id = ?").get(tenant.subscription_id).status, "suspended");
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE subscription_id = ?").get(tenant.subscription_id).count, auditCount);
+    db.exec("DROP TRIGGER test_subscription_activity_failure");
+    db.exec("CREATE TRIGGER test_subscription_create_failure BEFORE INSERT ON platform_activity WHEN NEW.event_type = 'SUBSCRIPTION_CREATED' BEGIN SELECT RAISE(ABORT, 'test creation failure'); END");
+    assert.equal((await request("/api/superadmin/tenants", "POST", {
+      name: "Subscription Rollback", slug: "subscription-rollback", admin_name: "Rollback", admin_email: "subscription-rollback@example.test"
+    }, superCookie)).status, 500);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM tenants WHERE slug = 'subscription-rollback'").get().count, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM users WHERE email = 'subscription-rollback@example.test'").get().count, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM platform_activity WHERE workspace_slug = 'subscription-rollback'").get().count, 0);
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS test_subscription_audit_failure; DROP TRIGGER IF EXISTS test_subscription_activity_failure; DROP TRIGGER IF EXISTS test_subscription_create_failure");
+    db.close();
+  }
+  assert.equal((await request(url, "PATCH", { status: "expired", renewal_date: null }, superCookie)).status, 200);
+  events = await json(await request("/api/superadmin/activity?workspace_id=" + tenant.id + "&event_type=SUBSCRIPTION_CHANGED", "GET", undefined, superCookie));
+  assert.equal(events.total, 3);
+  assert.equal((await request(url, "PATCH", { renewal_date: today }, superCookie)).status, 200);
+  const todaySummary = await json(await request("/api/superadmin/subscriptions", "GET", undefined, superCookie));
+  assert.equal(todaySummary.summary.upcoming_renewals, before.summary.upcoming_renewals + 1);
+});
+
+test("manages inherited tenant features with atomic audit, activity, and forecasting enforcement", async function () {
+  const superLogin = await request("/api/login", "POST", {
+    email: "superadmin@example.test", password: "integration-superadmin-password-2026"
+  });
+  assert.equal(superLogin.status, 200);
+  const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
+  const createA = await request("/api/superadmin/tenants", "POST", {
+    name: "Feature Alpha", slug: "feature-alpha", admin_name: "Alpha Admin", admin_email: "feature-alpha@example.test"
+  }, superCookie);
+  const createB = await request("/api/superadmin/tenants", "POST", {
+    name: "Feature Beta", slug: "feature-beta", admin_name: "Beta Admin", admin_email: "feature-beta@example.test"
+  }, superCookie);
+  assert.equal(createA.status, 201);
+  assert.equal(createB.status, 201);
+  const alpha = await json(createA);
+  const beta = await json(createB);
+  const alphaLogin = await request("/api/login", "POST", { email: alpha.admin_email, password: alpha.temporary_password });
+  const betaLogin = await request("/api/login", "POST", { email: beta.admin_email, password: beta.temporary_password });
+  assert.equal(alphaLogin.status, 200);
+  assert.equal(betaLogin.status, 200);
+  const alphaCookie = alphaLogin.headers.get("set-cookie").split(";")[0];
+  const betaCookie = betaLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/password", "POST", { current: alpha.temporary_password, next: "alpha-final-password" }, alphaCookie)).status, 200);
+  assert.equal((await request("/api/password", "POST", { current: beta.temporary_password, next: "beta-final-password" }, betaCookie)).status, 200);
+  const url = "/api/superadmin/tenants/" + alpha.tenant.id + "/features";
+  assert.equal((await request("/api/superadmin/features")).status, 401);
+  assert.equal((await request("/api/superadmin/features", "GET", undefined, alphaCookie)).status, 403);
+  assert.equal((await request(url, "GET", undefined, alphaCookie)).status, 403);
+  assert.equal((await request(url, "PATCH", { features: [{ code: "AI_COPILOT", enabled: true }] }, alphaCookie)).status, 403);
+  assert.equal((await request(url, "PATCH", { features: [{ code: "FORECASTING", enabled: true }] }, betaCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/tenants/" + beta.tenant.id + "/features", "GET", undefined, alphaCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/tenants/999999/features", "GET", undefined, superCookie)).status, 404);
+  const initial = await json(await request(url, "GET", undefined, superCookie));
+  assert.equal(initial.features.length, 8);
+  assert.equal(initial.history.total, 0);
+  assert.equal(initial.features.find(function (item) { return item.code === "FORECASTING"; }).enabled, true);
+  assert.equal(initial.features.find(function (item) { return item.code === "AI_COPILOT"; }).source, "default");
+  assert.equal((await request("/api/forecast?period=month", "GET", undefined, alphaCookie)).status, 200);
+
+  const invalidBatches = [
+    { features: [] },
+    { features: [{ code: "AI_COPILOT", enabled: "true" }] },
+    { features: [{ code: "AI_COPILOT", enabled: true }, { code: "UNKNOWN_FEATURE", enabled: true }] },
+    { features: [{ code: "AI_COPILOT", enabled: true }, { code: "AI_COPILOT", enabled: false }] }
+  ];
+  for (const batch of invalidBatches) {
+    assert.equal((await request(url, "PATCH", batch, superCookie)).status, 400);
+  }
+  assert.equal((await json(await request(url, "GET", undefined, superCookie))).history.total, 0);
+
+  const changes = { features: [
+    { code: "AI_COPILOT", enabled: true },
+    { code: "FORECASTING", enabled: false },
+    { code: "WHATSAPP", enabled: false }
+  ] };
+  assert.deepEqual(await json(await request(url, "PATCH", changes, superCookie)), { updated: 3 });
+  const changed = await json(await request(url, "GET", undefined, superCookie));
+  assert.equal(changed.history.total, 3);
+  assert.equal(changed.features.find(function (item) { return item.code === "WHATSAPP"; }).source, "override");
+  assert.equal(changed.features.find(function (item) { return item.code === "FORECASTING"; }).enabled, false);
+  assert.equal(changed.features.find(function (item) { return item.code === "AI_COPILOT"; }).enabled, true);
+  const betaFeatures = await json(await request("/api/superadmin/tenants/" + beta.tenant.id + "/features", "GET", undefined, superCookie));
+  assert.equal(betaFeatures.features.find(function (item) { return item.code === "FORECASTING"; }).enabled, true);
+  assert.equal(betaFeatures.features.find(function (item) { return item.code === "AI_COPILOT"; }).enabled, false);
+  const forbiddenForecast = await request("/api/forecast?period=month", "GET", undefined, alphaCookie);
+  assert.equal(forbiddenForecast.status, 403);
+  assert.equal((await json(forbiddenForecast)).code, "FEATURE_DISABLED");
+  assert.equal((await request("/api/forecast?period=month", "GET", undefined, betaCookie)).status, 200);
+  const alphaMe = await json(await request("/api/me", "GET", undefined, alphaCookie));
+  assert.equal(alphaMe.config.features.FORECASTING, false);
+  const target = await json(await request("/api/targets/" + new Date().getFullYear(), "GET", undefined, alphaCookie));
+  assert.equal(target.totals.weighted_forecast, null);
+  assert.ok(target.months.every(function (month) { return month.weighted_forecast === null; }));
+  const savedTarget = await json(await request("/api/targets/" + new Date().getFullYear(), "PUT", { amount: 100 }, alphaCookie));
+  assert.equal(savedTarget.totals.weighted_forecast, null);
+  assert.equal(savedTarget.company_target, 100);
+  assert.equal((await request("/api/leads", "GET", undefined, alphaCookie)).status, 200);
+
+  const catalog = await json(await request("/api/superadmin/features", "GET", undefined, superCookie));
+  const tenants = await json(await request("/api/superadmin/tenants", "GET", undefined, superCookie));
+  assert.equal(catalog.find(function (item) { return item.code === "FORECASTING"; }).enabled_tenants, tenants.length - 1);
+  assert.equal(catalog.find(function (item) { return item.code === "FORECASTING"; }).disabled_tenants, 1);
+  assert.equal(catalog.find(function (item) { return item.code === "AI_COPILOT"; }).enabled_tenants, 1);
+  assert.deepEqual(await json(await request(url, "PATCH", changes, superCookie)), { updated: 0 });
+  assert.equal((await json(await request(url, "GET", undefined, superCookie))).history.total, 3);
+  const events = await json(await request("/api/superadmin/activity?workspace_id=" + alpha.tenant.id + "&event_type=FEATURE_ENABLED", "GET", undefined, superCookie));
+  assert.equal(events.total, 1);
+  assert.equal(events.items[0].feature_code, "AI_COPILOT");
+  assert.deepEqual(JSON.parse(events.items[0].metadata_json), { feature_code: "AI_COPILOT", previous_override: "default", new_override: "enabled", status: "success" });
+  const historyPage = await json(await request(url + "?history_page=2&history_page_size=2", "GET", undefined, superCookie));
+  assert.equal(historyPage.history.total, 3);
+  assert.equal(historyPage.history.items.length, 1);
+  assert.equal(historyPage.history.items[0].feature_code, "AI_COPILOT");
+
+  assert.deepEqual(await json(await request(url, "PATCH", { features: [
+    { code: "AI_COPILOT", enabled: null }, { code: "FORECASTING", enabled: null }
+  ] }, superCookie)), { updated: 2 });
+  const reset = await json(await request(url, "GET", undefined, superCookie));
+  assert.equal(reset.features.find(function (item) { return item.code === "AI_COPILOT"; }).enabled, false);
+  assert.equal(reset.features.find(function (item) { return item.code === "FORECASTING"; }).source, "default");
+  const resetAudit = reset.history.items.find(function (item) { return item.feature_code === "AI_COPILOT"; });
+  assert.equal(resetAudit.action, "feature_disabled");
+  assert.equal(resetAudit.previous_override, 1);
+  assert.equal(resetAudit.new_override, null);
+  assert.equal(resetAudit.previous_enabled, 1);
+  assert.equal(resetAudit.new_enabled, 0);
+  const resetEvents = await json(await request("/api/superadmin/activity?workspace_id=" + alpha.tenant.id + "&event_type=FEATURE_DISABLED", "GET", undefined, superCookie));
+  const resetEvent = resetEvents.items.find(function (item) { return item.feature_code === "AI_COPILOT"; });
+  assert.equal(JSON.parse(resetEvent.metadata_json).new_override, "default");
+  assert.equal((await request("/api/forecast?period=month", "GET", undefined, alphaCookie)).status, 200);
+  assert.equal((await json(await request("/api/me", "GET", undefined, alphaCookie))).config.features.FORECASTING, true);
+
+  const direct = new Database(dbPath);
+  try {
+    direct.pragma("foreign_keys = ON");
+    const featureId = direct.prepare("SELECT id FROM feature_flags WHERE code = 'WHATSAPP'").get().id;
+    const actorId = direct.prepare("SELECT id FROM users WHERE role = 'superadmin'").get().id;
+    const insertOverride = direct.prepare("INSERT INTO tenant_features (workspace_id, feature_flag_id, enabled, enabled_by, enabled_at) VALUES (?, ?, ?, ?, ?)");
+    assert.throws(function () { insertOverride.run(alpha.tenant.id, featureId, 1, actorId, new Date().toISOString()); }, /UNIQUE constraint/);
+    assert.throws(function () { insertOverride.run(999999, featureId, 1, actorId, new Date().toISOString()); }, /FOREIGN KEY constraint/);
+    assert.throws(function () { insertOverride.run(beta.tenant.id, featureId, 2, actorId, new Date().toISOString()); }, /CHECK constraint/);
+    const auditBefore = direct.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count;
+    const activityBefore = direct.prepare("SELECT COUNT(*) AS count FROM platform_activity").get().count;
+    const batch = { features: [{ code: "AI_COPILOT", enabled: true }, { code: "WHATSAPP", enabled: true }] };
+    direct.exec("CREATE TRIGGER test_feature_audit_failure BEFORE INSERT ON platform_audit_log WHEN NEW.feature_code = 'WHATSAPP' BEGIN SELECT RAISE(ABORT, 'test feature audit failure'); END");
+    assert.equal((await request(url, "PATCH", batch, superCookie)).status, 500);
+    direct.exec("DROP TRIGGER test_feature_audit_failure");
+    direct.exec("CREATE TRIGGER test_feature_activity_failure BEFORE INSERT ON platform_activity WHEN NEW.metadata_json LIKE '%WHATSAPP%' BEGIN SELECT RAISE(ABORT, 'test feature activity failure'); END");
+    assert.equal((await request(url, "PATCH", batch, superCookie)).status, 500);
+    direct.exec("DROP TRIGGER test_feature_activity_failure");
+    assert.equal(direct.prepare("SELECT COUNT(*) AS count FROM platform_audit_log").get().count, auditBefore);
+    assert.equal(direct.prepare("SELECT COUNT(*) AS count FROM platform_activity").get().count, activityBefore);
+    const afterFailure = await json(await request(url, "GET", undefined, superCookie));
+    assert.equal(afterFailure.features.find(function (item) { return item.code === "AI_COPILOT"; }).source, "default");
+    assert.equal(afterFailure.features.find(function (item) { return item.code === "WHATSAPP"; }).override_enabled, false);
+  } finally {
+    direct.exec("DROP TRIGGER IF EXISTS test_feature_audit_failure; DROP TRIGGER IF EXISTS test_feature_activity_failure");
+    direct.close();
+  }
 });

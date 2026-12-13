@@ -1,0 +1,357 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { test } = require("node:test");
+
+class Element {
+  constructor(tag, text) {
+    this.nodeType = 1;
+    this.tag = tag;
+    this.children = [];
+    this.events = {};
+    this.attributes = {};
+    this.text = text || "";
+    this.className = "";
+  }
+  appendChild(child) { this.children.push(child); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  replaceChildren(...children) { this.children = children; }
+  get textContent() { return this.text + this.children.map(function (child) { return child.textContent; }).join(""); }
+}
+
+function findAll(element, predicate) {
+  return (predicate(element) ? [element] : []).concat(
+    ...element.children.map(function (child) { return findAll(child, predicate); })
+  );
+}
+
+test("Superadmin overview refreshes workspace metrics and reports failed loads", async function () {
+  const root = new Element("root");
+  let tenants = [
+    { id: 1, name: "First", slug: "first", status: "active", user_count: 2, lead_count: 4, created_at: "2026-01-01T00:00:00Z" },
+    { id: 2, name: "Second", slug: "second", status: "suspended", user_count: 3, lead_count: 0, created_at: "2026-02-01T00:00:00Z" }
+  ];
+  let failList = false;
+  let failAudit = true;
+  let auditRequests = [];
+  let failActivity = false;
+  let activityRequests = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      if (options.method === "PATCH") tenants[0].status = JSON.parse(options.body).status;
+      const isAudit = url.startsWith("/api/superadmin/audit-log");
+      const isActivity = url.startsWith("/api/superadmin/activity");
+      const isCatalog = url === "/api/superadmin/features";
+      const isSubscriptions = url.startsWith("/api/superadmin/subscriptions");
+      const isPlans = url === "/api/superadmin/plans";
+      if (isAudit) auditRequests.push(url);
+      if (isActivity) activityRequests.push(url);
+      const failed = options.method === "GET" && (isAudit ? failAudit : isActivity ? failActivity : failList);
+      const page = url.includes("page=2") ? 2 : 1;
+      const audit = {
+        items: [{ occurred_at: "2026-03-01T10:00:00Z", action: page === 1 ? "tenant_suspended" : "tenant_created",
+          tenant_name: "First", tenant_slug: "first", actor_email: "platform@example.test" }],
+        page: page, pages: 2, total: 2
+      };
+      const activity = {
+        items: [{ created_at: "2026-03-01T10:00:00.000Z", description: page === 1 ? "Workspace suspended" : "Workspace created",
+          workspace_name: "First", workspace_slug: "first", performed_by: 3, performed_by_role: "superadmin", status: "success" }],
+        page: page, pages: 2, total: 2
+      };
+      return {
+        ok: !failed,
+        status: failed ? 500 : 200,
+        json: async function () { return failed ? { error: "List unavailable" } : isAudit ? audit : isActivity ? activity : isCatalog || isPlans ? [] :
+          isSubscriptions ? { summary: { trial: 0, active: 2, suspended: 0, expired: 0, upcoming_renewals: 0 } } : tenants; }
+      };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Platform Admin", role: "superadmin" };
+  await context.initializeAuthenticatedView();
+  context.render();
+  assert.equal(activityRequests[0], "/api/superadmin/activity?page=1");
+
+  function metricValues() {
+    const workspaceMetrics = findAll(root, function (node) { return node.attributes["aria-label"] === "Workspace metrics"; })[0];
+    return findAll(workspaceMetrics, function (node) { return node.className === "card superadmin-metric"; })
+      .map(function (node) { return findAll(node, function (child) { return child.tag === "strong"; })[0].textContent; });
+  }
+
+  assert.deepEqual(metricValues(), ["2", "1", "1", "5"]);
+  const firstRow = findAll(root, function (node) { return node.tag === "tr" && node.textContent.includes("First"); })[0];
+  const suspend = findAll(firstRow, function (node) { return node.tag === "button"; })[0];
+  await suspend.events.click();
+  assert.deepEqual(metricValues(), ["2", "0", "2", "5"]);
+  assert.match(root.textContent, /FirstfirstSuspended/);
+
+  failList = true;
+  await assert.rejects(context.loadTenantRecords(), /List unavailable/);
+  context.render();
+  assert.deepEqual(metricValues(), ["Unavailable", "Unavailable", "Unavailable", "Unavailable"]);
+  assert.match(root.textContent, /Workspace data could not be loaded/);
+  failList = false;
+  const retry = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Retry"; })[0];
+  await retry.events.click();
+  assert.deepEqual(metricValues(), ["2", "0", "2", "5"]);
+
+  const viewAudit = findAll(root, function (node) { return node.tag === "button" && node.textContent === "View audit log"; })[0];
+  await viewAudit.events.click();
+  assert.match(root.textContent, /Audit log could not be loaded: List unavailable/);
+  failAudit = false;
+  const retryAudit = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Retry audit log"; })[0];
+  await retryAudit.events.click();
+  assert.match(root.textContent, /First \(first\)platform@example.test/);
+  const next = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Next"; })[0];
+  await next.events.click();
+  assert.match(root.textContent, /Page 2 of 2/);
+  assert.match(root.textContent, /CreatedFirst \(first\)/);
+  const reactivate = findAll(root, function (node) { return node.tag === "tr" && node.textContent.includes("Firstfirst"); })[0];
+  await findAll(reactivate, function (node) { return node.tag === "button"; })[0].events.click();
+  assert.match(root.textContent, /Page 1 of 2/);
+  assert.equal(auditRequests.at(-1), "/api/superadmin/audit-log?page=1");
+
+  assert.match(root.textContent, /Recent Platform Activity/);
+  assert.match(root.textContent, /Workspace suspendedFirstSuperadmin #3Succeeded/);
+  const dateInputs = findAll(root, function (node) { return node.tag === "input" && node.attributes.type === "date"; });
+  dateInputs[0].value = "2026-03-01";
+  dateInputs[1].value = "2026-03-02";
+  const activitySelects = findAll(root, function (node) { return node.tag === "select"; });
+  activitySelects[0].value = "2";
+  activitySelects[1].value = "WORKSPACE_SUSPENDED";
+  const filterForm = findAll(root, function (node) {
+    return node.tag === "form" && node.textContent.includes("Apply activity filters");
+  })[0];
+  await filterForm.events.submit({ preventDefault: function () {} });
+  assert.equal(activityRequests.at(-1), "/api/superadmin/activity?page=1&from=2026-03-01&to=2026-03-02&workspace_id=2&event_type=WORKSPACE_SUSPENDED");
+  const nextActivity = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Next activity"; })[0];
+  await nextActivity.events.click();
+  assert.match(root.textContent, /Workspace createdFirstSuperadmin #3Succeeded/);
+  assert.match(activityRequests.at(-1), /page=2/);
+  failActivity = true;
+  await context.loadPlatformActivity(1);
+  assert.match(root.textContent, /Platform activity could not be loaded: List unavailable/);
+  failActivity = false;
+  const retryActivity = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Retry activity"; })[0];
+  await retryActivity.events.click();
+  assert.match(root.textContent, /Workspace suspendedFirstSuperadmin #3Succeeded/);
+});
+
+test("a stale activity response cannot overwrite a newer page", async function () {
+  const root = new Element("root");
+  const pending = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: function () {
+      return new Promise(function (resolve) { pending.push(resolve); });
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Platform Admin", role: "superadmin" };
+
+  const first = context.loadPlatformActivity(1);
+  const second = context.loadPlatformActivity(2);
+  pending[1]({
+    ok: true, status: 200, json: async function () {
+      return { items: [], page: 2, pages: 2, total: 11 };
+    }
+  });
+  await second;
+  pending[0]({
+    ok: false, status: 500, json: async function () { return { error: "Old request failed" }; }
+  });
+  await first;
+  assert.equal(context.S.platformActivity.page, 2);
+  assert.equal(context.S.platformActivityError, "");
+  assert.match(root.textContent, /Page 2 of 2/);
+});
+
+test("feature panel filters the catalog and saves workspace overrides", async function () {
+  const root = new Element("root");
+  let saved = null;
+  const features = [
+    { id: 1, code: "AI_COPILOT", name: "AI Copilot", description: "Future assistant", category: "AI",
+      default_enabled: false, override_enabled: null, enabled: false, source: "default", enabled_tenants: 0, disabled_tenants: 1 },
+    { id: 2, code: "FORECASTING", name: "Forecasting", description: "Revenue forecasting", category: "Sales",
+      default_enabled: true, override_enabled: null, enabled: true, source: "default", enabled_tenants: 1, disabled_tenants: 0 }
+  ];
+  const tenant = { id: 1, name: "First", slug: "first", status: "active", user_count: 2, lead_count: 0, created_at: "2026-01-01" };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      let payload;
+      if (url === "/api/superadmin/tenants") payload = [tenant];
+      else if (url === "/api/superadmin/features") payload = features;
+      else if (url === "/api/superadmin/plans") payload = [];
+      else if (url === "/api/superadmin/subscriptions?page=1") payload = { summary: { trial: 0, active: 1, suspended: 0, expired: 0, upcoming_renewals: 0 } };
+      else if (url.startsWith("/api/superadmin/activity")) payload = { items: [], page: 1, pages: 0 };
+      else if (url.startsWith("/api/superadmin/tenants/1/features")) {
+        if (options.method === "PATCH") {
+          saved = JSON.parse(options.body);
+          saved.features.forEach(function (change) {
+            const feature = features.find(function (item) { return item.code === change.code; });
+            feature.override_enabled = change.enabled;
+            feature.enabled = change.enabled === null ? feature.default_enabled : change.enabled;
+            feature.source = change.enabled === null ? "default" : "override";
+          });
+          payload = { updated: saved.features.length };
+        } else {
+          payload = { workspace: tenant, features: features, history: { items: saved ? [{
+            feature_code: "AI_COPILOT", previous_override: null, new_override: 1, new_enabled: 1,
+            actor_email: "platform@example.test", occurred_at: "2026-01-01T00:00:00Z"
+          }] : [], page: 1, pages: saved ? 1 : 0 } };
+        }
+      } else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return payload; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Platform Admin", role: "superadmin" };
+  await context.initializeAuthenticatedView();
+  assert.match(root.textContent, /AI CopilotAI_COPILOTFuture assistantAI01/);
+  let panel = findAll(root, function (node) { return node.attributes["aria-label"] === "Feature management"; })[0];
+  findAll(panel, function (node) { return node.tag === "select"; })[1].value = "enabled";
+  let catalogForm = findAll(panel, function (node) { return node.tag === "form"; })[0];
+  catalogForm.events.submit({ preventDefault: function () {} });
+  panel = findAll(root, function (node) { return node.attributes["aria-label"] === "Feature management"; })[0];
+  const sortedRows = findAll(panel, function (node) { return node.tag === "tbody"; })[0].children;
+  assert.match(sortedRows[0].textContent, /Forecasting/);
+  findAll(panel, function (node) { return node.tag === "select"; })[0].value = "Sales";
+  catalogForm = findAll(panel, function (node) { return node.tag === "form"; })[0];
+  catalogForm.events.submit({ preventDefault: function () {} });
+  panel = findAll(root, function (node) { return node.attributes["aria-label"] === "Feature management"; })[0];
+  assert.match(panel.textContent, /Forecasting/);
+  assert.doesNotMatch(panel.textContent, /AI Copilot/);
+  const search = findAll(root, function (node) { return node.tag === "input" && node.attributes.type === "search"; })[0];
+  search.value = "copilot";
+  findAll(panel, function (node) { return node.tag === "select"; })[0].value = "";
+  catalogForm = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Apply feature filters"); })[0];
+  catalogForm.events.submit({ preventDefault: function () {} });
+  panel = findAll(root, function (node) { return node.attributes["aria-label"] === "Feature management"; })[0];
+  assert.match(panel.textContent, /AI Copilot/);
+  assert.doesNotMatch(panel.textContent, /Forecasting/);
+
+  const row = findAll(root, function (node) { return node.tag === "tr" && node.textContent.includes("Firstfirst"); })[0];
+  await findAll(row, function (node) { return node.tag === "button" && node.textContent === "Features"; })[0].events.click();
+  const drawer = findAll(root, function (node) { return node.attributes["aria-label"] === "Workspace feature settings"; })[0];
+  const aiLabel = findAll(drawer, function (node) { return node.tag === "label" && node.textContent.includes("AI Copilot"); })[0];
+  const forecastLabel = findAll(drawer, function (node) { return node.tag === "label" && node.textContent.includes("Forecasting"); })[0];
+  findAll(aiLabel, function (node) { return node.tag === "select"; })[0].events.change({ target: { value: "enabled" } });
+  findAll(forecastLabel, function (node) { return node.tag === "select"; })[0].events.change({ target: { value: "disabled" } });
+  await findAll(drawer, function (node) { return node.tag === "button" && node.textContent === "Save feature changes"; })[0].events.click();
+  assert.deepEqual(saved, { features: [{ code: "AI_COPILOT", enabled: true }, { code: "FORECASTING", enabled: false }] });
+  assert.match(root.textContent, /2 feature changes saved/);
+  assert.match(root.textContent, /AI_COPILOT: Default → Enabled/);
+});
+
+test("subscription drawer displays history and saves workspace subscription changes", async function () {
+  const root = new Element("root");
+  let saved = null;
+  const subscription = { id: 8, workspace_id: 1, workspace_name: "First", plan_id: 2, plan_code: "PROFESSIONAL",
+    status: "active", start_date: "2026-01-01", renewal_date: null };
+  const tenant = { id: 1, name: "First", slug: "first", status: "active", user_count: 2, lead_count: 0,
+    created_at: "2026-01-01", subscription_id: 8, plan_name: "Professional", subscription_status: "active", renewal_date: null };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      let payload;
+      if (url === "/api/superadmin/tenants") payload = [tenant];
+      else if (url === "/api/superadmin/features") payload = [];
+      else if (url === "/api/superadmin/plans") payload = [{ id: 1, name: "Starter", is_active: true }, { id: 2, name: "Professional", is_active: true }];
+      else if (url === "/api/superadmin/subscriptions?page=1") payload = { summary: { trial: 0, active: 1, suspended: 0, expired: 0, upcoming_renewals: 0 } };
+      else if (url.startsWith("/api/superadmin/activity")) payload = { items: [], page: 1, pages: 0 };
+      else if (url.startsWith("/api/superadmin/subscriptions/8")) {
+        if (options.method === "PATCH") {
+          saved = JSON.parse(options.body);
+          Object.assign(subscription, saved, { plan_code: "STARTER" });
+          Object.assign(tenant, { plan_name: "Starter", subscription_status: saved.status, renewal_date: saved.renewal_date });
+          payload = { updated: true };
+        } else payload = { subscription: subscription, history: { items: [{ action: "subscription_created",
+          occurred_at: "2026-01-01T00:00:00Z", actor_email: "System", before: null,
+          after: { plan_code: "PROFESSIONAL", status: "active", start_date: "2026-01-01", renewal_date: null } }], page: 1, pages: 1 } };
+      } else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return payload; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Platform Admin", role: "superadmin" };
+  await context.initializeAuthenticatedView();
+  assert.match(root.textContent, /Subscription Overview/);
+  const row = findAll(root, function (node) { return node.tag === "tr" && node.textContent.includes("Firstfirst"); })[0];
+  assert.match(row.textContent, /ProfessionalactiveNot set/);
+  await findAll(row, function (node) { return node.tag === "button" && node.textContent === "Subscription"; })[0].events.click();
+  const drawer = findAll(root, function (node) { return node.attributes["aria-label"] === "Workspace subscription"; })[0];
+  assert.match(drawer.textContent, /Subscription history/);
+  assert.match(drawer.textContent, /System/);
+  const selects = findAll(drawer, function (node) { return node.tag === "select"; });
+  selects[0].events.change({ target: { value: "1" } });
+  selects[1].events.change({ target: { value: "trial" } });
+  const dates = findAll(drawer, function (node) { return node.tag === "input" && node.attributes.type === "date"; });
+  dates[1].events.change({ target: { value: "2026-12-31" } });
+  await findAll(drawer, function (node) { return node.tag === "form"; })[0].events.submit({ preventDefault: function () {} });
+  assert.deepEqual(saved, { plan_id: 1, status: "trial", start_date: "2026-01-01", renewal_date: "2026-12-31" });
+  assert.match(root.textContent, /Subscription changes saved/);
+  assert.match(root.textContent, /Startertrial2026-12-31/);
+});
+
+test("forecasting is removed from tenant views when the server disables it", async function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function () {
+      return {
+        ok: false, status: 403,
+        headers: { get: function () { return "disabled"; } },
+        json: async function () { return { code: "FEATURE_DISABLED", feature: "FORECASTING", error: "Forecasting is not enabled" }; }
+      };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Tenant admin", role: "admin" };
+  context.S.config = { currency: "$", features: { FORECASTING: true } };
+  context.S.targetSummary = {
+    year: 2026, annual_target: 100, weight_source: "equal",
+    totals: { actual: 50, weighted_forecast: 80 },
+    months: [{ month: 1, target: 100, actual: 50, weighted_forecast: 80, attainment: 50 }]
+  };
+  assert.equal(await context.loadForecast(), null);
+  assert.equal(context.S.config.features.FORECASTING, false);
+  const summary = context.targetSummaryView();
+  assert.match(summary.textContent, /Annual target/);
+  assert.doesNotMatch(summary.textContent, /Weighted forecast/);
+});

@@ -21,7 +21,18 @@ var S = {
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
   customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
   registryFile: null, registryImportResult: null,
-  tenantRecords: [], tenantCreated: null,
+  tenantRecords: [], tenantRecordsLoaded: false, tenantCreated: null,
+  auditLogOpen: false, auditLog: null, auditLogPage: 1, auditLogLoading: false, auditLogError: "",
+  platformActivity: null, platformActivityPage: 1, platformActivityLoading: false, platformActivityError: "",
+  platformActivityFilters: { from: "", to: "", workspace_id: "", event_type: "" },
+  featureCatalog: null, featureCatalogLoading: false, featureCatalogError: "",
+  featureFilters: { search: "", category: "", sort: "name" },
+  featureWorkspace: null, featureWorkspaceId: null, featureWorkspacePage: 1, featureWorkspaceLoading: false,
+  featureWorkspaceError: "", featureDraft: null, featureSaving: false, featureMessage: "",
+  subscriptionOverview: null, subscriptionPlans: [], subscriptionOverviewLoading: false, subscriptionOverviewError: "",
+  subscriptionWorkspace: null, subscriptionWorkspaceId: null, subscriptionWorkspacePage: 1,
+  subscriptionWorkspaceLoading: false, subscriptionWorkspaceError: "", subscriptionDraft: null,
+  subscriptionSaving: false, subscriptionMessage: "",
   view: "dashboard", filters: { stage: "", product: "", owner: "", q: "" },
   form: null, pform: null, uform: null, report: null, rfrom: "", rto: "",
   msg: "", err: ""
@@ -31,6 +42,27 @@ var actWrap = null;
 var searchTimer = null;
 var customerSearchTimer = null;
 var customerSearchVersion = 0;
+var auditLogVersion = 0;
+var platformActivityVersion = 0;
+var featureCatalogVersion = 0;
+var featureWorkspaceVersion = 0;
+var featureSaveVersion = 0;
+var subscriptionOverviewVersion = 0;
+var subscriptionWorkspaceVersion = 0;
+var subscriptionSaveVersion = 0;
+var PLATFORM_ACTIVITY_EVENTS = [
+  ["WORKSPACE_CREATED", "Workspace created"],
+  ["WORKSPACE_SUSPENDED", "Workspace suspended"],
+  ["WORKSPACE_REACTIVATED", "Workspace reactivated"],
+  ["TENANT_ADMIN_CREATED", "Tenant admin created"],
+  ["TENANT_ADMIN_LOGIN", "Tenant admin logged in"],
+  ["FEATURE_ENABLED", "Feature enabled"],
+  ["FEATURE_DISABLED", "Feature disabled"],
+  ["SUBSCRIPTION_CREATED", "Subscription created"],
+  ["SUBSCRIPTION_CHANGED", "Subscription changed"],
+  ["SUBSCRIPTION_RENEWED", "Subscription renewed"],
+  ["SUBSCRIPTION_SUSPENDED", "Subscription suspended"]
+];
 
 // ---------- helpers ----------
 function add(n, kid) {
@@ -127,6 +159,13 @@ async function api(method, url, body) {
     body: body ? JSON.stringify(body) : undefined,
     credentials: "same-origin"
   });
+  var forecasting = res.headers && res.headers.get("X-LeadOx-Forecasting");
+  if (S.me && S.me.role !== "superadmin" && (forecasting === "enabled" || forecasting === "disabled")) {
+    if (!S.config.features) S.config.features = {};
+    var enabled = forecasting === "enabled";
+    if (S.config.features.FORECASTING !== enabled) S.forecast = null;
+    S.config.features.FORECASTING = enabled;
+  }
   var data = await res.json().catch(function () { return {}; });
   if (res.status === 401 && url !== "/api/login" && url !== "/api/me") {
     S.me = null; S.err = "Please sign in again"; render();
@@ -164,12 +203,23 @@ async function loadFollowupPage(page) {
   S.followupsPage = data.page;
 }
 
+function forecastingEnabled() { return Boolean(S.config.features && S.config.features.FORECASTING); }
+
+async function loadForecast() {
+  if (!forecastingEnabled()) return null;
+  try { return await api("GET", "/api/forecast?period=" + encodeURIComponent(S.forecastPeriod)); }
+  catch (error) {
+    if (error.data && error.data.code === "FEATURE_DISABLED" && error.data.feature === "FORECASTING") return null;
+    throw error;
+  }
+}
+
 async function loadAll() {
   var r = await Promise.all([
     api("GET", "/api/products"),
     api("GET", "/api/overview"),
     api("GET", "/api/leads?page=1&page_size=" + S.leadsPageSize),
-    api("GET", "/api/forecast?period=" + S.forecastPeriod),
+    loadForecast(),
     api("GET", "/api/targets/" + S.targetYear)
   ]);
   S.products = r[0];
@@ -211,11 +261,189 @@ async function initializeAuthenticatedView() {
   }
   if (S.me.role === "superadmin") {
     S.view = "tenants";
-    S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+    await Promise.all([loadTenantRecords(), loadPlatformActivity(1), loadFeatureCatalog(), loadSubscriptionOverview()]);
     return;
   }
   S.view = "dashboard";
   await loadAll();
+}
+
+async function loadSubscriptionOverview() {
+  var version = ++subscriptionOverviewVersion;
+  S.subscriptionOverviewLoading = true; S.subscriptionOverviewError = "";
+  try {
+    var results = await Promise.all([api("GET", "/api/superadmin/subscriptions?page=1"), api("GET", "/api/superadmin/plans")]);
+    if (version !== subscriptionOverviewVersion) return;
+    S.subscriptionOverview = results[0]; S.subscriptionPlans = results[1];
+  } catch (error) {
+    if (version !== subscriptionOverviewVersion) return;
+    S.subscriptionOverview = null; S.subscriptionPlans = []; S.subscriptionOverviewError = error.message;
+  }
+  S.subscriptionOverviewLoading = false;
+  render();
+}
+
+async function loadSubscriptionWorkspace(id, page, resetDraft) {
+  var version = ++subscriptionWorkspaceVersion;
+  S.subscriptionWorkspaceId = id; S.subscriptionWorkspacePage = page;
+  S.subscriptionWorkspaceLoading = true; S.subscriptionWorkspaceError = "";
+  if (resetDraft) S.subscriptionDraft = null;
+  render();
+  try {
+    var result = await api("GET", "/api/superadmin/subscriptions/" + id + "?history_page=" + page);
+    if (version !== subscriptionWorkspaceVersion) return;
+    S.subscriptionWorkspace = result;
+    if (!S.subscriptionDraft) {
+      var subscription = result.subscription;
+      S.subscriptionDraft = { plan_id: subscription.plan_id, status: subscription.status,
+        start_date: subscription.start_date, renewal_date: subscription.renewal_date || "" };
+    }
+  } catch (error) {
+    if (version !== subscriptionWorkspaceVersion) return;
+    S.subscriptionWorkspace = null; S.subscriptionWorkspaceError = error.message;
+  }
+  S.subscriptionWorkspaceLoading = false;
+  render();
+}
+
+async function saveSubscriptionWorkspace() {
+  if (S.subscriptionSaving || !S.subscriptionWorkspace || !S.subscriptionDraft) return;
+  var id = S.subscriptionWorkspaceId;
+  var version = ++subscriptionSaveVersion;
+  var draft = S.subscriptionDraft;
+  S.subscriptionSaving = true; S.subscriptionWorkspaceError = ""; S.subscriptionMessage = "";
+  render();
+  try {
+    var result = await api("PATCH", "/api/superadmin/subscriptions/" + id, {
+      plan_id: Number(draft.plan_id), status: draft.status,
+      start_date: draft.start_date, renewal_date: draft.renewal_date || null
+    });
+    if (version !== subscriptionSaveVersion || S.subscriptionWorkspaceId !== id) return;
+    S.subscriptionMessage = result.updated ? "Subscription changes saved." : "No subscription changes to save.";
+    await Promise.all([loadSubscriptionWorkspace(id, 1, true), loadSubscriptionOverview(), loadTenantRecords(),
+      loadPlatformActivity(1), S.auditLogOpen ? loadAuditLog(1) : Promise.resolve()]);
+  } catch (error) {
+    if (version === subscriptionSaveVersion && S.subscriptionWorkspaceId === id) S.subscriptionWorkspaceError = error.message;
+  } finally {
+    if (version === subscriptionSaveVersion) { S.subscriptionSaving = false; render(); }
+  }
+}
+
+async function loadFeatureCatalog() {
+  var version = ++featureCatalogVersion;
+  S.featureCatalogLoading = true; S.featureCatalogError = "";
+  try {
+    var result = await api("GET", "/api/superadmin/features");
+    if (version !== featureCatalogVersion) return;
+    S.featureCatalog = result;
+  } catch (error) {
+    if (version !== featureCatalogVersion) return;
+    S.featureCatalog = null; S.featureCatalogError = error.message;
+  }
+  S.featureCatalogLoading = false;
+  render();
+}
+
+async function loadFeatureWorkspace(id, page, resetDraft) {
+  var version = ++featureWorkspaceVersion;
+  S.featureWorkspaceId = id; S.featureWorkspacePage = page;
+  S.featureWorkspaceLoading = true; S.featureWorkspaceError = "";
+  if (resetDraft) S.featureDraft = null;
+  render();
+  try {
+    var result = await api("GET", "/api/superadmin/tenants/" + id + "/features?history_page=" + page);
+    if (version !== featureWorkspaceVersion) return;
+    S.featureWorkspace = result;
+    if (!S.featureDraft) S.featureDraft = {};
+    result.features.forEach(function (feature) {
+      if (!Object.prototype.hasOwnProperty.call(S.featureDraft, feature.code)) S.featureDraft[feature.code] = feature.override_enabled;
+    });
+  } catch (error) {
+    if (version !== featureWorkspaceVersion) return;
+    S.featureWorkspace = null; S.featureWorkspaceError = error.message;
+  }
+  S.featureWorkspaceLoading = false;
+  render();
+}
+
+async function saveFeatureWorkspace() {
+  if (S.featureSaving || !S.featureWorkspace) return;
+  var id = S.featureWorkspaceId;
+  var changes = S.featureWorkspace.features.filter(function (feature) {
+    return S.featureDraft[feature.code] !== feature.override_enabled;
+  }).map(function (feature) { return { code: feature.code, enabled: S.featureDraft[feature.code] }; });
+  if (!changes.length) { S.featureMessage = "No feature changes to save."; render(); return; }
+  var version = ++featureSaveVersion;
+  S.featureSaving = true; S.featureWorkspaceError = ""; S.featureMessage = "";
+  render();
+  try {
+    var result = await api("PATCH", "/api/superadmin/tenants/" + id + "/features", { features: changes });
+    if (version !== featureSaveVersion || S.featureWorkspaceId !== id) return;
+    S.featureMessage = result.updated + (result.updated === 1 ? " feature change saved." : " feature changes saved.");
+    await Promise.all([loadFeatureWorkspace(id, 1, true), loadFeatureCatalog(), loadPlatformActivity(1),
+      S.auditLogOpen ? loadAuditLog(1) : Promise.resolve()]);
+  } catch (error) {
+    if (version === featureSaveVersion && S.featureWorkspaceId === id) S.featureWorkspaceError = error.message;
+  } finally {
+    if (version === featureSaveVersion) {
+      S.featureSaving = false;
+      render();
+    }
+  }
+}
+
+async function loadPlatformActivity(page) {
+  var version = ++platformActivityVersion;
+  S.platformActivityPage = page;
+  S.platformActivityLoading = true;
+  S.platformActivityError = "";
+  S.platformActivity = null;
+  render();
+  var params = new URLSearchParams({ page: String(page) });
+  Object.keys(S.platformActivityFilters).forEach(function (key) {
+    if (S.platformActivityFilters[key]) params.set(key, S.platformActivityFilters[key]);
+  });
+  try {
+    var result = await api("GET", "/api/superadmin/activity?" + params.toString());
+    if (version !== platformActivityVersion) return;
+    S.platformActivity = result;
+  } catch (error) {
+    if (version !== platformActivityVersion) return;
+    S.platformActivityError = error.message;
+  }
+  S.platformActivityLoading = false;
+  render();
+}
+
+async function loadTenantRecords() {
+  S.tenantRecordsLoaded = false;
+  S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+  S.tenantRecordsLoaded = true;
+}
+
+async function loadAuditLog(page) {
+  var version = ++auditLogVersion;
+  S.auditLogPage = page;
+  S.auditLogLoading = true;
+  S.auditLogError = "";
+  S.auditLog = null;
+  render();
+  try {
+    var result = await api("GET", "/api/superadmin/audit-log?page=" + page);
+    if (version !== auditLogVersion) return;
+    S.auditLog = result;
+  } catch (error) {
+    if (version !== auditLogVersion) return;
+    S.auditLogError = error.message;
+  }
+  S.auditLogLoading = false;
+  render();
+}
+
+async function refreshSuperadminData() {
+  var requests = [loadTenantRecords(), loadPlatformActivity(1), loadFeatureCatalog(), loadSubscriptionOverview()];
+  if (S.auditLogOpen) requests.push(loadAuditLog(1));
+  await Promise.all(requests);
 }
 
 function render() {
@@ -240,7 +468,16 @@ function go(view) {
 async function logout() {
   try {
     await api("POST", "/api/logout");
-    S.me = null; S.err = ""; render();
+    auditLogVersion++; platformActivityVersion++; featureCatalogVersion++; featureWorkspaceVersion++; featureSaveVersion++;
+    subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
+    S.me = null; S.err = ""; S.auditLogOpen = false; S.auditLog = null;
+    S.auditLogError = ""; S.tenantCreated = null; S.platformActivity = null;
+    S.platformActivityError = ""; S.platformActivityFilters = { from: "", to: "", workspace_id: "", event_type: "" };
+    S.featureCatalog = null; S.featureWorkspace = null; S.featureWorkspaceId = null; S.featureDraft = null; S.featureSaving = false;
+    S.featureFilters = { search: "", category: "", sort: "name" }; S.featureMessage = "";
+    S.subscriptionOverview = null; S.subscriptionPlans = []; S.subscriptionWorkspace = null; S.subscriptionWorkspaceId = null;
+    S.subscriptionDraft = null; S.subscriptionSaving = false; S.subscriptionMessage = "";
+    render();
   } catch (e) {
     S.err = "Could not sign out: " + e.message;
     render();
@@ -298,6 +535,221 @@ function changePasswordView() {
     el("button", { type: "submit", class: "primary" }, "Update password")));
 }
 
+function platformActivityView() {
+  var filters = S.platformActivityFilters;
+  var from = el("input", { type: "date", value: filters.from });
+  var to = el("input", { type: "date", value: filters.to });
+  var workspace = el("select", { value: filters.workspace_id },
+    el("option", { value: "" }, "All workspaces"),
+    S.tenantRecords.map(function (tenant) { return el("option", { value: String(tenant.id) }, tenant.name); }));
+  var eventType = el("select", { value: filters.event_type },
+    el("option", { value: "" }, "All events"),
+    PLATFORM_ACTIVITY_EVENTS.map(function (event) { return el("option", { value: event[0] }, event[1]); }));
+  var filterForm = el("form", { onSubmit: function (event) {
+    event.preventDefault();
+    S.platformActivityFilters = { from: from.value, to: to.value, workspace_id: workspace.value, event_type: eventType.value };
+    return loadPlatformActivity(1);
+  } },
+    el("div", { class: "grid" }, label("From (UTC)", from), label("To (UTC)", to),
+      label("Workspace", workspace), label("Event", eventType)),
+    el("button", { type: "submit" }, "Apply activity filters"));
+  var activity = S.platformActivity;
+  return el("section", { class: "card platform-activity", "aria-label": "Recent platform activity" },
+    el("h2", {}, "Recent Platform Activity"),
+    el("p", { class: "platform-activity-intro" }, "Platform events recorded since this feature was enabled. Times are UTC."),
+    filterForm,
+    S.platformActivityLoading ? el("p", {}, "Loading platform activity...") : null,
+    S.platformActivityError ? el("div", {},
+      el("p", { class: "error" }, "Platform activity could not be loaded: " + S.platformActivityError),
+      el("button", { onClick: function () { return loadPlatformActivity(S.platformActivityPage); } }, "Retry activity")) : null,
+    activity && !activity.items.length ? el("p", {}, "No platform activity found.") : null,
+    activity && activity.items.length ? el("ol", { class: "platform-timeline" },
+      activity.items.map(function (item) {
+        var actor = item.performed_by_role === "superadmin" ? "Superadmin" :
+          item.performed_by_role === "admin" ? "Tenant admin" : item.performed_by_role;
+        var workspaceName = item.workspace_name || item.workspace_slug || "Platform";
+        return el("li", {},
+          el("time", { datetime: item.created_at }, item.created_at.slice(0, 19).replace("T", " ") + " UTC"),
+          el("div", { class: "platform-timeline-detail" },
+            el("strong", {}, item.description),
+            el("span", {}, workspaceName + (item.feature_code ? " · " + item.feature_code : "")),
+            el("small", {}, actor + (item.performed_by === null ? "" : " #" + item.performed_by))),
+          el("span", { class: "platform-activity-status platform-activity-status-" + item.status },
+            item.status === "success" ? "Succeeded" : item.status === "failure" ? "Failed" : item.status === "pending" ? "Pending" : item.status));
+      })) : null,
+    activity ? el("div", { class: "platform-activity-pages" },
+      el("button", { disabled: activity.page <= 1, onClick: function () { return loadPlatformActivity(activity.page - 1); } }, "Previous activity"),
+      el("span", {}, "Page " + activity.page + " of " + Math.max(1, activity.pages)),
+      el("button", { disabled: activity.page >= activity.pages, onClick: function () { return loadPlatformActivity(activity.page + 1); } }, "Next activity"),
+      el("button", { onClick: function () { return loadPlatformActivity(activity.page); } }, "Refresh activity")) : null);
+}
+
+function featureCatalogView() {
+  var filters = S.featureFilters;
+  var search = el("input", { type: "search", value: filters.search, placeholder: "Feature name or code" });
+  var categories = Array.from(new Set((S.featureCatalog || []).map(function (feature) { return feature.category; }))).sort();
+  var category = el("select", { value: filters.category }, el("option", { value: "" }, "All categories"),
+    categories.map(function (item) { return el("option", { value: item }, item); }));
+  var sort = el("select", { value: filters.sort }, options([
+    { value: "name", label: "Feature name" }, { value: "category", label: "Category" },
+    { value: "enabled", label: "Most enabled tenants" }, { value: "disabled", label: "Most disabled tenants" }
+  ]));
+  var filtered = (S.featureCatalog || []).filter(function (feature) {
+    var query = filters.search.trim().toLowerCase();
+    return (!filters.category || feature.category === filters.category) &&
+      (!query || (feature.name + " " + feature.code + " " + feature.description).toLowerCase().indexOf(query) >= 0);
+  }).sort(function (a, b) {
+    if (filters.sort === "enabled") return b.enabled_tenants - a.enabled_tenants || a.name.localeCompare(b.name);
+    if (filters.sort === "disabled") return b.disabled_tenants - a.disabled_tenants || a.name.localeCompare(b.name);
+    if (filters.sort === "category") return a.category.localeCompare(b.category) || a.name.localeCompare(b.name);
+    return a.name.localeCompare(b.name);
+  });
+  return el("section", { class: "card", "aria-label": "Feature management" },
+    el("h2", {}, "Feature Management"),
+    el("p", { class: "muted" }, "Counts include suspended workspaces. Settings do not install future features. Manage overrides from a workspace's Features action."),
+    el("form", { onSubmit: function (event) {
+      event.preventDefault();
+      S.featureFilters = { search: search.value, category: category.value, sort: sort.value };
+      render();
+    } },
+      el("div", { class: "grid" }, label("Search features", search), label("Feature category", category), label("Sort features", sort)),
+      el("button", { type: "submit" }, "Apply feature filters")),
+    S.featureCatalogLoading ? el("p", {}, "Loading features...") : null,
+    S.featureCatalogError ? el("div", {}, el("p", { class: "error" }, "Features could not be loaded: " + S.featureCatalogError),
+      el("button", { onClick: loadFeatureCatalog }, "Retry features")) : null,
+    S.featureCatalog && !filtered.length ? el("p", {}, "No features match these filters.") : null,
+    S.featureCatalog && filtered.length ? table(["Feature", "Category", "Enabled tenants", "Disabled tenants"],
+      filtered.map(function (feature) {
+        return [el("div", { class: "tenant-identity" }, el("strong", {}, feature.name), el("span", {}, feature.code), el("span", {}, feature.description)),
+          feature.category, String(feature.enabled_tenants), String(feature.disabled_tenants)];
+      }), [2, 3]) : null);
+}
+
+function featureWorkspaceView() {
+  if (S.featureWorkspaceId === null) return null;
+  var data = S.featureWorkspace;
+  function overrideText(value) { return value === null ? "Default" : value ? "Enabled" : "Disabled"; }
+  return el("aside", { class: "feature-drawer", "aria-label": "Workspace feature settings" },
+    el("div", { class: "feature-drawer-heading" },
+      el("h2", {}, data ? "Features: " + data.workspace.name : "Workspace features"),
+      el("button", { disabled: S.featureSaving, onClick: function () {
+        featureWorkspaceVersion++; S.featureWorkspaceId = null; S.featureWorkspace = null;
+        S.featureDraft = null; S.featureMessage = ""; render();
+      } }, "Close features")),
+    el("p", {}, "Overrides take precedence over the system default. Changes are saved together; enabling a future feature does not install it."),
+    S.featureWorkspaceLoading ? el("p", {}, "Loading workspace features...") : null,
+    S.featureWorkspaceError ? el("div", {}, el("p", { class: "error" }, "Feature settings: " + S.featureWorkspaceError),
+      !data ? el("button", { onClick: function () { return loadFeatureWorkspace(S.featureWorkspaceId, S.featureWorkspacePage, !S.featureDraft); } }, "Retry workspace features") : null) : null,
+    S.featureMessage ? el("p", { class: "notice" }, S.featureMessage) : null,
+    data && S.featureDraft ? el("div", {},
+      data.features.map(function (feature) {
+        var current = S.featureDraft[feature.code];
+        var selector = el("select", {
+          value: current === null ? "default" : current ? "enabled" : "disabled",
+          disabled: S.featureSaving,
+          onChange: function (event) {
+            S.featureDraft[feature.code] = event.target.value === "default" ? null : event.target.value === "enabled";
+          }
+        },
+          el("option", { value: "default" }, "Use default (" + (feature.default_enabled ? "enabled" : "disabled") + ")"),
+          el("option", { value: "enabled" }, "Enabled"),
+          el("option", { value: "disabled" }, "Disabled"));
+        return el("div", { class: "feature-drawer-item" },
+          label(feature.name + " (" + feature.code + ")", selector),
+          el("small", {}, feature.description),
+          el("small", {}, "Current: " + (feature.enabled ? "Enabled" : "Disabled") + " · " + feature.source));
+      }),
+      el("button", { class: "primary", disabled: S.featureSaving || S.featureWorkspaceLoading, onClick: saveFeatureWorkspace },
+        S.featureSaving ? "Saving..." : "Save feature changes"),
+      el("h3", {}, "Activation history"),
+      data.history.items.length ? el("ol", { class: "feature-history" }, data.history.items.map(function (entry) {
+        return el("li", {},
+          el("strong", {}, entry.feature_code + ": " + overrideText(entry.previous_override) + " → " + overrideText(entry.new_override)),
+          el("small", {}, entry.occurred_at + " · " + entry.actor_email + " · Effective: " + (entry.new_enabled ? "Enabled" : "Disabled")));
+      })) : el("p", {}, "No feature changes recorded for this workspace."),
+      el("div", { class: "platform-activity-pages" },
+        el("button", { disabled: data.history.page <= 1 || S.featureSaving || S.featureWorkspaceLoading, onClick: function () {
+          return loadFeatureWorkspace(S.featureWorkspaceId, data.history.page - 1, false);
+        } }, "Previous feature history"),
+        el("span", {}, "Page " + data.history.page + " of " + Math.max(1, data.history.pages)),
+        el("button", { disabled: data.history.page >= data.history.pages || S.featureSaving || S.featureWorkspaceLoading, onClick: function () {
+          return loadFeatureWorkspace(S.featureWorkspaceId, data.history.page + 1, false);
+        } }, "Next feature history"))) : null);
+}
+
+function subscriptionOverviewView() {
+  var overview = S.subscriptionOverview;
+  var summary = overview && overview.summary;
+  var metrics = summary ? [
+    ["Trial accounts", summary.trial], ["Active accounts", summary.active],
+    ["Suspended accounts", summary.suspended], ["Expired accounts", summary.expired],
+    ["Upcoming renewals", summary.upcoming_renewals]
+  ] : [];
+  return el("section", { class: "card", "aria-label": "Subscription overview" },
+    el("h2", {}, "Subscription Overview"),
+    el("p", { class: "muted" }, "Renewals include all statuses from today through 30 days ahead (UTC). Subscription status does not change workspace access."),
+    S.subscriptionOverviewLoading ? el("p", {}, "Loading subscriptions...") : null,
+    S.subscriptionOverviewError ? el("div", {},
+      el("p", { class: "error" }, "Subscriptions could not be loaded: " + S.subscriptionOverviewError),
+      el("button", { onClick: loadSubscriptionOverview }, "Retry subscriptions")) : null,
+    summary ? el("div", { class: "superadmin-metrics" }, metrics.map(function (metric) {
+      return el("div", { class: "card superadmin-metric" }, el("span", {}, metric[0]), el("strong", {}, String(metric[1])));
+    })) : null);
+}
+
+function subscriptionWorkspaceView() {
+  if (S.subscriptionWorkspaceId === null) return null;
+  var data = S.subscriptionWorkspace;
+  var draft = S.subscriptionDraft;
+  function snapshotText(snapshot) {
+    return snapshot ? snapshot.plan_code + " · " + snapshot.status + " · Start " + snapshot.start_date +
+      " · Renewal " + (snapshot.renewal_date || "Not set") : "None";
+  }
+  return el("aside", { class: "feature-drawer", "aria-label": "Workspace subscription" },
+    el("div", { class: "feature-drawer-heading" },
+      el("h2", {}, data ? "Subscription: " + data.subscription.workspace_name : "Workspace subscription"),
+      el("button", { disabled: S.subscriptionSaving, onClick: function () {
+        subscriptionWorkspaceVersion++; S.subscriptionWorkspaceId = null; S.subscriptionWorkspace = null;
+        S.subscriptionDraft = null; S.subscriptionMessage = ""; render();
+      } }, "Close subscription")),
+    el("p", {}, "Changes are administrative records only; billing and automatic access changes are not enabled."),
+    S.subscriptionWorkspaceLoading ? el("p", {}, "Loading subscription...") : null,
+    S.subscriptionWorkspaceError ? el("div", {}, el("p", { class: "error" }, "Subscription: " + S.subscriptionWorkspaceError),
+      !data ? el("button", { onClick: function () { return loadSubscriptionWorkspace(S.subscriptionWorkspaceId, S.subscriptionWorkspacePage, !S.subscriptionDraft); } }, "Retry workspace subscription") : null) : null,
+    S.subscriptionMessage ? el("p", { class: "notice" }, S.subscriptionMessage) : null,
+    data && draft ? el("form", { onSubmit: function (event) { event.preventDefault(); return saveSubscriptionWorkspace(); } },
+      label("Plan", el("select", { value: String(draft.plan_id), disabled: S.subscriptionSaving || !S.subscriptionPlans.length,
+        onChange: function (event) { draft.plan_id = Number(event.target.value); } },
+        S.subscriptionPlans.filter(function (plan) { return plan.is_active; }).map(function (plan) {
+          return el("option", { value: String(plan.id) }, plan.name);
+        }))),
+      label("Subscription status", el("select", { value: draft.status, disabled: S.subscriptionSaving,
+        onChange: function (event) { draft.status = event.target.value; } },
+        options([{ value: "trial", label: "Trial" }, { value: "active", label: "Active" },
+          { value: "suspended", label: "Suspended" }, { value: "expired", label: "Expired" }]))),
+      label("Start date (UTC)", el("input", { type: "date", required: true, value: draft.start_date, disabled: S.subscriptionSaving,
+        onChange: function (event) { draft.start_date = event.target.value; } })),
+      label("Renewal date (UTC)", el("input", { type: "date", value: draft.renewal_date, disabled: S.subscriptionSaving,
+        onChange: function (event) { draft.renewal_date = event.target.value; } })),
+      !S.subscriptionPlans.length ? el("p", { class: "error" }, "Plans are unavailable. Retry subscription overview before saving.") : null,
+      el("button", { type: "submit", class: "primary", disabled: S.subscriptionSaving || S.subscriptionWorkspaceLoading || !S.subscriptionPlans.length },
+        S.subscriptionSaving ? "Saving..." : "Save subscription"),
+      el("h3", {}, "Subscription history"),
+      data.history.items.length ? el("ol", { class: "feature-history" }, data.history.items.map(function (entry) {
+        return el("li", {}, el("strong", {}, entry.action === "subscription_created" ? "Subscription created" : "Subscription changed"),
+          el("small", {}, entry.occurred_at + " · " + entry.actor_email),
+          el("small", {}, snapshotText(entry.before) + " → " + snapshotText(entry.after)));
+      })) : el("p", {}, "No subscription history recorded."),
+      el("div", { class: "platform-activity-pages" },
+        el("button", { type: "button", disabled: data.history.page <= 1 || S.subscriptionSaving || S.subscriptionWorkspaceLoading, onClick: function () {
+          return loadSubscriptionWorkspace(S.subscriptionWorkspaceId, data.history.page - 1, false);
+        } }, "Previous subscription history"),
+        el("span", {}, "Page " + data.history.page + " of " + Math.max(1, data.history.pages)),
+        el("button", { type: "button", disabled: data.history.page >= data.history.pages || S.subscriptionSaving || S.subscriptionWorkspaceLoading, onClick: function () {
+          return loadSubscriptionWorkspace(S.subscriptionWorkspaceId, data.history.page + 1, false);
+        } }, "Next subscription history"))) : null);
+}
+
 function superadminView() {
   var name = el("input", { required: true, maxlength: "120", autocomplete: "organization" });
   var slug = el("input", { required: true, minlength: "3", maxlength: "40", pattern: "[a-z0-9]+(-[a-z0-9]+)*", placeholder: "acme-sales" });
@@ -313,7 +765,7 @@ function superadminView() {
         S.tenantCreated = await api("POST", "/api/superadmin/tenants", {
           name: name.value, slug: slug.value, admin_name: adminName.value, admin_email: adminEmail.value
         });
-        S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+        await refreshSuperadminData();
         form.reset();
       } catch (error) { S.err = error.message; }
       render();
@@ -335,14 +787,40 @@ function superadminView() {
           await api("PATCH", "/api/superadmin/tenants/" + tenant.id, {
             status: tenant.status === "active" ? "suspended" : "active"
           });
-          S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+          await refreshSuperadminData();
           S.err = "";
         } catch (error) { S.err = error.message; }
         render();
       }
     }, tenant.status === "active" ? "Suspend" : "Reactivate");
-    return [tenant.name, tenant.slug, tenant.status, String(tenant.user_count), String(tenant.lead_count), statusButton];
+    return [
+      el("div", { class: "tenant-identity" }, el("strong", {}, tenant.name), el("span", {}, tenant.slug)),
+      el("span", { class: "tenant-status tenant-status-" + tenant.status }, tenant.status === "active" ? "Active" : "Suspended"),
+      String(tenant.user_count), String(tenant.lead_count),
+      tenant.plan_name || "Unavailable", tenant.subscription_status || "Unavailable", tenant.renewal_date || "Not set",
+      tenant.created_at ? tenant.created_at.slice(0, 10) : "—",
+      statusButton,
+      el("button", { disabled: S.featureSaving || S.subscriptionSaving, onClick: function () {
+        subscriptionWorkspaceVersion++; S.subscriptionWorkspaceId = null; S.subscriptionWorkspace = null; S.subscriptionDraft = null;
+        S.featureWorkspace = null; S.featureMessage = "";
+        return loadFeatureWorkspace(tenant.id, 1, true);
+      } }, "Features"),
+      el("button", { disabled: S.subscriptionSaving || S.featureSaving || !tenant.subscription_id, onClick: function () {
+        featureWorkspaceVersion++; S.featureWorkspaceId = null; S.featureWorkspace = null; S.featureDraft = null;
+        S.subscriptionWorkspace = null; S.subscriptionMessage = "";
+        return loadSubscriptionWorkspace(tenant.subscription_id, 1, true);
+      } }, "Subscription")
+    ];
   });
+  var activeCount = S.tenantRecords.filter(function (tenant) { return tenant.status === "active"; }).length;
+  var suspendedCount = S.tenantRecords.filter(function (tenant) { return tenant.status === "suspended"; }).length;
+  var userCount = S.tenantRecords.reduce(function (total, tenant) { return total + tenant.user_count; }, 0);
+  var metrics = [
+    ["Total workspaces", S.tenantRecords.length],
+    ["Active workspaces", activeCount],
+    ["Suspended workspaces", suspendedCount],
+    ["Total users", userCount]
+  ];
   return el("div", {},
     el("header", {},
       el("strong", {}, "LeadOx Superadmin"),
@@ -355,14 +833,62 @@ function superadminView() {
       S.tenantCreated ? el("section", { class: "card notice" },
         el("h2", {}, "Workspace created"),
         el("p", {}, "Share this temporary credential with the tenant admin now. It will not be shown again."),
-        el("p", {}, "Email: " + S.tenantCreated.admin_email),
-        el("p", {}, "Temporary password: " + S.tenantCreated.temporary_password)) : null,
+        el("p", { class: "superadmin-credential" }, "Email: " + S.tenantCreated.admin_email),
+        el("p", { class: "superadmin-credential" }, "Temporary password: " + S.tenantCreated.temporary_password)) : null,
+      el("div", { class: "superadmin-heading" },
+        el("h1", {}, "Workspace overview"),
+        el("p", {}, "Manage your LeadOx workspaces and their access.")),
+      el("section", { class: "superadmin-metrics", "aria-label": "Workspace metrics" },
+        metrics.map(function (metric) {
+          return el("div", { class: "card superadmin-metric" },
+            el("span", {}, metric[0]),
+            el("strong", {}, S.tenantRecordsLoaded ? metric[1].toLocaleString() : "Unavailable"),
+            metric[0] === "Total users" ? el("small", {}, "Includes inactive users") : null);
+        })),
+      subscriptionOverviewView(),
+      platformActivityView(),
+      featureCatalogView(),
+      el("section", { class: "card tenant-list" },
+        el("div", { class: "tenant-list-heading" },
+          el("div", {}, el("h2", {}, "Tenant workspaces"),
+            el("p", {}, "Review workspace status and access."))),
+        !S.tenantRecordsLoaded ? el("div", { class: "tenant-empty" },
+          el("p", {}, "Workspace data could not be loaded."),
+          el("button", { onClick: async function () {
+            try { await loadTenantRecords(); S.err = ""; }
+            catch (error) { S.err = error.message; }
+            render();
+          } }, "Retry")) :
+          rows.length ? table(["Workspace", "Status", "Users", "Leads", "Plan", "Subscription status", "Renewal date", "Created (UTC)", "Action", "Features", "Subscription"], rows, [2, 3]) :
+            el("p", { class: "tenant-empty" }, "No workspaces available.")),
       form,
       el("section", { class: "card" },
-        el("h2", {}, "Tenant workspaces"),
-        el("div", { class: "table-wrap" }, table(
-          ["Workspace", "Slug", "Status", "Users", "Leads", "Action"], rows
-        )))));
+        el("h2", {}, "Platform audit log"),
+        el("p", {}, "Workspace, feature, and subscription changes, recorded from the time each capability was enabled."),
+        !S.auditLogOpen ? el("button", { onClick: function () {
+          S.auditLogOpen = true;
+          return loadAuditLog(1);
+        } }, "View audit log") :
+          el("div", {},
+            el("button", { onClick: function () { auditLogVersion++; S.auditLogOpen = false; S.auditLog = null; render(); } }, "Close audit log"),
+            S.auditLogLoading ? el("p", {}, "Loading audit log...") : null,
+            S.auditLogError ? el("div", {},
+              el("p", { class: "error" }, "Audit log could not be loaded: " + S.auditLogError),
+              el("button", { onClick: function () { return loadAuditLog(S.auditLogPage); } }, "Retry audit log")) : null,
+            S.auditLog && !S.auditLog.items.length ? el("p", {}, "No audit events on this page.") : null,
+            S.auditLog && S.auditLog.items.length ? table(["Time (UTC)", "Action", "Workspace", "Actor"], S.auditLog.items.map(function (entry) {
+              var labels = { tenant_created: "Created", tenant_suspended: "Suspended", tenant_reactivated: "Reactivated",
+                feature_enabled: "Feature enabled", feature_disabled: "Feature disabled",
+                subscription_created: "Subscription created", subscription_changed: "Subscription changed" };
+              return [entry.occurred_at, (labels[entry.action] || entry.action) + (entry.feature_code ? " (" + entry.feature_code + ")" : ""),
+                entry.tenant_name + " (" + entry.tenant_slug + ")", entry.actor_email];
+            })) : null,
+            S.auditLog ? el("div", {},
+              el("button", { disabled: S.auditLog.page <= 1, onClick: function () { return loadAuditLog(S.auditLog.page - 1); } }, "Previous"),
+              el("span", {}, " Page " + S.auditLog.page + " of " + Math.max(1, S.auditLog.pages) + " "),
+              el("button", { disabled: S.auditLog.page >= S.auditLog.pages, onClick: function () { return loadAuditLog(S.auditLog.page + 1); } }, "Next"),
+              el("button", { onClick: function () { return loadAuditLog(S.auditLog.page); } }, "Refresh")) : null))),
+      featureWorkspaceView(), subscriptionWorkspaceView());
 }
 
 function appView() {
@@ -420,14 +946,14 @@ async function changeForecastPeriod(period) {
   S.forecast = null;
   render();
   try {
-    S.forecast = await api("GET", "/api/forecast?period=" + encodeURIComponent(period));
+    S.forecast = await loadForecast();
     S.err = "";
   } catch (e) { S.err = e.message; }
   render();
 }
 
 function forecastView(metric) {
-  if (!S.forecast) return el("section", { class: "card" }, el("h3", {}, "Revenue forecast"), el("p", {}, "Loading forecast..."));
+  if (!S.forecast) return el("section", { class: "card" }, el("h3", {}, "Revenue forecast"), el("p", {}, "Reload the page to load the forecast."));
   var f = S.forecast;
   var t = f.totals;
   return el("section", { class: "card forecast-section", "aria-label": "Revenue forecast" },
@@ -461,6 +987,8 @@ function targetSummaryView() {
   var actual = plan.totals.actual;
   var target = plan.annual_target;
   var attainment = target > 0 ? Math.round(actual / target * 100) : null;
+  var showForecast = forecastingEnabled() && plan.totals.weighted_forecast !== null;
+  var columns = ["Month", "Target", "Won"].concat(showForecast ? ["Weighted forecast"] : [], ["Attainment"]);
   return el("section", { class: "card", "aria-label": "Annual sales target" },
     el("div", { class: "pipeline-header" },
       el("div", {}, el("h3", {}, plan.year + " sales target"),
@@ -473,14 +1001,15 @@ function targetSummaryView() {
       el("div", { class: "metric" }, el("strong", {}, money(target)), el("span", {}, "Annual target")),
       el("div", { class: "metric" }, el("strong", {}, money(actual)), el("span", {}, "Won revenue")),
       el("div", { class: "metric" }, el("strong", {}, attainment === null ? "n/a" : attainment + "%"), el("span", {}, "Target attainment")),
-      el("div", { class: "metric" }, el("strong", {}, money(plan.totals.weighted_forecast)), el("span", {}, "Weighted forecast for year"))),
-    table(["Month", "Target", "Won", "Weighted forecast", "Attainment"],
+      showForecast ? el("div", { class: "metric" }, el("strong", {}, money(plan.totals.weighted_forecast)), el("span", {}, "Weighted forecast for year")) : null),
+    table(columns,
       plan.months.map(function (month) {
         return [
           new Date(plan.year, month.month - 1, 1).toLocaleString("en-US", { month: "long" }),
-          money(month.target), money(month.actual), money(month.weighted_forecast),
+          money(month.target), money(month.actual)
+        ].concat(showForecast ? [money(month.weighted_forecast)] : [], [
           month.attainment === null ? "n/a" : Math.round(month.attainment) + "%"
-        ];
+        ]);
       }), [1, 2, 3, 4]));
 }
 
@@ -521,7 +1050,7 @@ function dashboardView() {
       metric(d.kpis.avg_sales_cycle_days === null ? "n/a" : Math.round(d.kpis.avg_sales_cycle_days) + " days", "Average sales cycle"),
       metric(String(d.kpis.stale_open_count), "Stale open leads", "not updated in 14+ days"),
       metric(String(d.kpis.missing_followup_count), "No next follow-up", "open leads")),
-    forecastView(metric),
+    forecastingEnabled() ? forecastView(metric) : null,
     targetSummaryView(),
     el("section", { class: "card pipeline-section", "aria-label": "Sales pipeline stages" },
       el("div", { class: "pipeline-header" },
@@ -650,7 +1179,7 @@ async function submitLead(body) {
     else await api("POST", "/api/leads", body);
     await loadLeadPage(f.id ? S.leadsPage : 1);
     S.overview = await api("GET", "/api/overview");
-    S.forecast = await api("GET", "/api/forecast?period=" + S.forecastPeriod);
+    S.forecast = await loadForecast();
     S.msg = "Lead saved"; S.err = ""; S.view = "leads"; S.form = null;
   } catch (e) {
     if (e.data && e.data.duplicate && !body.force && confirm(e.message + "\n\nSave it anyway?")) {
@@ -687,7 +1216,7 @@ async function deleteLead() {
     await loadLeadPage(S.leadsPage);
     if (!S.leads.length && S.leadsPage > 1) await loadLeadPage(S.leadsPage - 1);
     S.overview = await api("GET", "/api/overview");
-    S.forecast = await api("GET", "/api/forecast?period=" + S.forecastPeriod);
+    S.forecast = await loadForecast();
     S.msg = "Lead deleted"; S.view = "leads"; S.form = null;
   } catch (e) { S.err = e.message; }
   render();
@@ -1196,6 +1725,8 @@ function targetsView() {
     }));
   });
   var allocation = S.targetSummary && S.targetSummary.allocations;
+  var showForecast = S.targetSummary && forecastingEnabled() && S.targetSummary.totals.weighted_forecast !== null;
+  var performanceColumns = ["Month", "Weight", "Allocated target", "Won revenue"].concat(showForecast ? ["Weighted forecast"] : [], ["Attainment"]);
   return el("div", {},
     el("h2", {}, "Annual sales targets"),
     el("p", {}, "Set a company revenue target for a calendar year. Monthly weights start from the previous three years of closed-won revenue (or equal months when no history exists). You can edit the weights; territory, manager-team, and Sales Executive allocation weights are managed under Territories and Users."),
@@ -1219,11 +1750,11 @@ function targetsView() {
       el("div", { class: "grid" },
         el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.company_target)), el("span", {}, "Company target")),
         el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.totals.actual)), el("span", {}, "Won revenue")),
-        el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.totals.weighted_forecast)), el("span", {}, "Weighted forecast"))),
-      table(["Month", "Weight", "Allocated target", "Won revenue", "Weighted forecast", "Attainment"],
+        showForecast ? el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.totals.weighted_forecast)), el("span", {}, "Weighted forecast")) : null),
+      table(performanceColumns,
         S.targetSummary.months.map(function (month) {
-          return [monthLabel(month.month), month.weight.toFixed(1) + "%", money(month.target), money(month.actual),
-            money(month.weighted_forecast), month.attainment === null ? "n/a" : Math.round(month.attainment) + "%"];
+          return [monthLabel(month.month), month.weight.toFixed(1) + "%", money(month.target), money(month.actual)]
+            .concat(showForecast ? [money(month.weighted_forecast)] : [], [month.attainment === null ? "n/a" : Math.round(month.attainment) + "%"]);
         }), [1, 2, 3, 4, 5])) : null,
     allocation ? el("section", { class: "card" },
       el("h3", {}, "Target allocation by territory"),
