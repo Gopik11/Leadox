@@ -1,0 +1,2228 @@
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const express = require("express");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const bcrypt = require("bcryptjs");
+const Database = require("better-sqlite3");
+const ExcelJS = require("exceljs");
+
+function envNumber(name, fallback, predicate, requirement) {
+  const raw = process.env[name];
+  const normalized = raw === undefined ? "" : raw.trim();
+  const value = normalized === "" ? fallback : Number(normalized);
+  if (!Number.isFinite(value) || !predicate(value)) {
+    throw new Error(name + " must be " + requirement);
+  }
+  return value;
+}
+
+const PORT = envNumber("PORT", 3000, function (n) { return Number.isInteger(n) && n > 0 && n <= 65535; }, "an integer from 1 to 65535");
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, "data", "leads.db");
+const MAX_DISCOUNT = envNumber("MAX_DISCOUNT", 0.15, function (n) { return n >= 0 && n <= 1; }, "a number from 0 to 1");
+const CURRENCY = process.env.CURRENCY_SYMBOL || "$";
+const secureCookieSetting = (process.env.COOKIE_SECURE || "false").trim().toLowerCase();
+if (secureCookieSetting !== "true" && secureCookieSetting !== "false") {
+  throw new Error("COOKIE_SECURE must be true or false");
+}
+const COOKIE_SECURE = secureCookieSetting === "true";
+if (process.env.NODE_ENV === "production" && !COOKIE_SECURE) {
+  throw new Error("COOKIE_SECURE=true is required when NODE_ENV=production");
+}
+const territorySetting = (process.env.TERRITORY_MANAGEMENT_ENABLED || "true").trim().toLowerCase();
+if (territorySetting !== "true" && territorySetting !== "false") {
+  throw new Error("TERRITORY_MANAGEMENT_ENABLED must be true or false");
+}
+const TERRITORY_MANAGEMENT_ENABLED = territorySetting === "true";
+if (CURRENCY.trim().length === 0 || CURRENCY.length > 8) {
+  throw new Error("CURRENCY_SYMBOL must contain between 1 and 8 characters");
+}
+const SESSION_HOURS = 12;
+const STAGES = ["New", "Contacted", "Qualified", "Proposal", "Negotiation", "Won", "Lost"];
+const OPEN_STAGES = ["New", "Contacted", "Qualified", "Proposal", "Negotiation"];
+const OPEN_STAGE_SQL = OPEN_STAGES.map(function (stage) { return "'" + stage + "'"; }).join(",");
+const STAGE_PROBABILITIES = { New: 10, Contacted: 20, Qualified: 40, Proposal: 60, Negotiation: 80 };
+const ACTIVITY_TYPES = ["call", "email", "meeting", "note", "task"];
+const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const db = new Database(DB_PATH);
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = OFF");
+
+db.exec([
+  "CREATE TABLE IF NOT EXISTS tenants (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  slug TEXT NOT NULL UNIQUE COLLATE NOCASE,",
+  "  name TEXT NOT NULL,",
+  "  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS territories (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  name TEXT NOT NULL COLLATE NOCASE,",
+  "  country TEXT NOT NULL DEFAULT '',",
+  "  region TEXT NOT NULL DEFAULT '',",
+  "  city TEXT NOT NULL DEFAULT '',",
+  "  postal_code TEXT NOT NULL DEFAULT '',",
+  "  active INTEGER NOT NULL DEFAULT 1,",
+  "  allocation_weight REAL NOT NULL DEFAULT 1,",
+  "  created_at TEXT NOT NULL,",
+  "  updated_at TEXT NOT NULL,",
+  "  UNIQUE (tenant_id, name COLLATE NOCASE)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS users (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  name TEXT NOT NULL,",
+  "  email TEXT NOT NULL UNIQUE COLLATE NOCASE,",
+  "  password_hash TEXT NOT NULL,",
+  "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales')),",
+  "  active INTEGER NOT NULL DEFAULT 1,",
+  "  created_at TEXT NOT NULL,",
+  "  tenant_id INTEGER REFERENCES tenants(id),",
+  "  must_change_password INTEGER NOT NULL DEFAULT 0,",
+  "  manager_id INTEGER REFERENCES users(id) ON DELETE SET NULL,",
+  "  territory_id INTEGER REFERENCES territories(id) ON DELETE SET NULL,",
+  "  target_weight REAL NOT NULL DEFAULT 1,",
+  "  team_target_weight REAL NOT NULL DEFAULT 1,",
+  "  CHECK ((role = 'superadmin' AND tenant_id IS NULL) OR (role <> 'superadmin' AND tenant_id IS NOT NULL))",
+  ");",
+  "CREATE TABLE IF NOT EXISTS customer_records (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  manager_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,",
+  "  company TEXT NOT NULL,",
+  "  contact TEXT NOT NULL DEFAULT '',",
+  "  email TEXT NOT NULL DEFAULT '',",
+  "  phone TEXT NOT NULL DEFAULT '',",
+  "  record_type TEXT NOT NULL DEFAULT 'Suspect' CHECK (record_type IN ('Suspect','Customer')),",
+  "  country TEXT NOT NULL DEFAULT '',",
+  "  region TEXT NOT NULL DEFAULT '',",
+  "  city TEXT NOT NULL DEFAULT '',",
+  "  postal_code TEXT NOT NULL DEFAULT '',",
+  "  notes TEXT NOT NULL DEFAULT '',",
+  "  active INTEGER NOT NULL DEFAULT 1,",
+  "  created_at TEXT NOT NULL,",
+  "  updated_at TEXT NOT NULL,",
+  "  updated_by INTEGER REFERENCES users(id)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS sessions (",
+  "  token_hash TEXT PRIMARY KEY,",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,",
+  "  expires_at INTEGER NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS products (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  code TEXT NOT NULL COLLATE NOCASE,",
+  "  name TEXT NOT NULL,",
+  "  category TEXT NOT NULL DEFAULT '',",
+  "  unit TEXT NOT NULL DEFAULT 'unit',",
+  "  price REAL NOT NULL,",
+  "  active INTEGER NOT NULL DEFAULT 1,",
+  "  UNIQUE (tenant_id, code COLLATE NOCASE)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS leads (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  company TEXT NOT NULL,",
+  "  contact TEXT NOT NULL DEFAULT '',",
+  "  email TEXT NOT NULL DEFAULT '',",
+  "  phone TEXT NOT NULL DEFAULT '',",
+  "  source TEXT NOT NULL DEFAULT '',",
+  "  stage TEXT NOT NULL DEFAULT 'New',",
+  "  owner_id INTEGER NOT NULL REFERENCES users(id),",
+  "  country TEXT NOT NULL DEFAULT '',",
+  "  region TEXT NOT NULL DEFAULT '',",
+  "  city TEXT NOT NULL DEFAULT '',",
+  "  postal_code TEXT NOT NULL DEFAULT '',",
+  "  territory_id INTEGER REFERENCES territories(id) ON DELETE SET NULL,",
+  "  customer_record_id INTEGER REFERENCES customer_records(id) ON DELETE SET NULL,",
+  "  next_followup TEXT,",
+  "  expected_close_date TEXT,",
+  "  note TEXT NOT NULL DEFAULT '',",
+  "  lost_reason TEXT NOT NULL DEFAULT '',",
+  "  created_at TEXT NOT NULL,",
+  "  updated_at TEXT NOT NULL,",
+  "  closed_at TEXT",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_leads_owner ON leads(owner_id);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_owner_updated ON leads(owner_id, updated_at DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_updated_at ON leads(updated_at DESC, id DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_stage_followup ON leads(stage, next_followup);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at);",
+  "CREATE TABLE IF NOT EXISTS lead_lines (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  product_id INTEGER NOT NULL REFERENCES products(id),",
+  "  qty REAL NOT NULL,",
+  "  unit_price REAL NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_lead_lines_lead ON lead_lines(lead_id);",
+  "CREATE INDEX IF NOT EXISTS idx_lead_lines_product ON lead_lines(product_id);",
+  "CREATE TABLE IF NOT EXISTS activities (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  user_id INTEGER REFERENCES users(id),",
+  "  type TEXT NOT NULL,",
+  "  note TEXT NOT NULL,",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS annual_targets (",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  year INTEGER NOT NULL,",
+  "  amount REAL NOT NULL CHECK (amount >= 0),",
+  "  month_weights TEXT NOT NULL,",
+  "  weight_source TEXT NOT NULL DEFAULT 'historical',",
+  "  updated_at TEXT NOT NULL,",
+  "  updated_by INTEGER REFERENCES users(id),",
+  "  PRIMARY KEY (tenant_id, year)",
+  ");"
+].join("\n"));
+
+db.prepare(
+  "INSERT OR IGNORE INTO tenants (id, slug, name, status, created_at) VALUES (1, 'default', 'Default Workspace', 'active', ?)"
+).run(new Date().toISOString());
+
+function tableColumns(table) {
+  return db.pragma("table_info(" + table + ")").map(function (column) { return column.name; });
+}
+function addColumn(table, columns, name, definition) {
+  if (columns.indexOf(name) < 0) {
+    db.exec("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition);
+    columns.push(name);
+  }
+}
+function hasUniqueIndex(table, expectedColumns) {
+  return db.pragma("index_list(" + table + ")").some(function (index) {
+    if (!index.unique) return false;
+    const columns = db.pragma("index_info(" + index.name + ")").map(function (column) { return column.name; });
+    return columns.join(",") === expectedColumns.join(",");
+  });
+}
+function tableSql(table) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+  return row ? row.sql : "";
+}
+
+const migration = db.transaction(function () {
+  let leadColumns = tableColumns("leads");
+  addColumn("leads", leadColumns, "country", "TEXT NOT NULL DEFAULT ''");
+  addColumn("leads", leadColumns, "region", "TEXT NOT NULL DEFAULT ''");
+  addColumn("leads", leadColumns, "city", "TEXT NOT NULL DEFAULT ''");
+  addColumn("leads", leadColumns, "postal_code", "TEXT NOT NULL DEFAULT ''");
+  addColumn("leads", leadColumns, "territory_id", "INTEGER REFERENCES territories(id) ON DELETE SET NULL");
+  addColumn("leads", leadColumns, "customer_record_id", "INTEGER REFERENCES customer_records(id) ON DELETE SET NULL");
+  addColumn("leads", leadColumns, "expected_close_date", "TEXT");
+  addColumn("leads", leadColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+
+  let userColumns = tableColumns("users");
+  addColumn("users", userColumns, "manager_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL");
+  addColumn("users", userColumns, "territory_id", "INTEGER REFERENCES territories(id) ON DELETE SET NULL");
+  addColumn("users", userColumns, "target_weight", "REAL NOT NULL DEFAULT 1");
+  addColumn("users", userColumns, "team_target_weight", "REAL NOT NULL DEFAULT 1");
+  addColumn("users", userColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+  addColumn("users", userColumns, "must_change_password", "INTEGER NOT NULL DEFAULT 0");
+
+  let territoryColumns = tableColumns("territories");
+  addColumn("territories", territoryColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+  let productColumns = tableColumns("products");
+  addColumn("products", productColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+  let customerColumns = tableColumns("customer_records");
+  addColumn("customer_records", customerColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+  let targetColumns = tableColumns("annual_targets");
+  addColumn("annual_targets", targetColumns, "weight_source", "TEXT NOT NULL DEFAULT 'historical'");
+  addColumn("annual_targets", targetColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+
+  if (tableSql("users").indexOf("'superadmin'") < 0) {
+    db.exec("DROP TABLE IF EXISTS users_new");
+    db.exec([
+      "CREATE TABLE users_new (",
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  name TEXT NOT NULL,",
+      "  email TEXT NOT NULL UNIQUE COLLATE NOCASE,",
+      "  password_hash TEXT NOT NULL,",
+      "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales')),",
+      "  active INTEGER NOT NULL DEFAULT 1,",
+      "  created_at TEXT NOT NULL,",
+      "  tenant_id INTEGER REFERENCES tenants(id),",
+      "  must_change_password INTEGER NOT NULL DEFAULT 0,",
+      "  manager_id INTEGER REFERENCES users_new(id) ON DELETE SET NULL,",
+      "  territory_id INTEGER REFERENCES territories(id) ON DELETE SET NULL,",
+      "  target_weight REAL NOT NULL DEFAULT 1,",
+      "  team_target_weight REAL NOT NULL DEFAULT 1,",
+      "  CHECK ((role = 'superadmin' AND tenant_id IS NULL) OR (role <> 'superadmin' AND tenant_id IS NOT NULL))",
+      ");",
+      "INSERT INTO users_new (id, name, email, password_hash, role, active, created_at, tenant_id, must_change_password, manager_id, territory_id, target_weight, team_target_weight) ",
+      "SELECT id, name, email, password_hash, role, active, created_at, COALESCE(tenant_id, 1), COALESCE(must_change_password, 0), manager_id, territory_id, target_weight, team_target_weight FROM users;",
+      "DROP TABLE users;",
+      "ALTER TABLE users_new RENAME TO users;"
+    ].join("\n"));
+  }
+
+  if (!hasUniqueIndex("territories", ["tenant_id", "name"])) {
+    db.exec([
+      "CREATE TABLE territories_new (",
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+      "  name TEXT NOT NULL COLLATE NOCASE, country TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '',",
+      "  city TEXT NOT NULL DEFAULT '', postal_code TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,",
+      "  allocation_weight REAL NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,",
+      "  UNIQUE (tenant_id, name COLLATE NOCASE)",
+      ");",
+      "INSERT INTO territories_new (id, tenant_id, name, country, region, city, postal_code, active, allocation_weight, created_at, updated_at) ",
+      "SELECT id, tenant_id, name, country, region, city, postal_code, active, allocation_weight, created_at, updated_at FROM territories;",
+      "DROP TABLE territories;",
+      "ALTER TABLE territories_new RENAME TO territories;"
+    ].join("\n"));
+  }
+  if (!hasUniqueIndex("products", ["tenant_id", "code"])) {
+    db.exec([
+      "CREATE TABLE products_new (",
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+      "  code TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',",
+      "  unit TEXT NOT NULL DEFAULT 'unit', price REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,",
+      "  UNIQUE (tenant_id, code COLLATE NOCASE)",
+      ");",
+      "INSERT INTO products_new (id, tenant_id, code, name, category, unit, price, active) ",
+      "SELECT id, tenant_id, code, name, category, unit, price, active FROM products;",
+      "DROP TABLE products;",
+      "ALTER TABLE products_new RENAME TO products;"
+    ].join("\n"));
+  }
+  const targetPrimaryKey = db.pragma("table_info(annual_targets)")
+    .filter(function (column) { return column.pk > 0; })
+    .sort(function (a, b) { return a.pk - b.pk; })
+    .map(function (column) { return column.name; });
+  if (targetPrimaryKey.join(",") !== "tenant_id,year") {
+    db.exec([
+      "CREATE TABLE annual_targets_new (",
+      "  tenant_id INTEGER NOT NULL REFERENCES tenants(id), year INTEGER NOT NULL,",
+      "  amount REAL NOT NULL CHECK (amount >= 0), month_weights TEXT NOT NULL,",
+      "  weight_source TEXT NOT NULL DEFAULT 'historical', updated_at TEXT NOT NULL,",
+      "  updated_by INTEGER REFERENCES users(id), PRIMARY KEY (tenant_id, year)",
+      ");",
+      "INSERT INTO annual_targets_new (tenant_id, year, amount, month_weights, weight_source, updated_at, updated_by) ",
+      "SELECT tenant_id, year, amount, month_weights, weight_source, updated_at, updated_by FROM annual_targets;",
+      "DROP TABLE annual_targets;",
+      "ALTER TABLE annual_targets_new RENAME TO annual_targets;"
+    ].join("\n"));
+  }
+});
+migration();
+db.pragma("foreign_keys = ON");
+const foreignKeyErrors = db.pragma("foreign_key_check");
+if (foreignKeyErrors.length) throw new Error("Database migration left foreign-key violations");
+db.exec([
+  "CREATE INDEX IF NOT EXISTS idx_users_manager ON users(manager_id);",
+  "CREATE INDEX IF NOT EXISTS idx_users_territory ON users(territory_id);",
+  "CREATE INDEX IF NOT EXISTS idx_users_tenant_role ON users(tenant_id, role, active);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_territory ON leads(territory_id);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_tenant_updated ON leads(tenant_id, updated_at DESC, id DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_products_tenant_active ON products(tenant_id, active, name);",
+  "CREATE INDEX IF NOT EXISTS idx_territories_tenant_active ON territories(tenant_id, active, name);",
+  "CREATE INDEX IF NOT EXISTS idx_targets_tenant_year ON annual_targets(tenant_id, year);",
+  "CREATE INDEX IF NOT EXISTS idx_customer_records_manager ON customer_records(manager_id, active, company);",
+  "CREATE INDEX IF NOT EXISTS idx_customer_records_tenant_manager ON customer_records(tenant_id, manager_id, active, company);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_customer_record ON leads(customer_record_id);"
+].join("\n"));
+db.exec([
+  "CREATE TRIGGER IF NOT EXISTS tenant_users_boundary_insert BEFORE INSERT ON users",
+  "WHEN (NEW.role = 'superadmin' AND NEW.tenant_id IS NOT NULL) OR",
+  "  (NEW.role <> 'superadmin' AND (NEW.tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM tenants WHERE id = NEW.tenant_id))) OR",
+  "  (NEW.manager_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND tenant_id = NEW.tenant_id AND role = 'manager')) OR",
+  "  (NEW.territory_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM territories WHERE id = NEW.territory_id AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_users_boundary_update BEFORE UPDATE OF tenant_id, role, manager_id, territory_id ON users",
+  "WHEN (NEW.role = 'superadmin' AND NEW.tenant_id IS NOT NULL) OR",
+  "  (NEW.role <> 'superadmin' AND (NEW.tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM tenants WHERE id = NEW.tenant_id))) OR",
+  "  (NEW.manager_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND tenant_id = NEW.tenant_id AND role = 'manager')) OR",
+  "  (NEW.territory_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM territories WHERE id = NEW.territory_id AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_customer_records_boundary_insert BEFORE INSERT ON customer_records",
+  "WHEN NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND tenant_id = NEW.tenant_id AND role = 'manager') OR",
+  "  (NEW.updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.updated_by AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_customer_records_boundary_update BEFORE UPDATE OF tenant_id, manager_id, updated_by ON customer_records",
+  "WHEN NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND tenant_id = NEW.tenant_id AND role = 'manager') OR",
+  "  (NEW.updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.updated_by AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_leads_boundary_insert BEFORE INSERT ON leads",
+  "WHEN NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.owner_id AND tenant_id = NEW.tenant_id) OR",
+  "  (NEW.territory_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM territories WHERE id = NEW.territory_id AND tenant_id = NEW.tenant_id)) OR",
+  "  (NEW.customer_record_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM customer_records WHERE id = NEW.customer_record_id AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_leads_boundary_update BEFORE UPDATE OF tenant_id, owner_id, territory_id, customer_record_id ON leads",
+  "WHEN NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.owner_id AND tenant_id = NEW.tenant_id) OR",
+  "  (NEW.territory_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM territories WHERE id = NEW.territory_id AND tenant_id = NEW.tenant_id)) OR",
+  "  (NEW.customer_record_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM customer_records WHERE id = NEW.customer_record_id AND tenant_id = NEW.tenant_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_lead_lines_boundary_insert BEFORE INSERT ON lead_lines",
+  "WHEN NOT EXISTS (SELECT 1 FROM leads l JOIN products p ON p.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND p.id = NEW.product_id)",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_lead_lines_boundary_update BEFORE UPDATE OF lead_id, product_id ON lead_lines",
+  "WHEN NOT EXISTS (SELECT 1 FROM leads l JOIN products p ON p.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND p.id = NEW.product_id)",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_activities_boundary_insert BEFORE INSERT ON activities",
+  "WHEN NOT EXISTS (SELECT 1 FROM leads WHERE id = NEW.lead_id) OR",
+  "  (NEW.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM leads l JOIN users u ON u.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND u.id = NEW.user_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_activities_boundary_update BEFORE UPDATE OF lead_id, user_id ON activities",
+  "WHEN NOT EXISTS (SELECT 1 FROM leads WHERE id = NEW.lead_id) OR",
+  "  (NEW.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM leads l JOIN users u ON u.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND u.id = NEW.user_id))",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_targets_boundary_insert BEFORE INSERT ON annual_targets",
+  "WHEN NEW.updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.updated_by AND tenant_id = NEW.tenant_id)",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS tenant_targets_boundary_update BEFORE UPDATE OF tenant_id, updated_by ON annual_targets",
+  "WHEN NEW.updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.updated_by AND tenant_id = NEW.tenant_id)",
+  "BEGIN SELECT RAISE(ABORT, 'tenant boundary violation'); END;"
+].join("\n"));
+
+function now() { return new Date().toISOString(); }
+
+class HttpError extends Error {
+  constructor(status, message, extra) {
+    super(message);
+    this.status = status;
+    this.extra = extra || {};
+  }
+}
+
+function str(v, max) {
+  if (v === undefined) return "";
+  if (typeof v !== "string") throw new HttpError(400, "Text fields must be strings");
+  return String(v).trim().slice(0, max);
+}
+
+function dateOrNull(v) {
+  if (v !== undefined && typeof v !== "string") throw new HttpError(400, "Dates must be strings");
+  const s = v === undefined ? "" : v.trim();
+  if (s === "") return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || isNaN(Date.parse(s)) || new Date(s + "T00:00:00.000Z").toISOString().slice(0, 10) !== s) {
+    throw new HttpError(400, "Dates must be valid and look like 2026-12-31");
+  }
+  return s;
+}
+
+function bodyObject(req) {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    throw new HttpError(400, "A JSON object is required");
+  }
+  return req.body;
+}
+
+function finiteNumber(value, label, min) {
+  if ((typeof value !== "number" && typeof value !== "string") || (typeof value === "string" && value.trim() === "")) {
+    throw new HttpError(400, label);
+  }
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < min) throw new HttpError(400, label);
+  return number;
+}
+
+function idParam(req) {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) throw new HttpError(404, "Not found");
+  return id;
+}
+
+function h(fn) {
+  return function (req, res, next) {
+    try { fn(req, res); } catch (e) { next(e); }
+  };
+}
+
+// ---------- Initial tenant and Superadmin ----------
+const defaultTenant = db.prepare("SELECT id FROM tenants WHERE slug = 'default'").get();
+if (!defaultTenant) throw new Error("The default tenant was not created");
+if (db.prepare("SELECT COUNT(*) AS c FROM users WHERE tenant_id = ? AND role = 'admin'").get(defaultTenant.id).c === 0) {
+  const email = (process.env.ADMIN_EMAIL || "").trim();
+  const pw = process.env.ADMIN_PASSWORD || "";
+  if (!/^[^@\s]+@[^@\s]+$/.test(email) || pw.length < 10) {
+    console.error("The default tenant has no admin. Set a valid ADMIN_EMAIL and an ADMIN_PASSWORD (at least 10 characters) in .env, then start again.");
+    process.exit(1);
+  }
+  if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) {
+    throw new Error("ADMIN_EMAIL is already assigned to another user; choose a unique login email");
+  }
+  db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id) VALUES (?, ?, ?, 'admin', 1, ?, ?)")
+    .run("Administrator", email, bcrypt.hashSync(pw, 12), new Date().toISOString(), defaultTenant.id);
+  console.log("Created the default tenant admin: " + email);
+}
+if (db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'superadmin'").get().c === 0) {
+  const email = (process.env.SUPERADMIN_EMAIL || "").trim().toLowerCase();
+  const pw = process.env.SUPERADMIN_PASSWORD || "";
+  if (!/^[^@\s]+@[^@\s]+$/.test(email) || pw.length < 16) {
+    console.error("No Superadmin exists. Set a valid SUPERADMIN_EMAIL and a SUPERADMIN_PASSWORD (at least 16 characters) in .env, then start again.");
+    process.exit(1);
+  }
+  if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) {
+    throw new Error("SUPERADMIN_EMAIL is already assigned to another user; choose a unique login email");
+  }
+  db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id) VALUES (?, ?, ?, 'superadmin', 1, ?, NULL)")
+    .run("LeadOx Superadmin", email, bcrypt.hashSync(pw, 12), new Date().toISOString());
+  console.log("Created the LeadOx Superadmin: " + email);
+}
+const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 12);
+
+// ---------- App and security ----------
+const app = express();
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use(helmet({
+  contentSecurityPolicy: { useDefaults: true, directives: { "upgrade-insecure-requests": COOKIE_SECURE ? [] : null } },
+  strictTransportSecurity: COOKIE_SECURE
+}));
+app.use(function (req, res, next) {
+  const hostname = String(req.headers.host || "").split(":")[0].toLowerCase();
+  const marketingHost = hostname === "www.leadox.cloud" || hostname === "leadox.cloud";
+  if (marketingHost) {
+    if (req.path === "/" || req.path.indexOf("/marketing/") === 0) return next();
+    return res.status(404).send("Not found");
+  }
+  if (process.env.NODE_ENV === "production" && hostname !== "app.leadox.cloud") {
+    return res.status(404).send("Not found");
+  }
+  next();
+});
+app.use(express.json({ limit: "200kb" }));
+app.use("/api", function (req, res, next) {
+  if (req.method !== "GET" && req.method !== "HEAD" && req.headers["x-requested-with"] !== "fetch") {
+    return res.status(403).json({ error: "Blocked request" });
+  }
+  res.set("Cache-Control", "no-store");
+  next();
+});
+app.get("/", function (req, res) {
+  const hostname = String(req.headers.host || "").split(":")[0].toLowerCase();
+  const page = hostname === "www.leadox.cloud" || hostname === "leadox.cloud"
+    ? path.join(__dirname, "public", "marketing", "index.html")
+    : path.join(__dirname, "public", "index.html");
+  res.sendFile(page);
+});
+app.use(express.static(path.join(__dirname, "public"), { index: false }));
+
+// ---------- Sessions ----------
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || "").split(";").forEach(function (part) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+function sha(t) { return crypto.createHash("sha256").update(t).digest("hex"); }
+
+function startSession(res, userId) {
+  const token = crypto.randomBytes(32).toString("hex");
+  db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now());
+  db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000);
+  res.setHeader("Set-Cookie", "sid=" + token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + (SESSION_HOURS * 3600) + (COOKIE_SECURE ? "; Secure" : ""));
+}
+
+function auth(req, res, next) {
+  const token = parseCookies(req).sid;
+  if (!token) return res.status(401).json({ error: "Please sign in" });
+  const user = db.prepare(
+    "SELECT u.*, t.status AS tenant_status, t.slug AS tenant_slug, t.name AS tenant_name " +
+    "FROM sessions s JOIN users u ON u.id = s.user_id LEFT JOIN tenants t ON t.id = u.tenant_id " +
+    "WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1"
+  ).get(sha(token), Date.now());
+  if (!user) return res.status(401).json({ error: "Please sign in" });
+  const permittedWhileRestricted = req.path === "/api/me" || req.path === "/api/logout" || req.path === "/api/password";
+  const superadminRoute = req.path === "/api/superadmin" || req.path.indexOf("/api/superadmin/") === 0;
+  if (user.role === "superadmin" && !superadminRoute && !permittedWhileRestricted) {
+    return res.status(403).json({ error: "Superadmins must use tenant management" });
+  }
+  if (user.role !== "superadmin" && (!user.tenant_id || user.tenant_status !== "active")) {
+    return res.status(403).json({ error: "This workspace is suspended or unavailable" });
+  }
+  if (user.must_change_password && !permittedWhileRestricted) {
+    return res.status(403).json({ error: "Change your temporary password before continuing" });
+  }
+  req.user = user;
+  req.tokenHash = sha(token);
+  next();
+}
+function adminOnly(req, res, next) {
+  if (req.user.role !== "admin" || !req.user.tenant_id) return res.status(403).json({ error: "Tenant admins only" });
+  next();
+}
+function managerOrAdmin(req, res, next) {
+  if (!req.user.tenant_id || (req.user.role !== "admin" && req.user.role !== "manager")) return res.status(403).json({ error: "Managers or admins only" });
+  next();
+}
+function superadminOnly(req, res, next) {
+  if (req.user.role !== "superadmin" || req.user.tenant_id) return res.status(403).json({ error: "Superadmins only" });
+  next();
+}
+function publicUser(u) {
+  return {
+    id: u.id, name: u.name, email: u.email, role: u.role, manager_id: u.manager_id,
+    tenant_id: u.tenant_id, tenant_name: u.tenant_name || null, tenant_slug: u.tenant_slug || null,
+    must_change_password: Boolean(u.must_change_password)
+  };
+}
+function sessionInfo(u) {
+  return {
+    user: publicUser(u),
+    config: {
+      currency: CURRENCY,
+      max_discount: MAX_DISCOUNT,
+      territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED
+    }
+  };
+}
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many attempts. Try again in 15 minutes." }
+});
+const customerImportLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many customer-list imports. Try again in 15 minutes." }
+});
+
+app.get("/api/health", function (req, res) { res.json({ ok: true }); });
+
+app.post("/api/login", loginLimiter, h(function (req, res) {
+  const b = bodyObject(req);
+  const email = str(b.email, 200);
+  const password = String(b.password || "");
+  const user = db.prepare(
+    "SELECT u.*, t.status AS tenant_status, t.slug AS tenant_slug, t.name AS tenant_name " +
+    "FROM users u LEFT JOIN tenants t ON t.id = u.tenant_id WHERE u.email = ? AND u.active = 1"
+  ).get(email);
+  const ok = bcrypt.compareSync(password, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !ok) throw new HttpError(401, "Wrong email or password");
+  if (user.role !== "superadmin" && user.tenant_status !== "active") throw new HttpError(403, "This workspace is suspended");
+  startSession(res, user.id);
+  res.json(sessionInfo(user));
+}));
+
+app.post("/api/logout", auth, h(function (req, res) {
+  db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(req.tokenHash);
+  res.setHeader("Set-Cookie", "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+  res.json({ ok: true });
+}));
+
+app.get("/api/me", auth, h(function (req, res) { res.json(sessionInfo(req.user)); }));
+
+app.get("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) {
+  res.json(db.prepare(
+    "SELECT t.id, t.slug, t.name, t.status, t.created_at, " +
+    "(SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id) AS user_count, " +
+    "(SELECT COUNT(*) FROM leads l WHERE l.tenant_id = t.id) AS lead_count " +
+    "FROM tenants t ORDER BY t.created_at, t.id"
+  ).all());
+}));
+
+app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) {
+  const body = bodyObject(req);
+  const name = str(body.name, 120);
+  const slug = str(body.slug, 40).toLowerCase();
+  const adminName = str(body.admin_name, 100);
+  const adminEmail = str(body.admin_email, 200).toLowerCase();
+  if (!name || !adminName) throw new HttpError(400, "Workspace and tenant admin names are required");
+  if (!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/.test(slug) || ["default", "www", "app", "api", "admin"].indexOf(slug) >= 0) {
+    throw new HttpError(400, "Use a 3–40 character lowercase workspace slug with letters, numbers, or hyphens");
+  }
+  if (!/^[^@\s]+@[^@\s]+$/.test(adminEmail)) throw new HttpError(400, "Enter a valid tenant admin email");
+  const temporaryPassword = crypto.randomBytes(24).toString("hex");
+  const created = db.transaction(function () {
+    const tenantInfo = db.prepare(
+      "INSERT INTO tenants (slug, name, status, created_at) VALUES (?, ?, 'active', ?)"
+    ).run(slug, name, now());
+    const tenantId = Number(tenantInfo.lastInsertRowid);
+    db.prepare(
+      "INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, must_change_password) " +
+      "VALUES (?, ?, ?, 'admin', 1, ?, ?, 1)"
+    ).run(adminName, adminEmail, bcrypt.hashSync(temporaryPassword, 12), now(), tenantId);
+    return db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(tenantId);
+  })();
+  res.status(201).json({ tenant: created, admin_email: adminEmail, temporary_password: temporaryPassword });
+}));
+
+app.patch("/api/superadmin/tenants/:id", auth, superadminOnly, h(function (req, res) {
+  const id = idParam(req);
+  const body = bodyObject(req);
+  if (body.status !== "active" && body.status !== "suspended") {
+    throw new HttpError(400, "Status must be active or suspended");
+  }
+  const result = db.prepare("UPDATE tenants SET status = ? WHERE id = ?").run(body.status, id);
+  if (!result.changes) throw new HttpError(404, "Workspace not found");
+  res.json(db.prepare("SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?").get(id));
+}));
+
+app.post("/api/password", auth, h(function (req, res) {
+  const b = bodyObject(req);
+  const cur = String(b.current || "");
+  const next = String(b.next || "");
+  if (!bcrypt.compareSync(cur, req.user.password_hash)) throw new HttpError(400, "Your current password is wrong");
+  if (next.length < 10) throw new HttpError(400, "Use at least 10 characters");
+  db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").run(bcrypt.hashSync(next, 12), req.user.id);
+  db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?").run(req.user.id, req.tokenHash);
+  res.json({ ok: true });
+}));
+
+// ---------- Users and teams ----------
+app.get("/api/users", auth, adminOnly, h(function (req, res) {
+  res.json(db.prepare(
+    "SELECT u.id, u.name, u.email, u.role, u.active, u.created_at, u.manager_id, m.name AS manager_name, " +
+    "u.territory_id, t.name AS territory_name, u.target_weight, u.team_target_weight " +
+    "FROM users u LEFT JOIN users m ON m.id = u.manager_id AND m.tenant_id = u.tenant_id " +
+    "LEFT JOIN territories t ON t.id = u.territory_id AND t.tenant_id = u.tenant_id " +
+    "WHERE u.tenant_id = ? AND u.role <> 'superadmin' ORDER BY u.name"
+  ).all(req.user.tenant_id));
+}));
+
+app.get("/api/team", auth, h(function (req, res) {
+  let whereSql = "";
+  let params = [req.user.tenant_id];
+  if (req.user.role === "manager") {
+    whereSql = " AND (u.id = ? OR u.manager_id = ?)";
+    params.push(req.user.id, req.user.id);
+  } else if (req.user.role === "sales") {
+    whereSql = " AND u.id = ?";
+    params.push(req.user.id);
+  }
+  res.json(db.prepare(
+    "SELECT u.id, u.name, u.email, u.role, u.active, u.manager_id, m.name AS manager_name, " +
+    "u.territory_id, t.name AS territory_name, u.target_weight, u.team_target_weight, m.team_target_weight AS manager_team_weight, " +
+    "(SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id AND l.tenant_id = u.tenant_id) AS lead_count " +
+    "FROM users u LEFT JOIN users m ON m.id = u.manager_id AND m.tenant_id = u.tenant_id " +
+    "LEFT JOIN territories t ON t.id = u.territory_id AND t.tenant_id = u.tenant_id " +
+    "WHERE u.tenant_id = ? AND u.role <> 'superadmin'" + whereSql + " ORDER BY u.name"
+  ).all(...params));
+}));
+
+app.post("/api/users", auth, adminOnly, h(function (req, res) {
+  const b = bodyObject(req);
+  const name = str(b.name, 100);
+  const email = str(b.email, 200).toLowerCase();
+  const role = b.role === undefined ? "sales" : b.role;
+  const password = String(b.password || "");
+  if (!name) throw new HttpError(400, "Name is required");
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw new HttpError(400, "Enter a valid email");
+  if (role !== "admin" && role !== "manager" && role !== "sales") throw new HttpError(400, "Role must be admin, manager, or sales");
+  if (password.length < 10) throw new HttpError(400, "Password needs at least 10 characters");
+  const managerId = managerIdFor(role, b.manager_id, undefined, req.user.tenant_id);
+  const territoryId = territoryIdFor(role, b.territory_id, undefined, req.user.tenant_id);
+  const targetWeight = targetWeightFor(b.target_weight === undefined ? 1 : b.target_weight);
+  const teamTargetWeight = targetWeightFor(b.team_target_weight === undefined ? 1 : b.team_target_weight);
+  const info = db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, manager_id, territory_id, target_weight, team_target_weight) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)")
+    .run(name, email, bcrypt.hashSync(password, 12), role, now(), req.user.tenant_id, managerId, territoryId, targetWeight, teamTargetWeight);
+  res.status(201).json(db.prepare(
+    "SELECT u.id, u.name, u.email, u.role, u.active, u.created_at, u.manager_id, m.name AS manager_name, " +
+    "u.territory_id, t.name AS territory_name, u.target_weight, u.team_target_weight " +
+    "FROM users u LEFT JOIN users m ON m.id = u.manager_id AND m.tenant_id = u.tenant_id " +
+    "LEFT JOIN territories t ON t.id = u.territory_id AND t.tenant_id = u.tenant_id WHERE u.id = ? AND u.tenant_id = ?"
+  ).get(info.lastInsertRowid, req.user.tenant_id));
+}));
+
+app.patch("/api/users/:id", auth, adminOnly, h(function (req, res) {
+  const id = idParam(req);
+  const cur = db.prepare("SELECT * FROM users WHERE id = ? AND tenant_id = ? AND role <> 'superadmin'").get(id, req.user.tenant_id);
+  if (!cur) throw new HttpError(404, "User not found");
+  const b = bodyObject(req);
+  const name = b.name !== undefined ? str(b.name, 100) : cur.name;
+  const email = b.email !== undefined ? str(b.email, 200).toLowerCase() : cur.email;
+  const role = b.role !== undefined ? b.role : cur.role;
+  if (role !== "admin" && role !== "manager" && role !== "sales") throw new HttpError(400, "Role must be admin, manager, or sales");
+  if (b.active !== undefined && typeof b.active !== "boolean") throw new HttpError(400, "Active must be true or false");
+  const active = b.active !== undefined ? (b.active ? 1 : 0) : cur.active;
+  if (!name) throw new HttpError(400, "Name is required");
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw new HttpError(400, "Enter a valid email");
+  if (id === req.user.id && (role !== "admin" || !active)) throw new HttpError(400, "You cannot remove your own admin access");
+  if (cur.role === "admin" && cur.active && (role !== "admin" || !active)) {
+    const activeAdmins = db.prepare("SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND role = 'admin' AND active = 1").get(req.user.tenant_id).count;
+    if (activeAdmins <= 1) throw new HttpError(400, "At least one active administrator must remain");
+  }
+  if (cur.role === "manager" && (role !== "manager" || !active)) {
+    const reports = db.prepare("SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND manager_id = ?").get(req.user.tenant_id, id).count;
+    if (reports) throw new HttpError(400, "Reassign this manager's users before changing their role or status");
+  }
+  const managerId = managerIdFor(role, b.manager_id, cur.manager_id, req.user.tenant_id);
+  const territoryId = territoryIdFor(role, b.territory_id, cur.territory_id, req.user.tenant_id);
+  const targetWeight = b.target_weight === undefined ? cur.target_weight : targetWeightFor(b.target_weight);
+  const teamTargetWeight = b.team_target_weight === undefined ? cur.team_target_weight : targetWeightFor(b.team_target_weight);
+  let hash = cur.password_hash;
+  if (b.password) {
+    if (String(b.password).length < 10) throw new HttpError(400, "Password needs at least 10 characters");
+    hash = bcrypt.hashSync(String(b.password), 12);
+  }
+  db.prepare("UPDATE users SET name = ?, email = ?, role = ?, active = ?, password_hash = ?, manager_id = ?, territory_id = ?, target_weight = ?, team_target_weight = ? WHERE id = ? AND tenant_id = ?")
+    .run(name, email, role, active, hash, managerId, territoryId, targetWeight, teamTargetWeight, id, req.user.tenant_id);
+  if (b.password || !active) db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
+  res.json(db.prepare(
+    "SELECT u.id, u.name, u.email, u.role, u.active, u.created_at, u.manager_id, m.name AS manager_name, " +
+    "u.territory_id, t.name AS territory_name, u.target_weight, u.team_target_weight " +
+    "FROM users u LEFT JOIN users m ON m.id = u.manager_id AND m.tenant_id = u.tenant_id " +
+    "LEFT JOIN territories t ON t.id = u.territory_id AND t.tenant_id = u.tenant_id WHERE u.id = ? AND u.tenant_id = ?"
+  ).get(id, req.user.tenant_id));
+}));
+
+// ---------- Suspect and customer registry ----------
+app.get("/api/customer-records", auth, h(function (req, res) {
+  const conditions = [];
+  const params = [req.user.tenant_id];
+  conditions.push("c.tenant_id = ?");
+  if (req.user.role === "admin") {
+    if (req.query.manager_id !== undefined) {
+      conditions.push("c.manager_id = ?");
+      params.push(customerManagerIdFor(req.user, req.query.manager_id, true));
+    }
+  } else {
+    const managerId = req.user.role === "manager" ? req.user.id : req.user.manager_id;
+    if (!managerId) return res.json({ items: [], total: 0, page: 1, page_size: 100, pages: 0 });
+    conditions.push("c.manager_id = ?");
+    params.push(managerId);
+  }
+  const q = str(req.query.q, 200);
+  if (q) {
+    const pattern = "%" + q + "%";
+    conditions.push("(c.company LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.notes LIKE ? OR c.city LIKE ?)");
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+  const activeOnly = req.query.active_only === undefined ? true : req.query.active_only === "true";
+  if (req.query.active_only !== undefined && req.query.active_only !== "true" && req.query.active_only !== "false") {
+    throw new HttpError(400, "active_only must be true or false");
+  }
+  if (activeOnly) conditions.push("c.active = 1");
+  const page = positiveInt(req.query.page, 1, "Page", 1000000);
+  const pageSize = positiveInt(req.query.page_size, 100, "Page size", 100);
+  const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
+  let linkedLeadScope = " AND l.tenant_id = c.tenant_id";
+  const linkedLeadParams = [];
+  if (req.user.role === "sales") {
+    linkedLeadScope += " AND l.owner_id = ?";
+    linkedLeadParams.push(req.user.id);
+  } else if (req.user.role === "manager") {
+    linkedLeadScope += " AND (l.owner_id = ? OR l.owner_id IN (SELECT id FROM users WHERE tenant_id = c.tenant_id AND manager_id = ?))";
+    linkedLeadParams.push(req.user.id, req.user.id);
+  }
+  const total = db.prepare("SELECT COUNT(*) AS count FROM customer_records c" + whereSql).get(...params).count;
+  const items = db.prepare(
+    "SELECT c.id, c.manager_id, c.company, c.contact, c.email, c.phone, c.record_type, c.country, c.region, c.city, " +
+    "c.postal_code, c.notes, c.active, c.created_at, c.updated_at, m.name AS manager_name, " +
+    "(SELECT COUNT(*) FROM leads l WHERE l.customer_record_id = c.id" + linkedLeadScope + ") AS linked_leads " +
+    "FROM customer_records c JOIN users m ON m.id = c.manager_id AND m.tenant_id = c.tenant_id" + whereSql +
+    " ORDER BY c.active DESC, c.company COLLATE NOCASE, c.id LIMIT ? OFFSET ?"
+  ).all(...linkedLeadParams, ...params, pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) });
+}));
+
+app.get("/api/customer-records/template.xlsx", auth, managerOrAdmin, async function (req, res, next) {
+  try {
+    const managerId = customerManagerIdFor(req.user, req.query.manager_id, true);
+    const buffer = await customerWorkbook(managerId, req.user.tenant_id);
+    res.set("Content-Type", XLSX_MIME);
+    res.set("Content-Disposition", 'attachment; filename="customer-registry-manager-' + managerId + '.xlsx"');
+    res.send(Buffer.from(buffer));
+  } catch (error) { next(error); }
+});
+
+app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImportLimiter,
+  express.raw({ type: XLSX_MIME, limit: "5mb" }),
+  async function (req, res, next) {
+    try {
+      const managerId = customerManagerIdFor(req.user, req.query.manager_id, true);
+      if (!Buffer.isBuffer(req.body) || req.body.length < 4) throw new HttpError(400, "Upload an .xlsx workbook");
+      validateXlsxArchive(req.body);
+      const workbook = new ExcelJS.Workbook();
+      try { await workbook.xlsx.load(req.body); }
+      catch (error) { throw new HttpError(400, "The uploaded workbook could not be read"); }
+      const worksheet = workbook.getWorksheet("Customers");
+      if (!worksheet) throw new HttpError(400, "The workbook must contain a Customers worksheet");
+      if (worksheet.rowCount > 5001) throw new HttpError(400, "The Customers worksheet cannot exceed 5,000 data rows");
+
+      const headerRow = worksheet.getRow(1);
+      const headerIndexes = new Map();
+      headerRow.eachCell({ includeEmpty: false }, function (cell, columnNumber) {
+        const name = customerImportCell(headerRow, columnNumber, 1).toLocaleLowerCase("en-US");
+        if (headerIndexes.has(name)) throw new HttpError(400, "The Customers worksheet contains duplicate column headers");
+        headerIndexes.set(name, columnNumber);
+      });
+      const requiredHeaders = CUSTOMER_HEADERS.map(function (header) { return header.toLocaleLowerCase("en-US"); });
+      if (requiredHeaders.some(function (header) { return !headerIndexes.has(header); })) {
+        throw new HttpError(400, "The Customers worksheet headers do not match the downloaded template");
+      }
+
+      const result = { manager_id: managerId, created: 0, updated: 0, skipped: 0, errors: [] };
+      const seenIds = new Set();
+      const seenIdentities = new Set();
+      const insert = db.prepare(
+        "INSERT INTO customer_records (tenant_id, manager_id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active, created_at, updated_at, updated_by) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      );
+      const update = db.prepare(
+        "UPDATE customer_records SET company = ?, contact = ?, email = ?, phone = ?, record_type = ?, country = ?, region = ?, city = ?, postal_code = ?, notes = ?, active = ?, updated_at = ?, updated_by = ? " +
+        "WHERE id = ? AND manager_id = ? AND tenant_id = ?"
+      );
+      for (let rowNumber = 2; rowNumber <= worksheet.rowCount; rowNumber += 1) {
+        const row = worksheet.getRow(rowNumber);
+        try {
+          const values = {};
+          CUSTOMER_HEADERS.forEach(function (header) {
+            values[header] = customerImportCell(row, headerIndexes.get(header.toLocaleLowerCase("en-US")), rowNumber);
+          });
+          if (CUSTOMER_HEADERS.every(function (header) { return values[header] === ""; })) continue;
+          const idText = values["Customer ID"];
+          let recordId = null;
+          if (idText) {
+            recordId = Number(idText);
+            if (!Number.isSafeInteger(recordId) || recordId <= 0) throw new Error("Customer ID must be a positive whole number or blank");
+            if (seenIds.has(recordId)) throw new Error("Customer ID appears more than once in this workbook");
+            seenIds.add(recordId);
+          }
+          const record = customerFieldsFromRow({
+            company: values.Company, contact: values.Contact, email: values.Email, phone: values.Phone,
+            record_type: values["Record Type"], country: values.Country, region: values.Region,
+            city: values.City, postal_code: values["Postal Code"], notes: values.Notes, active: values.Active
+          });
+          const identity = customerIdentity(record);
+          if (!recordId && seenIdentities.has(identity)) throw new Error("This customer appears more than once in the workbook");
+          if (!recordId) seenIdentities.add(identity);
+          record.id = recordId;
+          const current = existingCustomerRecord(req.user.tenant_id, managerId, record);
+          if (recordId && !current) throw new Error("Customer ID was not found in this manager's list");
+          const stamp = now();
+          if (current) {
+            update.run(record.company, record.contact, record.email, record.phone, record.record_type, record.country,
+              record.region, record.city, record.postal_code, record.notes, record.active, stamp, req.user.id,
+              current.id, managerId, req.user.tenant_id);
+            result.updated += 1;
+          } else {
+            insert.run(req.user.tenant_id, managerId, record.company, record.contact, record.email, record.phone, record.record_type, record.country,
+              record.region, record.city, record.postal_code, record.notes, record.active, stamp, stamp, req.user.id);
+            result.created += 1;
+          }
+        } catch (error) {
+          result.skipped += 1;
+          if (result.errors.length < 100) result.errors.push({ row: rowNumber, message: error.message });
+        }
+      }
+      result.total_rows = result.created + result.updated + result.skipped;
+      res.json(result);
+    } catch (error) { next(error); }
+  });
+
+app.get("/api/customer-records/:id", auth, h(function (req, res) {
+  const record = db.prepare("SELECT * FROM customer_records WHERE id = ? AND tenant_id = ?").get(idParam(req), req.user.tenant_id);
+  if (!record || !customerRecordVisible(record, req.user)) throw new HttpError(404, "Customer record not found");
+  res.json(record);
+}));
+
+// ---------- Product master ----------
+app.get("/api/products", auth, h(function (req, res) {
+  res.json(db.prepare("SELECT id, code, name, category, unit, price, active FROM products WHERE tenant_id = ? ORDER BY active DESC, name").all(req.user.tenant_id));
+}));
+
+function readProduct(b, cur) {
+  if (b.active !== undefined && typeof b.active !== "boolean") throw new HttpError(400, "Active must be true or false");
+  const p = {
+    code: b.code !== undefined ? str(b.code, 40) : cur.code,
+    name: b.name !== undefined ? str(b.name, 200) : cur.name,
+    category: b.category !== undefined ? str(b.category, 80) : cur.category,
+    unit: b.unit !== undefined ? str(b.unit, 40) : cur.unit,
+    price: b.price !== undefined ? finiteNumber(b.price, "Price must be a finite number zero or more", 0) : cur.price,
+    active: b.active !== undefined ? (b.active ? 1 : 0) : cur.active
+  };
+  if (!p.code || !p.name) throw new HttpError(400, "Code and name are required");
+  if (!p.unit) p.unit = "unit";
+  return p;
+}
+
+app.post("/api/products", auth, adminOnly, h(function (req, res) {
+  const p = readProduct(bodyObject(req), { code: "", name: "", category: "", unit: "unit", price: 0, active: 1 });
+  const info = db.prepare("INSERT INTO products (tenant_id, code, name, category, unit, price, active) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(req.user.tenant_id, p.code, p.name, p.category, p.unit, p.price, p.active);
+  res.status(201).json(db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(info.lastInsertRowid, req.user.tenant_id));
+}));
+
+app.patch("/api/products/:id", auth, adminOnly, h(function (req, res) {
+  const id = idParam(req);
+  const cur = db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
+  if (!cur) throw new HttpError(404, "Product not found");
+  const p = readProduct(bodyObject(req), cur);
+  db.prepare("UPDATE products SET code = ?, name = ?, category = ?, unit = ?, price = ?, active = ? WHERE id = ? AND tenant_id = ?")
+    .run(p.code, p.name, p.category, p.unit, p.price, p.active, id, req.user.tenant_id);
+  res.json(db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id));
+}));
+
+// ---------- Leads ----------
+function userScope(user, alias) {
+  const tenantSql = alias + ".tenant_id = ?";
+  if (user.role === "admin") return { sql: tenantSql, params: [user.tenant_id] };
+  if (user.role === "manager") {
+    return {
+      sql: tenantSql + " AND (" + alias + ".owner_id = ? OR " + alias + ".owner_id IN (SELECT id FROM users WHERE tenant_id = ? AND manager_id = ?))",
+      params: [user.tenant_id, user.id, user.tenant_id, user.id]
+    };
+  }
+  return { sql: tenantSql + " AND " + alias + ".owner_id = ?", params: [user.tenant_id, user.id] };
+}
+
+function canAccessLead(user, ownerId) {
+  if (user.role === "admin" && user.tenant_id || user.id === ownerId) return true;
+  if (user.role !== "manager") return false;
+  return Boolean(db.prepare("SELECT 1 FROM users WHERE id = ? AND tenant_id = ? AND role = 'sales' AND manager_id = ?").get(ownerId, user.tenant_id, user.id));
+}
+
+function fetchLeads(user, onlyId) {
+  const where = [];
+  const params = [];
+  const scope = userScope(user, "l");
+  if (scope.sql) { where.push(scope.sql); params.push(...scope.params); }
+  if (onlyId) { where.push("l.id = ?"); params.push(onlyId); }
+  const whereSql = where.length ? " WHERE " + where.join(" AND ") : "";
+  const leads = db.prepare(
+    "SELECT l.*, u.name AS owner_name, t.name AS territory_name, cr.company AS customer_record_company, " +
+    "cr.record_type AS customer_record_type FROM leads l " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "LEFT JOIN territories t ON t.id = l.territory_id AND t.tenant_id = l.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id = l.customer_record_id AND cr.tenant_id = l.tenant_id" +
+    whereSql + " ORDER BY l.id DESC"
+  ).all(...params);
+  if (leads.length === 0) return leads;
+  const byId = {};
+  leads.forEach(function (l) { l.lines = []; l.value = 0; byId[l.id] = l; });
+  const lines = db.prepare(
+    "SELECT ll.id, ll.lead_id, ll.product_id, ll.qty, ll.unit_price, p.code, p.name AS product_name " +
+    "FROM lead_lines ll JOIN leads l ON l.id = ll.lead_id JOIN products p ON p.id = ll.product_id AND p.tenant_id = l.tenant_id" + whereSql + " ORDER BY ll.id"
+  ).all(...params);
+  lines.forEach(function (ln) {
+    const l = byId[ln.lead_id];
+    if (l) { l.lines.push(ln); l.value += ln.qty * ln.unit_price; }
+  });
+  return leads;
+}
+
+function positiveInt(value, fallback, label, max) {
+  if (value === undefined || value === "") return fallback;
+  if (typeof value !== "string") throw new HttpError(400, label + " must be an integer from 1 to " + max);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+    throw new HttpError(400, label + " must be an integer from 1 to " + max);
+  }
+  return parsed;
+}
+
+function listLeads(user, query) {
+  const conditions = [];
+  const params = [];
+  const scope = userScope(user, "l");
+  if (scope.sql) { conditions.push(scope.sql); params.push(...scope.params); }
+  const q = str(query.q, 200);
+  if (q) {
+    conditions.push("(l.company LIKE ? OR l.contact LIKE ? OR l.email LIKE ? OR l.phone LIKE ? OR l.note LIKE ? OR l.source LIKE ? " +
+      "OR l.country LIKE ? OR l.region LIKE ? OR l.city LIKE ? OR l.postal_code LIKE ?)");
+    const pattern = "%" + q + "%";
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+  if (query.stage) {
+    if (STAGES.indexOf(query.stage) < 0) throw new HttpError(400, "Unknown stage");
+    conditions.push("l.stage = ?");
+    params.push(query.stage);
+  }
+  if (query.product) {
+    const productId = positiveInt(query.product, null, "Product", Number.MAX_SAFE_INTEGER);
+    conditions.push("EXISTS (SELECT 1 FROM lead_lines filter_ll WHERE filter_ll.lead_id = l.id AND filter_ll.product_id = ?)");
+    params.push(productId);
+  }
+  if (query.owner) {
+    if (user.role === "sales") throw new HttpError(403, "Only managers and admins can filter by owner");
+    const ownerId = positiveInt(query.owner, null, "Owner", Number.MAX_SAFE_INTEGER);
+    conditions.push("l.owner_id = ?");
+    params.push(ownerId);
+  }
+  if (query.open_only !== undefined) {
+    if (query.open_only !== "true" && query.open_only !== "false") throw new HttpError(400, "open_only must be true or false");
+    if (query.open_only === "true") conditions.push("l.stage IN (" + OPEN_STAGE_SQL + ")");
+  }
+
+  const page = positiveInt(query.page, 1, "Page", 1000000);
+  const pageSize = positiveInt(query.page_size, 25, "Page size", 100);
+  if (query.sort !== undefined && query.sort !== "updated" && query.sort !== "followup") {
+    throw new HttpError(400, "Sort must be updated or followup");
+  }
+  const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
+  const total = db.prepare("SELECT COUNT(*) AS count FROM leads l" + whereSql).get(...params).count;
+  const orderSql = query.sort === "followup"
+    ? " ORDER BY CASE WHEN l.next_followup IS NULL THEN 1 ELSE 0 END, l.next_followup, l.id DESC"
+    : " ORDER BY l.updated_at DESC, l.id DESC";
+  const leads = db.prepare(
+    "SELECT l.*, u.name AS owner_name, t.name AS territory_name, cr.company AS customer_record_company, " +
+    "cr.record_type AS customer_record_type, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "LEFT JOIN territories t ON t.id = l.territory_id AND t.tenant_id = l.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id = l.customer_record_id AND cr.tenant_id = l.tenant_id " +
+    "LEFT JOIN lead_lines ll ON ll.lead_id = l.id" +
+    whereSql + " GROUP BY l.id" + orderSql + " LIMIT ? OFFSET ?"
+  ).all(...params, pageSize, (page - 1) * pageSize);
+
+  if (leads.length) {
+    const byId = Object.create(null);
+    leads.forEach(function (l) { l.lines = []; byId[l.id] = l; });
+    const ids = leads.map(function (l) { return l.id; });
+    const placeholders = ids.map(function () { return "?"; }).join(",");
+    db.prepare(
+      "SELECT ll.id, ll.lead_id, ll.product_id, ll.qty, ll.unit_price, p.code, p.name AS product_name " +
+      "FROM lead_lines ll JOIN leads l ON l.id = ll.lead_id JOIN products p ON p.id = ll.product_id AND p.tenant_id = l.tenant_id " +
+      "WHERE ll.lead_id IN (" + placeholders + ") ORDER BY ll.id"
+    ).all(...ids).forEach(function (line) { byId[line.lead_id].lines.push(line); });
+  }
+  return { items: leads, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) };
+}
+
+function overview(user) {
+  const visibility = userScope(user, "l");
+  const scope = visibility.sql ? " WHERE " + visibility.sql : "";
+  const params = visibility.params;
+  const stageRows = db.prepare(
+    "SELECT l.stage, COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id" + scope + " GROUP BY l.stage"
+  ).all(...params);
+  const sourceRows = db.prepare(
+    "SELECT COALESCE(NULLIF(l.source, ''), 'Not set') AS source, COUNT(*) AS count " +
+    "FROM leads l" + scope + " GROUP BY COALESCE(NULLIF(l.source, ''), 'Not set') ORDER BY source"
+  ).all(...params);
+  const overdue = db.prepare(
+    "SELECT COUNT(*) AS count FROM leads l WHERE l.stage IN (" + OPEN_STAGE_SQL + ") " +
+    "AND l.next_followup < ?" + (visibility.sql ? " AND " + visibility.sql : "")
+  ).get(...([new Date().toISOString().slice(0, 10)].concat(visibility.params))).count;
+  const productStats = db.prepare(
+    "SELECT p.id AS product_id, COUNT(DISTINCT l.id) AS leads, " +
+    "COALESCE(SUM(CASE WHEN l.stage IN (" + OPEN_STAGE_SQL + ") THEN ll.qty * ll.unit_price ELSE 0 END), 0) AS open_value " +
+    "FROM products p LEFT JOIN lead_lines ll ON ll.product_id = p.id LEFT JOIN leads l ON l.id = ll.lead_id AND l.tenant_id = p.tenant_id" +
+    (visibility.sql ? " AND " + visibility.sql : "") +
+    " WHERE p.tenant_id = ? GROUP BY p.id"
+  ).all(...params, user.tenant_id);
+  const ownerCounts = db.prepare(
+    "SELECT l.owner_id, COUNT(*) AS count FROM leads l" + scope + " GROUP BY l.owner_id"
+  ).all(...params);
+  const kpis = db.prepare(
+    "SELECT " +
+    "AVG(CASE WHEN stage = 'Won' THEN value END) AS avg_deal_value, " +
+    "AVG(CASE WHEN stage = 'Won' AND closed_at IS NOT NULL THEN julianday(closed_at) - julianday(created_at) END) AS avg_sales_cycle_days, " +
+    "COALESCE(SUM(CASE WHEN stage IN (" + OPEN_STAGE_SQL + ") AND next_followup IS NULL THEN 1 ELSE 0 END), 0) AS missing_followup_count, " +
+    "COALESCE(SUM(CASE WHEN stage IN (" + OPEN_STAGE_SQL + ") AND julianday(updated_at) < julianday('now', '-14 days') THEN 1 ELSE 0 END), 0) AS stale_open_count " +
+    "FROM (SELECT l.id, l.stage, l.next_followup, l.updated_at, l.created_at, l.closed_at, " +
+    "COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id" +
+    scope + " GROUP BY l.id)"
+  ).get(...params);
+  const totals = stageRows.reduce(function (out, row) {
+    out.leads += row.count;
+    if (OPEN_STAGES.indexOf(row.stage) >= 0) { out.open_count += row.count; out.open_value += row.value; }
+    if (row.stage === "Won") { out.won_count += row.count; out.won_value += row.value; }
+    if (row.stage === "Lost") out.lost_count += row.count;
+    return out;
+  }, { leads: 0, open_count: 0, open_value: 0, won_count: 0, won_value: 0, lost_count: 0 });
+  totals.win_rate = totals.won_count + totals.lost_count
+    ? Math.round((totals.won_count / (totals.won_count + totals.lost_count)) * 100)
+    : null;
+  return {
+    totals: totals,
+    by_stage: STAGES.map(function (stage) {
+      const row = stageRows.filter(function (item) { return item.stage === stage; })[0];
+      return { stage: stage, count: row ? row.count : 0, value: row ? row.value : 0 };
+    }),
+    by_source: sourceRows.map(function (row) { return { source: row.source, count: row.count }; }),
+    overdue_count: overdue,
+    kpis: kpis,
+    next_followups: listLeads(user, { open_only: "true", sort: "followup", page: "1", page_size: "6" }).items,
+    product_stats: productStats,
+    owner_counts: ownerCounts
+  };
+}
+
+function forecastRange(period) {
+  if (period !== "month" && period !== "quarter") throw new HttpError(400, "Forecast period must be month or quarter");
+  const nowDate = new Date();
+  const year = nowDate.getUTCFullYear();
+  const month = nowDate.getUTCMonth();
+  const periodStartMonth = period === "quarter" ? Math.floor(month / 3) * 3 : month;
+  const fromMonth = new Date(Date.UTC(year, periodStartMonth, 1));
+  const throughMonth = new Date(Date.UTC(year, periodStartMonth + (period === "quarter" ? 3 : 1), 0));
+  const exclusiveEnd = new Date(Date.UTC(throughMonth.getUTCFullYear(), throughMonth.getUTCMonth(), throughMonth.getUTCDate() + 1));
+  return {
+    period: period,
+    from: nowDate.toISOString().slice(0, 10),
+    to: throughMonth.toISOString().slice(0, 10),
+    closed_from: fromMonth.toISOString().slice(0, 10) + "T00:00:00.000Z",
+    closed_until: exclusiveEnd.toISOString().slice(0, 10) + "T00:00:00.000Z"
+  };
+}
+
+function revenueForecast(user, period) {
+  const range = forecastRange(period);
+  const visibility = userScope(user, "l");
+  const scopeSql = visibility.sql ? " AND " + visibility.sql : "";
+  const stageRows = db.prepare(
+    "SELECT l.stage, COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date >= ? AND l.expected_close_date <= ?" +
+    scopeSql + " GROUP BY l.stage"
+  ).all(range.from, range.to, ...visibility.params);
+  const stageByName = Object.create(null);
+  stageRows.forEach(function (row) { stageByName[row.stage] = row; });
+  const byStage = OPEN_STAGES.map(function (stage) {
+    const row = stageByName[stage] || { count: 0, value: 0 };
+    const probability = STAGE_PROBABILITIES[stage];
+    return {
+      stage: stage,
+      count: row.count,
+      value: row.value,
+      probability: probability,
+      weighted_value: row.value * probability / 100
+    };
+  });
+  const pipeline = db.prepare(
+    "SELECT COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date >= ? AND l.expected_close_date <= ?" + scopeSql
+  ).get(range.from, range.to, ...visibility.params);
+  const won = db.prepare(
+    "SELECT COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage = 'Won' AND l.closed_at >= ? AND l.closed_at < ?" + scopeSql
+  ).get(range.closed_from, range.closed_until, ...visibility.params);
+  const overdueCloseDate = db.prepare(
+    "SELECT COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date < ?" + scopeSql
+  ).get(range.from, ...visibility.params);
+  const undated = db.prepare(
+    "SELECT COUNT(DISTINCT l.id) AS count, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date IS NULL" + scopeSql
+  ).get(...visibility.params);
+  return {
+    period: { type: range.period, from: range.from, to: range.to },
+    totals: {
+      open_opportunities: pipeline.count,
+      open_pipeline_value: pipeline.value,
+      weighted_forecast: byStage.reduce(function (total, row) { return total + row.weighted_value; }, 0),
+      won_deals: won.count,
+      won_revenue: won.value,
+      overdue_close_date_count: overdueCloseDate.count,
+      overdue_close_date_value: overdueCloseDate.value,
+      undated_count: undated.count,
+      undated_value: undated.value
+    },
+    by_stage: byStage
+  };
+}
+
+function logActivity(leadId, userId, type, note) {
+  db.prepare("INSERT INTO activities (lead_id, user_id, type, note, created_at) VALUES (?, ?, ?, ?, ?)").run(leadId, userId, type, note, now());
+}
+
+function logManagerDiscountApprovals(leadId, userId, lines) {
+  const getProduct = db.prepare(
+    "SELECT p.name, p.price FROM products p JOIN leads l ON l.id = ? AND l.tenant_id = p.tenant_id WHERE p.id = ?"
+  );
+  lines.filter(function (line) { return line.manager_discount_approved; }).forEach(function (line) {
+    const product = getProduct.get(leadId, line.product_id);
+    logActivity(
+      leadId,
+      userId,
+      "note",
+      "Manager-approved price for " + product.name + ": " + CURRENCY + line.unit_price.toFixed(2) +
+        " (list " + CURRENCY + product.price.toFixed(2) + ")"
+    );
+  });
+}
+
+function readLeadFields(b, cur) {
+  const pick = function (k, max) { return b[k] !== undefined ? str(b[k], max) : (cur ? cur[k] : ""); };
+  const f = {
+    company: pick("company", 200),
+    contact: pick("contact", 200),
+    email: pick("email", 200),
+    phone: pick("phone", 60),
+    source: pick("source", 60),
+    note: pick("note", 2000),
+    lost_reason: pick("lost_reason", 200)
+  };
+  Object.assign(f, readLocationFields(b, cur));
+  f.stage = b.stage !== undefined ? b.stage : (cur ? cur.stage : "New");
+  if (STAGES.indexOf(f.stage) < 0) throw new HttpError(400, "Unknown stage");
+  f.next_followup = b.next_followup !== undefined ? dateOrNull(b.next_followup) : (cur ? cur.next_followup : null);
+  f.expected_close_date = b.expected_close_date !== undefined
+    ? dateOrNull(b.expected_close_date)
+    : (cur ? cur.expected_close_date : null);
+  if (!f.company) throw new HttpError(400, "Company is required");
+  if (f.email && !/^[^@\s]+@[^@\s]+$/.test(f.email)) throw new HttpError(400, "Enter a valid email address");
+  if (f.stage === "Lost" && !f.lost_reason) throw new HttpError(400, "Say why the lead was lost");
+  if (f.stage !== "Lost") f.lost_reason = "";
+  return f;
+}
+
+function cleanLines(b, user, existing) {
+  if (!Array.isArray(b.lines) || b.lines.length === 0) throw new HttpError(400, "Add at least one product line");
+  if (b.lines.length > 50) throw new HttpError(400, "Too many product lines");
+  const existingProducts = new Set(existing.map(function (e) { return e.product_id; }));
+  const existingKeys = new Set(existing.map(function (e) { return e.product_id + "|" + e.qty + "|" + e.unit_price; }));
+  const getProduct = db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?");
+  return b.lines.map(function (l) {
+    if (!l || typeof l !== "object" || Array.isArray(l)) throw new HttpError(400, "Each product line must be an object");
+    const p = getProduct.get(Number(l.product_id), user.tenant_id);
+    if (!p) throw new HttpError(400, "Pick a product from the product master");
+    if (!p.active && !existingProducts.has(p.id)) throw new HttpError(400, p.name + " is inactive and cannot be added to leads");
+    const qty = finiteNumber(l.qty, "Quantity must be a finite number above zero", Number.MIN_VALUE);
+    const price = finiteNumber(l.unit_price, "Unit price must be a finite number zero or more", 0);
+    const unchanged = existingKeys.has(p.id + "|" + qty + "|" + price);
+    const belowFloor = price < p.price * (1 - MAX_DISCOUNT) - 0.005;
+    if (user.role === "sales" && !unchanged && belowFloor) {
+      throw new HttpError(400, "The price for " + p.name + " is more than " + Math.round(MAX_DISCOUNT * 100) + "% below list. Ask your manager or an admin to approve it.");
+    }
+    return {
+      product_id: p.id,
+      qty: qty,
+      unit_price: price,
+      manager_discount_approved: user.role === "manager" && !unchanged && belowFloor
+    };
+  });
+}
+
+function insertLines(leadId, lines) {
+  const ins = db.prepare("INSERT INTO lead_lines (lead_id, product_id, qty, unit_price) VALUES (?, ?, ?, ?)");
+  lines.forEach(function (l) { ins.run(leadId, l.product_id, l.qty, l.unit_price); });
+}
+
+function managerIdFor(role, value, fallback, tenantId) {
+  const raw = value === undefined ? fallback : value;
+  if (role !== "sales") {
+    if (raw !== undefined && raw !== null && raw !== "") throw new HttpError(400, "Only sales executives can be assigned a manager");
+    return null;
+  }
+  if (raw === undefined || raw === null || raw === "") return null;
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, "Select an active sales manager");
+  const manager = db.prepare("SELECT id FROM users WHERE id = ? AND tenant_id = ? AND role = 'manager' AND active = 1").get(id, tenantId);
+  if (!manager) throw new HttpError(400, "Select an active sales manager");
+  return manager.id;
+}
+
+function checkOwner(v, actor) {
+  const ownerId = Number(v);
+  if (!Number.isInteger(ownerId) || ownerId <= 0) throw new HttpError(400, "Pick an active user as the owner");
+  const u = db.prepare("SELECT id, role, manager_id FROM users WHERE id = ? AND tenant_id = ? AND active = 1").get(ownerId, actor.tenant_id);
+  if (!u) throw new HttpError(400, "Pick an active user as the owner");
+  if (actor.role === "manager" && u.id !== actor.id && (u.role !== "sales" || u.manager_id !== actor.id)) {
+    throw new HttpError(403, "Managers may assign leads only to themselves or their direct sales team");
+  }
+  if (actor.role === "sales" && u.id !== actor.id) throw new HttpError(403, "Sales executives may own only their own leads");
+  return u.id;
+}
+
+const CUSTOMER_HEADERS = [
+  "Customer ID", "Company", "Contact", "Email", "Phone", "Record Type",
+  "Country", "Region", "City", "Postal Code", "Notes", "Active"
+];
+
+function customerManagerIdFor(user, value, required) {
+  if (user.role === "manager") {
+    if (value !== undefined && value !== "" && Number(value) !== user.id) {
+      throw new HttpError(403, "Managers can access only their own customer list");
+    }
+    return user.id;
+  }
+  if (user.role !== "admin") throw new HttpError(403, "Managers or admins only");
+  if (value === undefined || value === "") {
+    if (required) throw new HttpError(400, "Select a Sales Manager for this customer list");
+    return null;
+  }
+  const managerId = Number(value);
+  if (!Number.isSafeInteger(managerId) || managerId <= 0) throw new HttpError(400, "Select an active Sales Manager");
+  const manager = db.prepare("SELECT id FROM users WHERE id = ? AND tenant_id = ? AND role = 'manager' AND active = 1").get(managerId, user.tenant_id);
+  if (!manager) throw new HttpError(400, "Select an active Sales Manager");
+  return manager.id;
+}
+
+function customerRecordVisible(record, user) {
+  if (!user.tenant_id || record.tenant_id !== user.tenant_id) return false;
+  if (user.role === "admin") return true;
+  if (user.role === "manager") return record.manager_id === user.id;
+  return Boolean(user.manager_id && record.manager_id === user.manager_id);
+}
+
+function customerRecordIdFor(value, actor, ownerId, fallback) {
+  const raw = value === undefined ? fallback : value;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, "Select a valid customer-list record");
+  const record = db.prepare("SELECT id, tenant_id, manager_id, active FROM customer_records WHERE id = ? AND tenant_id = ?").get(id, actor.tenant_id);
+  if (!record) throw new HttpError(400, "Select a valid customer-list record");
+  if (!customerRecordVisible(record, actor)) throw new HttpError(404, "Customer record not found");
+  if (!record.active && record.id !== fallback) throw new HttpError(400, "Inactive customer records cannot be linked to new leads");
+  if (actor.role === "admin") {
+    const owner = db.prepare("SELECT id, role, manager_id FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, actor.tenant_id);
+    const ownerManagerId = owner.role === "manager" ? owner.id : owner.role === "sales" ? owner.manager_id : null;
+    if (ownerManagerId && ownerManagerId !== record.manager_id) {
+      throw new HttpError(400, "The selected customer record must belong to the lead owner's manager");
+    }
+    if (owner.role === "sales" && !owner.manager_id) {
+      throw new HttpError(400, "The selected sales owner does not have a manager-owned customer list");
+    }
+  }
+  return record.id;
+}
+
+function customerImportCell(row, column, rowNumber) {
+  const value = row.getCell(column).value;
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+    throw new Error("Row " + rowNumber + ": cells must contain plain text or numbers, not formulas or rich content");
+  }
+  return String(value).trim();
+}
+
+function customerIdentity(record) {
+  if (record.email) return "email:" + record.email.toLocaleLowerCase("en-US");
+  const digits = (record.phone || "").replace(/\D/g, "");
+  if (digits) return "phone:" + digits;
+  return "company-contact:" + record.company.toLocaleLowerCase("en-US") + "|" + (record.contact || "").toLocaleLowerCase("en-US");
+}
+
+function existingCustomerRecord(tenantId, managerId, record) {
+  if (record.id) return db.prepare("SELECT * FROM customer_records WHERE id = ? AND manager_id = ? AND tenant_id = ?").get(record.id, managerId, tenantId);
+  let matches;
+  if (record.email) {
+    matches = db.prepare("SELECT * FROM customer_records WHERE tenant_id = ? AND manager_id = ? AND lower(email) = lower(?)").all(tenantId, managerId, record.email);
+  } else if (record.phone) {
+    const digits = record.phone.replace(/\D/g, "");
+    matches = db.prepare("SELECT * FROM customer_records WHERE tenant_id = ? AND manager_id = ? AND phone <> ''").all(tenantId, managerId)
+      .filter(function (candidate) { return candidate.phone.replace(/\D/g, "") === digits; });
+  } else {
+    matches = db.prepare(
+      "SELECT * FROM customer_records WHERE tenant_id = ? AND manager_id = ? AND lower(company) = lower(?) AND lower(contact) = lower(?)"
+    ).all(tenantId, managerId, record.company, record.contact);
+  }
+  if (matches.length > 1) throw new Error("This row matches multiple existing records; download the list and use a Customer ID.");
+  return matches[0] || null;
+}
+
+function customerFieldsFromRow(row) {
+  const recordType = row.record_type ? row.record_type.toLocaleLowerCase("en-US") : "suspect";
+  if (recordType !== "suspect" && recordType !== "customer") {
+    throw new Error("Record Type must be Suspect or Customer");
+  }
+  const activeText = row.active.toLocaleLowerCase("en-US");
+  let active = true;
+  if (activeText && ["yes", "y", "true", "1"].indexOf(activeText) >= 0) active = true;
+  else if (activeText && ["no", "n", "false", "0"].indexOf(activeText) >= 0) active = false;
+  else if (activeText) throw new Error("Active must be Yes or No");
+  const record = {
+    company: str(row.company, 200),
+    contact: str(row.contact, 200),
+    email: str(row.email, 200).toLowerCase(),
+    phone: str(row.phone, 60),
+    record_type: recordType === "customer" ? "Customer" : "Suspect",
+    country: str(row.country, 100),
+    region: str(row.region, 100),
+    city: str(row.city, 100),
+    postal_code: str(row.postal_code, 30),
+    notes: str(row.notes, 2000),
+    active: active ? 1 : 0
+  };
+  if (!record.company) throw new Error("Company is required");
+  if (record.email && !/^[^@\s]+@[^@\s]+$/.test(record.email)) throw new Error("Email is invalid");
+  return record;
+}
+
+async function customerWorkbook(managerId, tenantId) {
+  const manager = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(managerId, tenantId);
+  const records = db.prepare(
+    "SELECT id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active " +
+    "FROM customer_records WHERE tenant_id = ? AND manager_id = ? ORDER BY company COLLATE NOCASE, id"
+  ).all(tenantId, managerId);
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "Lead Management";
+  workbook.subject = "Sales Manager suspect and customer register";
+  const instructions = workbook.addWorksheet("Instructions");
+  instructions.addRows([
+    ["Suspect and Customer Register"],
+    ["List owner", manager.name],
+    ["Do not edit or rename the column headers in the Customers sheet."],
+    ["Keep Customer ID for existing rows to update them. Leave it blank for a new record."],
+    ["Uploads merge records. Rows omitted from a workbook are preserved; set Active to No to deactivate a record."],
+    ["Record Type must be Suspect or Customer. Active must be Yes or No."],
+    ["Maximum upload size: 5 MB. Maximum data rows: 5,000."]
+  ]);
+  instructions.getRow(1).font = { bold: true, size: 16, color: { argb: "FF1D4ED8" } };
+  instructions.getColumn(1).width = 110;
+
+  const customers = workbook.addWorksheet("Customers");
+  customers.columns = [
+    { header: CUSTOMER_HEADERS[0], key: "id", width: 14 },
+    { header: CUSTOMER_HEADERS[1], key: "company", width: 32 },
+    { header: CUSTOMER_HEADERS[2], key: "contact", width: 24 },
+    { header: CUSTOMER_HEADERS[3], key: "email", width: 32 },
+    { header: CUSTOMER_HEADERS[4], key: "phone", width: 20 },
+    { header: CUSTOMER_HEADERS[5], key: "record_type", width: 16 },
+    { header: CUSTOMER_HEADERS[6], key: "country", width: 18 },
+    { header: CUSTOMER_HEADERS[7], key: "region", width: 20 },
+    { header: CUSTOMER_HEADERS[8], key: "city", width: 22 },
+    { header: CUSTOMER_HEADERS[9], key: "postal_code", width: 16 },
+    { header: CUSTOMER_HEADERS[10], key: "notes", width: 40 },
+    { header: CUSTOMER_HEADERS[11], key: "active", width: 12 }
+  ];
+  customers.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+  customers.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1D4ED8" } };
+  customers.views = [{ state: "frozen", ySplit: 1 }];
+  customers.autoFilter = { from: "A1", to: "L1" };
+  customers.dataValidations.add("F2:F5001", { type: "list", allowBlank: true, formulae: ['"Suspect,Customer"'] });
+  customers.dataValidations.add("L2:L5001", { type: "list", allowBlank: true, formulae: ['"Yes,No"'] });
+  records.forEach(function (record) {
+    customers.addRow({
+      id: record.id,
+      company: record.company,
+      contact: record.contact,
+      email: record.email,
+      phone: record.phone,
+      record_type: record.record_type,
+      country: record.country,
+      region: record.region,
+      city: record.city,
+      postal_code: record.postal_code,
+      notes: record.notes,
+      active: record.active ? "Yes" : "No"
+    });
+  });
+  return workbook.xlsx.writeBuffer();
+}
+
+function validateXlsxArchive(buffer) {
+  const minEnd = Math.max(0, buffer.length - 65557);
+  const eocd = buffer.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocd < minEnd || eocd + 22 > buffer.length) throw new HttpError(400, "Upload a valid .xlsx workbook");
+  const entryCount = buffer.readUInt16LE(eocd + 10);
+  const directorySize = buffer.readUInt32LE(eocd + 12);
+  const directoryOffset = buffer.readUInt32LE(eocd + 16);
+  if (entryCount > 1000 || directoryOffset + directorySize > eocd) {
+    throw new HttpError(400, "The workbook archive is invalid or too complex");
+  }
+  let offset = directoryOffset;
+  let expandedBytes = 0;
+  let hasWorkbook = false;
+  for (let index = 0; index < entryCount; index += 1) {
+    if (offset + 46 > eocd || buffer.readUInt32LE(offset) !== 0x02014b50) {
+      throw new HttpError(400, "The workbook archive is invalid");
+    }
+    const expandedSize = buffer.readUInt32LE(offset + 24);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    if (expandedSize === 0xffffffff || expandedSize > 10 * 1024 * 1024) {
+      throw new HttpError(400, "The workbook contains an oversized file");
+    }
+    expandedBytes += expandedSize;
+    if (expandedBytes > 20 * 1024 * 1024) throw new HttpError(400, "The workbook is too large when expanded");
+    const nameStart = offset + 46;
+    const name = buffer.toString("utf8", nameStart, nameStart + nameLength);
+    if (name === "xl/workbook.xml") hasWorkbook = true;
+    if (name === "xl/vbaProject.bin") throw new HttpError(400, "Macro-enabled workbooks are not supported");
+    offset = nameStart + nameLength + extraLength + commentLength;
+  }
+  if (!hasWorkbook) throw new HttpError(400, "Upload a valid .xlsx workbook");
+}
+
+function targetWeightFor(value) {
+  const weight = finiteNumber(value, "Allocation weight must be a number above zero and no greater than 1000", Number.MIN_VALUE);
+  if (weight > 1000) throw new HttpError(400, "Allocation weight must be a number above zero and no greater than 1000");
+  return weight;
+}
+
+function territoryIdFor(role, value, fallback, tenantId) {
+  if (!TERRITORY_MANAGEMENT_ENABLED) return fallback === undefined ? null : fallback;
+  if (role !== "sales") return null;
+  const raw = value === undefined ? fallback : value;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, "Select a valid territory");
+  const territory = db.prepare("SELECT id FROM territories WHERE id = ? AND tenant_id = ?").get(id, tenantId);
+  if (!territory) throw new HttpError(400, "Select a valid territory");
+  return territory.id;
+}
+
+function normalizedLocation(value) {
+  return String(value || "").trim().toLocaleLowerCase("en-US");
+}
+
+function readLocationFields(b, cur) {
+  return {
+    country: b.country !== undefined ? str(b.country, 100) : (cur ? cur.country : ""),
+    region: b.region !== undefined ? str(b.region, 100) : (cur ? cur.region : ""),
+    city: b.city !== undefined ? str(b.city, 100) : (cur ? cur.city : ""),
+    postal_code: b.postal_code !== undefined ? str(b.postal_code, 30) : (cur ? cur.postal_code : "")
+  };
+}
+
+function matchTerritoryFromList(location, territories) {
+  const matches = territories.filter(function (territory) {
+    return ["country", "region", "city", "postal_code"].every(function (key) {
+      const expected = normalizedLocation(territory[key]);
+      return !expected || (normalizedLocation(location[key]) && normalizedLocation(location[key]) === expected);
+    });
+  }).map(function (territory) {
+    const specificity = ["country", "region", "city", "postal_code"].filter(function (key) {
+      return normalizedLocation(territory[key]) !== "";
+    }).length;
+    return { territory: territory, specificity: specificity };
+  }).sort(function (a, b) { return b.specificity - a.specificity; });
+  if (!matches.length) return { territory: null, ambiguous: false };
+  const best = matches.filter(function (match) { return match.specificity === matches[0].specificity; });
+  return best.length === 1
+    ? { territory: best[0].territory, ambiguous: false }
+    : { territory: null, ambiguous: true };
+}
+
+function matchTerritory(location, tenantId) {
+  if (!TERRITORY_MANAGEMENT_ENABLED) return { territory: null, ambiguous: false };
+  return matchTerritoryFromList(location, db.prepare("SELECT * FROM territories WHERE tenant_id = ? AND active = 1").all(tenantId));
+}
+
+function refreshLeadTerritories(tenantId) {
+  if (!TERRITORY_MANAGEMENT_ENABLED) return;
+  const leads = db.prepare("SELECT id, country, region, city, postal_code FROM leads WHERE tenant_id = ?").all(tenantId);
+  const territories = db.prepare("SELECT * FROM territories WHERE tenant_id = ? AND active = 1").all(tenantId);
+  const update = db.prepare("UPDATE leads SET territory_id = ? WHERE id = ? AND tenant_id = ?");
+  const tx = db.transaction(function () {
+    leads.forEach(function (lead) {
+      const match = matchTerritoryFromList(lead, territories);
+      update.run(match.territory ? match.territory.id : null, lead.id, tenantId);
+    });
+  });
+  tx();
+}
+
+function defaultMonthWeights(year, tenantId) {
+  const from = String(year - 3) + "-01-01";
+  const to = String(year) + "-01-01";
+  const rows = db.prepare(
+    "SELECT CAST(substr(l.closed_at, 6, 2) AS INTEGER) AS month, SUM(ll.qty * ll.unit_price) AS value " +
+    "FROM leads l JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.tenant_id = ? AND l.stage = 'Won' AND l.closed_at >= ? AND l.closed_at < ? GROUP BY month"
+  ).all(tenantId, from, to);
+  const values = Array(12).fill(0);
+  rows.forEach(function (row) { if (row.month >= 1 && row.month <= 12) values[row.month - 1] = row.value; });
+  const total = values.reduce(function (sum, value) { return sum + value; }, 0);
+  if (!Number.isFinite(total) || total <= 0) return Array(12).fill(100 / 12);
+  const smoothing = total / 12 * 0.05;
+  const denominator = total + smoothing * 12;
+  return values.map(function (value) { return (value + smoothing) / denominator * 100; });
+}
+
+function normalizeMonthWeights(values) {
+  if (!Array.isArray(values) || values.length !== 12) {
+    throw new HttpError(400, "Provide one non-negative month weight for each of the 12 months");
+  }
+  const weights = values.map(function (value) {
+    return finiteNumber(value, "Month weights must be non-negative numbers", 0);
+  });
+  const total = weights.reduce(function (sum, value) { return sum + value; }, 0);
+  if (!Number.isFinite(total) || total <= 0) throw new HttpError(400, "Month weights must have a finite total greater than zero");
+  return weights.map(function (value) { return value / total * 100; });
+}
+
+function targetYear(value) {
+  const year = Number(value);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new HttpError(400, "Year must be an integer from 2000 to 2100");
+  return year;
+}
+
+function targetPlan(year, tenantId) {
+  const saved = db.prepare("SELECT * FROM annual_targets WHERE tenant_id = ? AND year = ?").get(tenantId, year);
+  const amount = saved ? saved.amount : 0;
+  const weights = saved ? JSON.parse(saved.month_weights) : defaultMonthWeights(year, tenantId);
+  const members = db.prepare(
+    "SELECT u.id, u.name, u.role, u.manager_id, u.territory_id, u.target_weight, " +
+    "m.name AS manager_name, COALESCE(m.team_target_weight, 1) AS team_weight, t.name AS territory_name, " +
+    "t.active AS territory_active, t.allocation_weight AS territory_weight " +
+    "FROM users u LEFT JOIN users m ON m.id = u.manager_id AND m.tenant_id = u.tenant_id " +
+    "LEFT JOIN territories t ON t.id = u.territory_id AND t.tenant_id = u.tenant_id " +
+    "WHERE u.tenant_id = ? AND u.active = 1 AND u.role = 'sales' ORDER BY u.name"
+  ).all(tenantId);
+  const territories = new Map();
+  if (TERRITORY_MANAGEMENT_ENABLED) {
+    members.forEach(function (member) {
+      const hasTerritory = member.territory_id && member.territory_active;
+      const key = hasTerritory ? String(member.territory_id) : "unassigned";
+      if (!territories.has(key)) {
+        territories.set(key, {
+          id: hasTerritory ? member.territory_id : null,
+          name: hasTerritory ? member.territory_name : "Unassigned",
+          weight: hasTerritory ? member.territory_weight : 1,
+          members: []
+        });
+      }
+      territories.get(key).members.push(member);
+    });
+  }
+  const allocations = [];
+  const teamAllocations = [];
+  const byUser = new Map();
+  if (!TERRITORY_MANAGEMENT_ENABLED) {
+    const totalWeight = members.reduce(function (sum, member) { return sum + member.target_weight; }, 0);
+    members.forEach(function (member) {
+      const userTarget = totalWeight > 0 ? amount * member.target_weight / totalWeight : 0;
+      byUser.set(member.id, {
+        user: member,
+        annual_target: userTarget,
+        monthly_targets: weights.map(function (weight) { return userTarget * weight / 100; })
+      });
+    });
+  } else if (territories.size) {
+    const territoryList = Array.from(territories.values());
+    const totalTerritoryWeight = territoryList.reduce(function (sum, territory) { return sum + territory.weight; }, 0);
+    territoryList.forEach(function (territory) {
+      const territoryTarget = totalTerritoryWeight > 0 ? amount * territory.weight / totalTerritoryWeight : 0;
+      allocations.push({
+        territory_id: territory.id,
+        territory_name: territory.name,
+        weight: territory.weight,
+        annual_target: territoryTarget
+      });
+      const teams = new Map();
+      territory.members.forEach(function (member) {
+        const key = member.manager_id ? "manager:" + member.manager_id : "unmanaged";
+        if (!teams.has(key)) {
+          teams.set(key, {
+            manager_id: member.manager_id,
+            name: member.manager_id ? member.manager_name : "Unmanaged sales users",
+            weight: member.manager_id ? member.team_weight : 1,
+            members: []
+          });
+        }
+        teams.get(key).members.push(member);
+      });
+      const teamList = Array.from(teams.values());
+      const totalTeamWeight = teamList.reduce(function (sum, team) { return sum + team.weight; }, 0);
+      teamList.forEach(function (team) {
+        const teamTarget = totalTeamWeight > 0 ? territoryTarget * team.weight / totalTeamWeight : 0;
+        teamAllocations.push({
+          territory_id: territory.id,
+          territory_name: territory.name,
+          manager_id: team.manager_id,
+          team_name: team.name,
+          weight: team.weight,
+          annual_target: teamTarget
+        });
+        const totalMemberWeight = team.members.reduce(function (sum, member) { return sum + member.target_weight; }, 0);
+        team.members.forEach(function (member) {
+          const share = totalMemberWeight > 0 ? member.target_weight / totalMemberWeight : 0;
+          const userTarget = teamTarget * share;
+          byUser.set(member.id, {
+            user: member,
+            annual_target: userTarget,
+            monthly_targets: weights.map(function (weight) { return userTarget * weight / 100; })
+          });
+        });
+      });
+    });
+  }
+  return {
+    amount: amount,
+    weights: weights,
+    weight_source: saved ? saved.weight_source : (rowsHaveHistory(year, tenantId) ? "historical" : "equal"),
+    members: members,
+    allocations: allocations,
+    teamAllocations: teamAllocations,
+    byUser: byUser
+  };
+}
+
+function rowsHaveHistory(year, tenantId) {
+  const result = db.prepare(
+    "SELECT COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value FROM leads l " +
+    "JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.tenant_id = ? AND l.stage = 'Won' AND l.closed_at >= ? AND l.closed_at < ?"
+  ).get(tenantId, String(year - 3) + "-01-01", String(year) + "-01-01");
+  return result.value > 0;
+}
+
+function targetLeadScope(user, alias) {
+  return userScope(user, alias);
+}
+
+function targetReport(user, year) {
+  const plan = targetPlan(year, user.tenant_id);
+  const visible = plan.members.filter(function (member) {
+    return user.role === "admin" || member.id === user.id ||
+      (user.role === "manager" && member.manager_id === user.id);
+  });
+  const target = visible.reduce(function (sum, member) {
+    const entry = plan.byUser.get(member.id);
+    return sum + (entry ? entry.annual_target : 0);
+  }, 0);
+  const yearStart = String(year) + "-01-01";
+  const yearEnd = String(year + 1) + "-01-01";
+  const scope = targetLeadScope(user, "l");
+  const scopeSql = " AND " + scope.sql;
+  const actualRows = db.prepare(
+    "SELECT CAST(substr(l.closed_at, 6, 2) AS INTEGER) AS month, SUM(ll.qty * ll.unit_price) AS value " +
+    "FROM leads l JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage = 'Won' AND l.closed_at >= ? AND l.closed_at < ?" + scopeSql + " GROUP BY month"
+  ).all(yearStart, yearEnd, ...scope.params);
+  const forecastRows = db.prepare(
+    "SELECT CAST(substr(l.expected_close_date, 6, 2) AS INTEGER) AS month, l.stage, " +
+    "SUM(ll.qty * ll.unit_price) AS value FROM leads l JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date >= ? AND l.expected_close_date < ?" +
+    scopeSql + " GROUP BY month, l.stage"
+  ).all(yearStart, yearEnd, ...scope.params);
+  const actuals = Array(12).fill(0);
+  const forecasts = Array(12).fill(0);
+  actualRows.forEach(function (row) { actuals[row.month - 1] = row.value || 0; });
+  forecastRows.forEach(function (row) {
+    forecasts[row.month - 1] += (row.value || 0) * (STAGE_PROBABILITIES[row.stage] || 0) / 100;
+  });
+  const months = Array.from({ length: 12 }, function (_, index) {
+    const monthTarget = visible.reduce(function (sum, member) {
+      const entry = plan.byUser.get(member.id);
+      return sum + (entry ? entry.monthly_targets[index] : 0);
+    }, 0);
+    return {
+      month: index + 1,
+      weight: plan.weights[index],
+      target: monthTarget,
+      actual: actuals[index],
+      weighted_forecast: forecasts[index],
+      variance: actuals[index] - monthTarget,
+      attainment: monthTarget > 0 ? actuals[index] / monthTarget * 100 : null
+    };
+  });
+  const response = {
+    year: year,
+    annual_target: target,
+    company_target: user.role === "admin" ? plan.amount : null,
+    weight_source: plan.weight_source,
+    territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
+    months: months,
+    totals: {
+      target: target,
+      actual: actuals.reduce(function (sum, value) { return sum + value; }, 0),
+      weighted_forecast: forecasts.reduce(function (sum, value) { return sum + value; }, 0)
+    }
+  };
+  if (user.role === "admin") {
+    response.allocations = {
+      territories: plan.allocations,
+      teams: plan.teamAllocations,
+      users: Array.from(plan.byUser.values()).map(function (entry) {
+        return {
+          user_id: entry.user.id,
+          name: entry.user.name,
+          role: entry.user.role,
+          territory_id: entry.user.territory_id,
+          territory_name: entry.user.territory_active ? entry.user.territory_name : null,
+          allocation_weight: entry.user.target_weight,
+          annual_target: entry.annual_target
+        };
+      })
+    };
+  }
+  return response;
+}
+
+function requireTerritoryManagement() {
+  if (!TERRITORY_MANAGEMENT_ENABLED) throw new HttpError(404, "Territory management is disabled");
+}
+
+function territoryFields(body, current) {
+  const pick = function (key, max) {
+    return body[key] !== undefined ? str(body[key], max) : (current ? current[key] : "");
+  };
+  const result = {
+    name: pick("name", 100),
+    country: pick("country", 100),
+    region: pick("region", 100),
+    city: pick("city", 100),
+    postal_code: pick("postal_code", 30),
+    active: body.active === undefined ? (current ? current.active : 1) : (body.active === true ? 1 : body.active === false ? 0 : null),
+    allocation_weight: body.allocation_weight === undefined
+      ? (current ? current.allocation_weight : 1)
+      : targetWeightFor(body.allocation_weight)
+  };
+  if (!result.name) throw new HttpError(400, "Territory name is required");
+  if (!result.country && !result.region && !result.city && !result.postal_code) {
+    throw new HttpError(400, "Set at least one geographic matching field");
+  }
+  if (result.active === null) throw new HttpError(400, "Active must be true or false");
+  return result;
+}
+
+function territorySuggestion(location, actor) {
+  const match = matchTerritory(location, actor.tenant_id);
+  if (match.ambiguous) return { territory: null, owner: null, reason: "More than one territory matches; an admin must resolve the overlap." };
+  if (!match.territory) return { territory: null, owner: null, reason: "No active territory matches this location." };
+  let candidates = db.prepare(
+    "SELECT u.id, u.name, u.target_weight, " +
+    "(SELECT COUNT(*) FROM leads l WHERE l.tenant_id = u.tenant_id AND l.owner_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + ")) AS open_leads " +
+    "FROM users u WHERE u.tenant_id = ? AND u.active = 1 AND u.role = 'sales' AND u.territory_id = ?"
+  ).all(actor.tenant_id, match.territory.id);
+  if (actor.role === "manager") candidates = candidates.filter(function (candidate) {
+    return Boolean(db.prepare("SELECT 1 FROM users WHERE id = ? AND tenant_id = ? AND manager_id = ?").get(candidate.id, actor.tenant_id, actor.id));
+  });
+  candidates.sort(function (a, b) {
+    const aLoad = a.open_leads / a.target_weight;
+    const bLoad = b.open_leads / b.target_weight;
+    return aLoad - bLoad || a.name.localeCompare(b.name);
+  });
+  return {
+    territory: { id: match.territory.id, name: match.territory.name },
+    owner: candidates.length ? { id: candidates[0].id, name: candidates[0].name } : null,
+    reason: candidates.length ? "Suggested from the matching territory and current open-lead load. Confirm before assigning." :
+      "The territory matches, but it has no eligible sales executives in your team."
+  };
+}
+
+app.get("/api/territories", auth, h(function (req, res) {
+  requireTerritoryManagement();
+  let whereSql = " WHERE t.tenant_id = ?";
+  const params = [req.user.tenant_id];
+  if (req.user.role === "manager") {
+    whereSql += " AND EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = t.tenant_id AND u.territory_id = t.id AND (u.id = ? OR u.manager_id = ?))";
+    params.push(req.user.id, req.user.id);
+  } else if (req.user.role === "sales") {
+    whereSql += " AND EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = t.tenant_id AND u.territory_id = t.id AND u.id = ?)";
+    params.push(req.user.id);
+  }
+  res.json(db.prepare(
+    "SELECT t.*, COUNT(u.id) AS member_count FROM territories t LEFT JOIN users u ON u.tenant_id = t.tenant_id AND u.territory_id = t.id" +
+    whereSql + " GROUP BY t.id ORDER BY t.active DESC, t.name"
+  ).all(...params));
+}));
+
+app.post("/api/territories", auth, adminOnly, h(function (req, res) {
+  requireTerritoryManagement();
+  const territory = territoryFields(bodyObject(req), null);
+  if (db.prepare("SELECT 1 FROM territories WHERE tenant_id = ? AND name = ? COLLATE NOCASE").get(req.user.tenant_id, territory.name)) {
+    throw new HttpError(409, "A territory with this name already exists");
+  }
+  const stamp = now();
+  const info = db.prepare(
+    "INSERT INTO territories (tenant_id, name, country, region, city, postal_code, active, allocation_weight, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(req.user.tenant_id, territory.name, territory.country, territory.region, territory.city, territory.postal_code, territory.active, territory.allocation_weight, stamp, stamp);
+  refreshLeadTerritories(req.user.tenant_id);
+  res.status(201).json(db.prepare("SELECT * FROM territories WHERE id = ? AND tenant_id = ?").get(info.lastInsertRowid, req.user.tenant_id));
+}));
+
+app.patch("/api/territories/:id", auth, adminOnly, h(function (req, res) {
+  requireTerritoryManagement();
+  const id = idParam(req);
+  const current = db.prepare("SELECT * FROM territories WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
+  if (!current) throw new HttpError(404, "Territory not found");
+  const territory = territoryFields(bodyObject(req), current);
+  if (db.prepare("SELECT 1 FROM territories WHERE tenant_id = ? AND name = ? COLLATE NOCASE AND id <> ?").get(req.user.tenant_id, territory.name, id)) {
+    throw new HttpError(409, "A territory with this name already exists");
+  }
+  db.prepare(
+    "UPDATE territories SET name = ?, country = ?, region = ?, city = ?, postal_code = ?, active = ?, allocation_weight = ?, updated_at = ? WHERE id = ? AND tenant_id = ?"
+  ).run(territory.name, territory.country, territory.region, territory.city, territory.postal_code, territory.active, territory.allocation_weight, now(), id, req.user.tenant_id);
+  refreshLeadTerritories(req.user.tenant_id);
+  res.json(db.prepare("SELECT * FROM territories WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id));
+}));
+
+app.post("/api/territories/suggest", auth, managerOrAdmin, h(function (req, res) {
+  requireTerritoryManagement();
+  res.json(territorySuggestion(readLocationFields(bodyObject(req), null), req.user));
+}));
+
+app.get("/api/targets/:year", auth, h(function (req, res) {
+  res.json(targetReport(req.user, targetYear(req.params.year)));
+}));
+
+app.put("/api/targets/:year", auth, adminOnly, h(function (req, res) {
+  const year = targetYear(req.params.year);
+  const body = bodyObject(req);
+  const amount = finiteNumber(body.amount, "Annual target must be a number zero or greater", 0);
+  const existing = db.prepare("SELECT * FROM annual_targets WHERE tenant_id = ? AND year = ?").get(req.user.tenant_id, year);
+  const weights = body.month_weights === undefined
+    ? (existing ? JSON.parse(existing.month_weights) : defaultMonthWeights(year, req.user.tenant_id))
+    : normalizeMonthWeights(body.month_weights);
+  const source = body.month_weights === undefined
+    ? (existing ? existing.weight_source : (rowsHaveHistory(year, req.user.tenant_id) ? "historical" : "equal"))
+    : "manual";
+  db.prepare(
+    "INSERT INTO annual_targets (tenant_id, year, amount, month_weights, weight_source, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(tenant_id, year) DO UPDATE SET amount = excluded.amount, month_weights = excluded.month_weights, " +
+    "weight_source = excluded.weight_source, updated_at = excluded.updated_at, updated_by = excluded.updated_by"
+  ).run(req.user.tenant_id, year, amount, JSON.stringify(weights), source, now(), req.user.id);
+  res.json(targetReport(req.user, year));
+}));
+
+app.get("/api/leads", auth, h(function (req, res) { res.json(listLeads(req.user, req.query)); }));
+
+app.get("/api/overview", auth, h(function (req, res) { res.json(overview(req.user)); }));
+app.get("/api/forecast", auth, h(function (req, res) {
+  const period = req.query.period === undefined ? "month" : req.query.period;
+  res.json(revenueForecast(req.user, period));
+}));
+
+app.get("/api/leads/:id", auth, h(function (req, res) {
+  const lead = fetchLeads(req.user, idParam(req))[0];
+  if (!lead) throw new HttpError(404, "Lead not found");
+  lead.activities = db.prepare(
+    "SELECT a.id, a.type, a.note, a.created_at, COALESCE(u.name, 'System') AS user_name " +
+    "FROM activities a LEFT JOIN users u ON u.id = a.user_id AND u.tenant_id = ? WHERE a.lead_id = ? ORDER BY a.id DESC"
+  ).all(req.user.tenant_id, lead.id);
+  res.json(lead);
+}));
+
+app.post("/api/leads", auth, h(function (req, res) {
+  const b = bodyObject(req);
+  const f = readLeadFields(b, null);
+  const ownerId = b.owner_id !== undefined ? checkOwner(b.owner_id, req.user) : req.user.id;
+  const customerRecordId = customerRecordIdFor(b.customer_record_id, req.user, ownerId, null);
+  const lines = cleanLines(b, req.user, []);
+  const territoryMatch = matchTerritory(f, req.user.tenant_id);
+  const territoryId = territoryMatch.territory ? territoryMatch.territory.id : null;
+  if (!b.force) {
+    const dup = db.prepare(
+      "SELECT l.company, u.name AS owner_name FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+      "WHERE l.tenant_id = ? AND (lower(l.company) = lower(?) OR (? <> '' AND lower(l.email) = lower(?))) LIMIT 1"
+    ).get(req.user.tenant_id, f.company, f.email, f.email);
+    if (dup) throw new HttpError(409, "A lead for " + dup.company + " already exists (owner: " + dup.owner_name + ").", { duplicate: true });
+  }
+  const stamp = now();
+  const closedAt = f.stage === "Won" || f.stage === "Lost" ? stamp : null;
+  const id = db.transaction(function () {
+    const info = db.prepare(
+      "INSERT INTO leads (tenant_id, company, contact, email, phone, source, stage, owner_id, country, region, city, postal_code, territory_id, customer_record_id, next_followup, expected_close_date, note, lost_reason, created_at, updated_at, closed_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(req.user.tenant_id, f.company, f.contact, f.email, f.phone, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
+      territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
+    insertLines(info.lastInsertRowid, lines);
+    logActivity(info.lastInsertRowid, req.user.id, "note", "Lead created");
+    logManagerDiscountApprovals(info.lastInsertRowid, req.user.id, lines);
+    return info.lastInsertRowid;
+  })();
+  res.status(201).json(fetchLeads(req.user, id)[0]);
+}));
+
+app.patch("/api/leads/:id", auth, h(function (req, res) {
+  const id = idParam(req);
+  const cur = db.prepare("SELECT * FROM leads WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
+  if (!cur || !canAccessLead(req.user, cur.owner_id)) throw new HttpError(404, "Lead not found");
+  const b = bodyObject(req);
+  const f = readLeadFields(b, cur);
+  let ownerId = cur.owner_id;
+  if (b.owner_id !== undefined) ownerId = checkOwner(b.owner_id, req.user);
+  const customerRecordId = customerRecordIdFor(b.customer_record_id, req.user, ownerId, cur.customer_record_id);
+  const territoryMatch = matchTerritory(f, req.user.tenant_id);
+  const territoryId = TERRITORY_MANAGEMENT_ENABLED
+    ? (territoryMatch.territory ? territoryMatch.territory.id : null)
+    : cur.territory_id;
+  const existing = db.prepare("SELECT product_id, qty, unit_price FROM lead_lines WHERE lead_id = ?").all(id);
+  const lines = b.lines !== undefined ? cleanLines(b, req.user, existing) : null;
+  const stamp = now();
+  const closing = f.stage === "Won" || f.stage === "Lost";
+  const closedAt = closing ? (cur.closed_at && cur.stage === f.stage ? cur.closed_at : stamp) : null;
+  db.transaction(function () {
+    db.prepare(
+      "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
+    ).run(f.company, f.contact, f.email, f.phone, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
+      territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, closedAt, id, req.user.tenant_id);
+    if (lines) {
+      db.prepare("DELETE FROM lead_lines WHERE lead_id = ?").run(id);
+      insertLines(id, lines);
+      logManagerDiscountApprovals(id, req.user.id, lines);
+    }
+    if (f.stage !== cur.stage) logActivity(id, req.user.id, "note", "Stage changed from " + cur.stage + " to " + f.stage);
+    if (ownerId !== cur.owner_id) {
+      const o = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, req.user.tenant_id);
+      logActivity(id, req.user.id, "note", "Lead reassigned to " + o.name);
+    }
+  })();
+  res.json(fetchLeads(req.user, id)[0]);
+}));
+
+app.delete("/api/leads/:id", auth, adminOnly, h(function (req, res) {
+  const result = db.prepare("DELETE FROM leads WHERE id = ? AND tenant_id = ?").run(idParam(req), req.user.tenant_id);
+  if (!result.changes) throw new HttpError(404, "Lead not found");
+  res.json({ ok: true });
+}));
+
+app.post("/api/leads/:id/activities", auth, h(function (req, res) {
+  const id = idParam(req);
+  const lead = fetchLeads(req.user, id)[0];
+  if (!lead) throw new HttpError(404, "Lead not found");
+  const b = bodyObject(req);
+  const type = ACTIVITY_TYPES.indexOf(b.type) >= 0 ? b.type : "note";
+  const note = str(b.note, 1000);
+  if (!note) throw new HttpError(400, "Write what happened");
+  logActivity(id, req.user.id, type, note);
+  res.status(201).json({ ok: true });
+}));
+
+// ---------- Export ----------
+function csvCell(v) {
+  let s = v === null || v === undefined ? "" : String(v);
+  if (/^[\u0000-\u0020]*[=+\-@]/.test(s) || /^[\t\r\n]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+app.get("/api/export/leads.csv", auth, function (req, res, next) {
+  const visibility = userScope(req.user, "l");
+  const whereSql = visibility.sql ? " WHERE " + visibility.sql : "";
+  const params = visibility.params;
+  const statement = db.prepare(
+    "SELECT l.id, l.company, l.contact, l.email, l.phone, l.source, l.stage, u.name AS owner_name, " +
+    "COALESCE(GROUP_CONCAT(p.name || ' x' || ll.qty, '; '), '') AS products, " +
+    "COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value, l.next_followup, l.expected_close_date, " +
+    "l.country, l.region, l.city, l.postal_code, t.name AS territory_name, cr.company AS customer_record_company, " +
+    "l.lost_reason, l.created_at " +
+    "FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "LEFT JOIN territories t ON t.id = l.territory_id AND t.tenant_id = l.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id = l.customer_record_id AND cr.tenant_id = l.tenant_id " +
+    "LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
+    "LEFT JOIN products p ON p.id = ll.product_id AND p.tenant_id = l.tenant_id" +
+    whereSql + " GROUP BY l.id ORDER BY l.id DESC"
+  );
+  const iterator = statement.iterate(...params);
+  let closed = false;
+  res.set("Content-Type", "text/csv; charset=utf-8");
+  res.set("Content-Disposition", 'attachment; filename="leads.csv"');
+  res.write(["ID", "Company", "Contact", "Email", "Phone", "Source", "Stage", "Owner", "Products", "Value", "Next follow-up", "Expected close date", "Country", "Region", "City", "Postal code", "Territory", "Customer list record", "Lost reason", "Created"].map(csvCell).join(",") + "\r\n");
+  res.once("close", function () {
+    closed = true;
+    if (typeof iterator.return === "function") iterator.return();
+  });
+  function writeNext() {
+    try {
+      while (!closed) {
+        const row = iterator.next();
+        if (row.done) {
+          closed = true;
+          res.end();
+          return;
+        }
+        const l = row.value;
+        const values = [l.id, l.company, l.contact, l.email, l.phone, l.source, l.stage, l.owner_name,
+          l.products, l.value, l.next_followup || "", l.expected_close_date || "", l.country, l.region, l.city,
+          l.postal_code, l.territory_name || "", l.customer_record_company || "", l.lost_reason, l.created_at.slice(0, 10)];
+        if (!res.write(values.map(csvCell).join(",") + "\r\n")) {
+          res.once("drain", writeNext);
+          return;
+        }
+      }
+    } catch (e) {
+      if (res.headersSent) { console.error(e); res.destroy(e); }
+      else next(e);
+    }
+  }
+  writeNext();
+});
+
+// ---------- Reports (admin) ----------
+app.get("/api/reports", auth, managerOrAdmin, h(function (req, res) {
+  const from = dateOrNull(req.query.from);
+  const to = dateOrNull(req.query.to);
+  if (from && to && from > to) throw new HttpError(400, "Start date must not be after end date");
+  const conditions = [];
+  const params = [];
+  const visibility = userScope(req.user, "l");
+  if (visibility.sql) { conditions.push(visibility.sql); params.push(...visibility.params); }
+  if (from) { conditions.push("l.created_at >= ?"); params.push(from + "T00:00:00.000Z"); }
+  if (to) {
+    conditions.push("l.created_at < ?");
+    params.push(new Date(Date.parse(to + "T00:00:00.000Z") + 86400000).toISOString());
+  }
+  const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
+  const base = "WITH scoped AS (" +
+    "SELECT l.id, l.tenant_id, l.stage, l.source, l.lost_reason, l.created_at, l.closed_at, u.name AS owner_name, " +
+    "COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id LEFT JOIN lead_lines ll ON ll.lead_id = l.id" +
+    whereSql + " GROUP BY l.id)";
+  const totals = db.prepare(base +
+    " SELECT COUNT(*) AS leads, " +
+    "COALESCE(SUM(CASE WHEN stage IN (" + OPEN_STAGE_SQL + ") THEN value ELSE 0 END), 0) AS open_value, " +
+    "COALESCE(SUM(CASE WHEN stage = 'Won' THEN value ELSE 0 END), 0) AS won_value, " +
+    "SUM(CASE WHEN stage = 'Won' THEN 1 ELSE 0 END) AS won_count, " +
+    "SUM(CASE WHEN stage = 'Lost' THEN 1 ELSE 0 END) AS lost_count, " +
+    "AVG(CASE WHEN stage = 'Won' THEN value END) AS avg_deal, " +
+    "AVG(CASE WHEN stage = 'Won' AND closed_at IS NOT NULL THEN julianday(closed_at) - julianday(created_at) END) AS avg_cycle_days " +
+    "FROM scoped").get(...params);
+  const byOwnerRaw = db.prepare(base +
+    " SELECT owner_name AS owner, COUNT(*) AS leads, " +
+    "COALESCE(SUM(CASE WHEN stage IN (" + OPEN_STAGE_SQL + ") THEN value ELSE 0 END), 0) AS open_value, " +
+    "COALESCE(SUM(CASE WHEN stage = 'Won' THEN value ELSE 0 END), 0) AS won_value, " +
+    "SUM(CASE WHEN stage = 'Won' THEN 1 ELSE 0 END) AS won_count, " +
+    "SUM(CASE WHEN stage = 'Lost' THEN 1 ELSE 0 END) AS lost_count FROM scoped GROUP BY owner_name ORDER BY owner_name"
+  ).all(...params);
+  const byProduct = db.prepare(base +
+    " SELECT p.code, p.name, COUNT(DISTINCT s.id) AS leads, SUM(ll.qty) AS units, " +
+    "COALESCE(SUM(CASE WHEN s.stage IN (" + OPEN_STAGE_SQL + ") THEN ll.qty * ll.unit_price ELSE 0 END), 0) AS open_value, " +
+    "COALESCE(SUM(CASE WHEN s.stage = 'Won' THEN ll.qty * ll.unit_price ELSE 0 END), 0) AS won_value " +
+    "FROM scoped s JOIN lead_lines ll ON ll.lead_id = s.id JOIN products p ON p.id = ll.product_id AND p.tenant_id = s.tenant_id " +
+    "GROUP BY p.id ORDER BY (open_value + won_value) DESC"
+  ).all(...params);
+  const funnelRaw = db.prepare(base +
+    " SELECT stage, COUNT(*) AS count, COALESCE(SUM(value), 0) AS value FROM scoped GROUP BY stage"
+  ).all(...params);
+  const bySource = db.prepare(base +
+    " SELECT COALESCE(NULLIF(source, ''), 'Not set') AS source, COUNT(*) AS leads, " +
+    "COALESCE(SUM(CASE WHEN stage = 'Won' THEN value ELSE 0 END), 0) AS won_value " +
+    "FROM scoped GROUP BY COALESCE(NULLIF(source, ''), 'Not set') ORDER BY source"
+  ).all(...params);
+  const lostReasons = db.prepare(base +
+    " SELECT COALESCE(NULLIF(lost_reason, ''), 'Not recorded') AS reason, COUNT(*) AS leads, " +
+    "COALESCE(SUM(value), 0) AS value FROM scoped WHERE stage = 'Lost' " +
+    "GROUP BY COALESCE(NULLIF(lost_reason, ''), 'Not recorded') ORDER BY reason"
+  ).all(...params);
+  const monthlyWon = db.prepare(base +
+    " SELECT substr(closed_at, 1, 7) AS month, COUNT(*) AS deals, COALESCE(SUM(value), 0) AS value " +
+    "FROM scoped WHERE stage = 'Won' AND closed_at IS NOT NULL GROUP BY substr(closed_at, 1, 7) ORDER BY month"
+  ).all(...params);
+  const funnelByStage = Object.create(null);
+  funnelRaw.forEach(function (row) { funnelByStage[row.stage] = row; });
+  const rate = function (won, lost) { return won + lost ? Math.round((won / (won + lost)) * 100) : null; };
+  res.json({
+    totals: {
+      leads: totals.leads,
+      open_value: totals.open_value,
+      won_value: totals.won_value,
+      win_rate: rate(totals.won_count, totals.lost_count),
+      avg_deal: totals.avg_deal,
+      avg_cycle_days: totals.avg_cycle_days
+    },
+    by_owner: byOwnerRaw.map(function (row) {
+      return { owner: row.owner, leads: row.leads, open_value: row.open_value, won_value: row.won_value, win_rate: rate(row.won_count, row.lost_count) };
+    }),
+    by_product: byProduct,
+    funnel: STAGES.map(function (stage) {
+      const row = funnelByStage[stage];
+      return { stage: stage, count: row ? row.count : 0, value: row ? row.value : 0 };
+    }),
+    by_source: bySource,
+    lost_reasons: lostReasons,
+    monthly_won: monthlyWon
+  });
+}));
+
+// ---------- Errors ----------
+app.use("/api", function (req, res) { res.status(404).json({ error: "Not found" }); });
+app.use(function (err, req, res, next) {
+  if (err instanceof HttpError) return res.status(err.status).json(Object.assign({ error: err.message }, err.extra));
+  if (err && err.type === "entity.parse.failed") return res.status(400).json({ error: "Bad request" });
+  if (err && err.code && String(err.code).indexOf("SQLITE_CONSTRAINT") === 0) return res.status(400).json({ error: "That value is already in use or not allowed" });
+  console.error(err);
+  res.status(500).json({ error: "Something went wrong" });
+});
+
+setInterval(function () { db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now()); }, 3600 * 1000);
+
+app.listen(PORT, "127.0.0.1", function () {
+  console.log("LeadOx is listening on 127.0.0.1:" + PORT);
+});

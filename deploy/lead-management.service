@@ -1,0 +1,27 @@
+[Unit]
+Description=LeadOx Sales Lead Management
+After=network.target
+
+[Service]
+User=leads
+Group=leads
+WorkingDirectory=/opt/leads/app
+EnvironmentFile=/opt/leads/app/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+ReadWritePaths=/opt/leads/app/data
+
+[Install]
+WantedBy=multi-user.target

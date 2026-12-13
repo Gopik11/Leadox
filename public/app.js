@@ -1,0 +1,1435 @@
+"use strict";
+
+var STAGES = ["New", "Contacted", "Qualified", "Proposal", "Negotiation", "Won", "Lost"];
+var OPEN = ["New", "Contacted", "Qualified", "Proposal", "Negotiation"];
+var STAGE_GUIDANCE = {
+  New: "Capture the opportunity and plan the first outreach.",
+  Contacted: "Record the conversation and agree on a next step.",
+  Qualified: "Confirm the need, fit, decision process, and timing.",
+  Proposal: "Share a tailored solution and commercial proposal.",
+  Negotiation: "Resolve open questions and agree on final terms.",
+  Won: "Record the successful close and prepare the handoff.",
+  Lost: "Close the opportunity and record why it did not convert."
+};
+var SOURCES = ["Website", "Referral", "LinkedIn", "Event", "Cold outreach", "Other"];
+var ACTIVITY_TYPES = ["call", "email", "meeting", "note", "task"];
+
+var S = {
+  me: null, config: { currency: "$", max_discount: 0.15, territory_management_enabled: false },
+  products: [], leads: [], leadsTotal: 0, leadsPage: 1, leadsPageSize: 25,
+  followups: [], followupsTotal: 0, followupsPage: 1, overview: null, forecast: null, forecastPeriod: "month", users: [], teamUsers: [],
+  territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
+  customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
+  registryFile: null, registryImportResult: null,
+  tenantRecords: [], tenantCreated: null,
+  view: "dashboard", filters: { stage: "", product: "", owner: "", q: "" },
+  form: null, pform: null, uform: null, report: null, rfrom: "", rto: "",
+  msg: "", err: ""
+};
+var root = document.getElementById("root");
+var actWrap = null;
+var searchTimer = null;
+var customerSearchTimer = null;
+var customerSearchVersion = 0;
+
+// ---------- helpers ----------
+function add(n, kid) {
+  if (kid === null || kid === undefined || kid === false) return;
+  if (Array.isArray(kid)) { kid.forEach(function (k) { add(n, k); }); return; }
+  if (kid.nodeType) n.appendChild(kid); else n.appendChild(document.createTextNode(String(kid)));
+}
+
+function el(tag, attrs) {
+  var n = document.createElement(tag);
+  var after = null;
+  var kids = Array.prototype.slice.call(arguments, 2);
+  Object.keys(attrs || {}).forEach(function (k) {
+    var v = attrs[k];
+    if (v === null || v === undefined || v === false) return;
+    if (k === "class") n.className = v;
+    else if (k.indexOf("on") === 0) n.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === "value") after = v;
+    else if (k === "checked") n.checked = true;
+    else if (v === true) n.setAttribute(k, "");
+    else n.setAttribute(k, v);
+  });
+  add(n, kids);
+  if (after !== null) n.value = after;
+  return n;
+}
+
+function label(text, input) { return el("label", {}, el("span", {}, text), input); }
+function money(n) { return S.config.currency + Math.round(n || 0).toLocaleString("en-US"); }
+function roleName(role) {
+  if (role === "superadmin") return "Superadmin";
+  if (role === "admin") return "Admin";
+  if (role === "manager") return "Sales Manager";
+  return "Sales Executive";
+}
+function canAssignLeads() { return S.me.role === "admin" || S.me.role === "manager"; }
+function isOpen(l) { return OPEN.indexOf(l.stage) >= 0; }
+function sum(a) { return a.reduce(function (s, l) { return s + l.value; }, 0); }
+function productById(id) { return S.products.filter(function (p) { return p.id === Number(id); })[0]; }
+function pct(v) { return v === null || v === undefined ? "n/a" : v + "%"; }
+
+function todayStr() {
+  var d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function daysUntil(s) { return Math.round((Date.parse(s) - Date.parse(todayStr())) / 86400000); }
+function dueTag(l) {
+  if (!l.next_followup) return "No date";
+  if (isOpen(l)) {
+    var d = daysUntil(l.next_followup);
+    if (d < 0) return el("span", {}, l.next_followup + " ", el("span", { class: "tag late" }, "overdue"));
+    if (d === 0) return el("span", {}, l.next_followup + " ", el("span", { class: "tag today" }, "today"));
+  }
+  return l.next_followup;
+}
+
+function options(list, selected) {
+  return list.map(function (o) {
+    var v = typeof o === "string" ? o : o.value;
+    var t = typeof o === "string" ? o : o.label;
+    return el("option", { value: v }, t);
+  });
+}
+
+function table(cols, rows, rightCols, onRow) {
+  rightCols = rightCols || [];
+  var head = el("tr", {}, cols.map(function (c, i) { return el("th", { class: rightCols.indexOf(i) >= 0 ? "r" : "" }, c); }));
+  var body = rows.map(function (r, ri) {
+    var activate = function () { onRow(ri); };
+    var tr = el("tr", {
+      class: onRow ? "click" : "",
+      tabindex: onRow ? "0" : null,
+      "aria-label": onRow ? "Open " + (typeof r[0] === "string" ? r[0] : "record") : null,
+      onKeydown: onRow ? function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); }
+      } : null
+    }, r.map(function (c, i) { return el("td", { class: rightCols.indexOf(i) >= 0 ? "r" : "" }, c); }));
+    if (onRow) tr.addEventListener("click", activate);
+    return tr;
+  });
+  return el("div", { class: "table-wrap" }, el("table", {}, el("thead", {}, head), el("tbody", {}, body)));
+}
+
+function barRow(name, value, max, text) {
+  var fill = el("div", { class: "fill" });
+  fill.style.width = (max > 0 ? Math.max(2, Math.round((value / max) * 100)) : 0) + "%";
+  return el("div", { class: "bar-row" }, el("span", {}, name), el("div", { class: "track" }, fill), el("span", {}, text));
+}
+
+async function api(method, url, body) {
+  var res = await fetch(url, {
+    method: method,
+    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+    body: body ? JSON.stringify(body) : undefined,
+    credentials: "same-origin"
+  });
+  var data = await res.json().catch(function () { return {}; });
+  if (res.status === 401 && url !== "/api/login" && url !== "/api/me") {
+    S.me = null; S.err = "Please sign in again"; render();
+  }
+  if (!res.ok) {
+    var e = new Error(data.error || "Request failed");
+    e.data = data;
+    e.status = res.status;
+    throw e;
+  }
+  return data;
+}
+
+async function loadLeadPage(page) {
+  var f = S.filters;
+  var params = new URLSearchParams({
+    page: String(page || 1),
+    page_size: String(S.leadsPageSize),
+    q: f.q,
+    stage: f.stage,
+    product: f.product,
+    owner: f.owner
+  });
+  var data = await api("GET", "/api/leads?" + params.toString());
+  S.leads = data.items;
+  S.leadsTotal = data.total;
+  S.leadsPage = data.page;
+}
+
+async function loadFollowupPage(page) {
+  var params = new URLSearchParams({ page: String(page || 1), page_size: "25", open_only: "true", sort: "followup" });
+  var data = await api("GET", "/api/leads?" + params.toString());
+  S.followups = data.items;
+  S.followupsTotal = data.total;
+  S.followupsPage = data.page;
+}
+
+async function loadAll() {
+  var r = await Promise.all([
+    api("GET", "/api/products"),
+    api("GET", "/api/overview"),
+    api("GET", "/api/leads?page=1&page_size=" + S.leadsPageSize),
+    api("GET", "/api/forecast?period=" + S.forecastPeriod),
+    api("GET", "/api/targets/" + S.targetYear)
+  ]);
+  S.products = r[0];
+  S.overview = r[1];
+  S.leads = r[2].items;
+  S.leadsTotal = r[2].total;
+  S.leadsPage = r[2].page;
+  S.forecast = r[3];
+  S.targetSummary = r[4];
+  if (S.me.role === "admin") S.users = await api("GET", "/api/users");
+  if (S.me.role === "manager") S.teamUsers = await api("GET", "/api/team");
+  if (S.config.territory_management_enabled) S.territories = await api("GET", "/api/territories");
+  var customerData = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100");
+  S.customerRecords = customerData.items;
+  if (S.me.role === "admin") {
+    var firstManager = S.users.filter(function (user) { return user.role === "manager" && user.active; })[0];
+    S.registryManagerId = firstManager ? firstManager.id : null;
+  }
+}
+
+async function boot() {
+  try {
+    var r = await api("GET", "/api/me");
+    S.me = r.user; S.config = r.config;
+  } catch (e) {
+    if (e.status !== 401) S.err = "Could not connect to the server: " + e.message;
+    render();
+    return;
+  }
+  try { await initializeAuthenticatedView(); }
+  catch (e) { S.err = "Signed in, but data could not be loaded: " + e.message; }
+  render();
+}
+
+async function initializeAuthenticatedView() {
+  if (S.me.must_change_password) {
+    S.view = "change-password";
+    return;
+  }
+  if (S.me.role === "superadmin") {
+    S.view = "tenants";
+    S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+    return;
+  }
+  S.view = "dashboard";
+  await loadAll();
+}
+
+function render() {
+  if (!S.me) root.replaceChildren(loginView());
+  else if (S.me.must_change_password) root.replaceChildren(changePasswordView());
+  else if (S.me.role === "superadmin") root.replaceChildren(superadminView());
+  else root.replaceChildren(appView());
+}
+
+function go(view) {
+  S.view = view; S.msg = ""; S.err = ""; S.form = null; S.pform = null; S.uform = null;
+  S.targetForm = null; S.territoryForm = null;
+  S.registryImportResult = null; S.registryFile = null;
+  render();
+  if (view === "reports") loadReport();
+  if (view === "followups") {
+    loadFollowupPage(1).then(render).catch(function (e) { S.err = e.message; render(); });
+  }
+  if (view === "customers") loadCustomerRegistryPage(1);
+}
+
+async function logout() {
+  try {
+    await api("POST", "/api/logout");
+    S.me = null; S.err = ""; render();
+  } catch (e) {
+    S.err = "Could not sign out: " + e.message;
+    render();
+  }
+}
+
+// ---------- login and shell ----------
+function loginView() {
+  var email = el("input", { type: "email", required: true, autocomplete: "username" });
+  var pw = el("input", { type: "password", required: true, autocomplete: "current-password" });
+  var form = el("form", {
+    class: "login",
+    onSubmit: async function (e) {
+      e.preventDefault();
+      try {
+        var r = await api("POST", "/api/login", { email: email.value, password: pw.value });
+        S.me = r.user; S.config = r.config; S.err = "";
+        await initializeAuthenticatedView();
+      } catch (x) { S.err = x.message; }
+      render();
+    }
+  },
+    el("h1", {}, "LeadOx"),
+    label("Email", email), label("Password", pw),
+    S.err ? el("p", { class: "error" }, S.err) : null,
+    el("button", { type: "submit", class: "primary" }, "Sign in"));
+  return el("div", { class: "center" }, form);
+}
+
+function changePasswordView() {
+  var current = el("input", { type: "password", required: true, autocomplete: "current-password" });
+  var next = el("input", { type: "password", required: true, minlength: "10", autocomplete: "new-password" });
+  var confirm = el("input", { type: "password", required: true, minlength: "10", autocomplete: "new-password" });
+  return el("div", { class: "center" }, el("form", {
+    class: "login",
+    onSubmit: async function (event) {
+      event.preventDefault();
+      if (next.value !== confirm.value) { S.err = "The new passwords do not match"; render(); return; }
+      try {
+        await api("POST", "/api/password", { current: current.value, next: next.value });
+        S.me.must_change_password = false;
+        S.err = "";
+        S.msg = "Password updated";
+        await initializeAuthenticatedView();
+      } catch (error) { S.err = error.message; }
+      render();
+    }
+  },
+    el("h1", {}, "Set a new password"),
+    el("p", {}, "Your temporary password must be replaced before you can use LeadOx."),
+    label("Temporary password", current),
+    label("New password (at least 10 characters)", next),
+    label("Confirm new password", confirm),
+    S.err ? el("p", { class: "error" }, S.err) : null,
+    el("button", { type: "submit", class: "primary" }, "Update password")));
+}
+
+function superadminView() {
+  var name = el("input", { required: true, maxlength: "120", autocomplete: "organization" });
+  var slug = el("input", { required: true, minlength: "3", maxlength: "40", pattern: "[a-z0-9]+(-[a-z0-9]+)*", placeholder: "acme-sales" });
+  var adminName = el("input", { required: true, maxlength: "100", autocomplete: "name" });
+  var adminEmail = el("input", { type: "email", required: true, maxlength: "200", autocomplete: "email" });
+  var form = el("form", {
+    class: "card",
+    onSubmit: async function (event) {
+      event.preventDefault();
+      S.err = "";
+      S.tenantCreated = null;
+      try {
+        S.tenantCreated = await api("POST", "/api/superadmin/tenants", {
+          name: name.value, slug: slug.value, admin_name: adminName.value, admin_email: adminEmail.value
+        });
+        S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+        form.reset();
+      } catch (error) { S.err = error.message; }
+      render();
+    }
+  },
+    el("h2", {}, "Create a workspace"),
+    el("p", {}, "LeadOx creates an isolated tenant admin account and generates a one-time temporary password."),
+    el("div", { class: "grid" },
+      label("Workspace name", name),
+      label("Workspace slug", slug),
+      label("Tenant admin name", adminName),
+      label("Tenant admin email", adminEmail)),
+    el("button", { type: "submit", class: "primary" }, "Create workspace"));
+  var rows = S.tenantRecords.map(function (tenant) {
+    var statusButton = el("button", {
+      class: tenant.status === "active" ? "danger" : "primary",
+      onClick: async function () {
+        try {
+          await api("PATCH", "/api/superadmin/tenants/" + tenant.id, {
+            status: tenant.status === "active" ? "suspended" : "active"
+          });
+          S.tenantRecords = await api("GET", "/api/superadmin/tenants");
+          S.err = "";
+        } catch (error) { S.err = error.message; }
+        render();
+      }
+    }, tenant.status === "active" ? "Suspend" : "Reactivate");
+    return [tenant.name, tenant.slug, tenant.status, String(tenant.user_count), String(tenant.lead_count), statusButton];
+  });
+  return el("div", {},
+    el("header", {},
+      el("strong", {}, "LeadOx Superadmin"),
+      el("span", { class: "grow" }),
+      el("span", {}, S.me.name + " (" + roleName(S.me.role) + ")"),
+      el("button", { class: "quiet", onClick: logout }, "Sign out")),
+    el("main", {},
+      S.msg ? el("p", { class: "notice" }, S.msg) : null,
+      S.err ? el("p", { class: "error" }, S.err) : null,
+      S.tenantCreated ? el("section", { class: "card notice" },
+        el("h2", {}, "Workspace created"),
+        el("p", {}, "Share this temporary credential with the tenant admin now. It will not be shown again."),
+        el("p", {}, "Email: " + S.tenantCreated.admin_email),
+        el("p", {}, "Temporary password: " + S.tenantCreated.temporary_password)) : null,
+      form,
+      el("section", { class: "card" },
+        el("h2", {}, "Tenant workspaces"),
+        el("div", { class: "table-wrap" }, table(
+          ["Workspace", "Slug", "Status", "Users", "Leads", "Action"], rows
+        )))));
+}
+
+function appView() {
+  var items = [["dashboard", "Dashboard"], ["leads", "Leads"], ["followups", "Follow-ups"], ["products", "Product master"]];
+  if (S.me.role === "admin") {
+    items.push(["reports", "Reports"], ["targets", "Targets"], ["users", "Users"]);
+    if (S.config.territory_management_enabled) items.push(["territories", "Territories"]);
+  }
+  if (S.me.role === "manager") items.push(["reports", "Reports"], ["team", "Team"]);
+  if (S.me.role === "admin" || S.me.role === "manager") items.push(["customers", "Suspects & customers"]);
+  var nav = el("nav", {}, items.map(function (it) {
+    return el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
+  }));
+  var head = el("header", {},
+    el("strong", {}, "LeadOx"), nav, el("span", { class: "grow" }),
+    el("button", { class: "primary", onClick: function () { openForm(null); } }, "New lead"),
+    el("button", { class: "quiet", onClick: function () { go("account"); } }, S.me.name + " (" + roleName(S.me.role) + ")"),
+    el("button", { class: "quiet", onClick: logout }, "Sign out"));
+  var main = el("main", {},
+    S.msg ? el("p", { class: "notice" }, S.msg) : null,
+    S.err ? el("p", { class: "error" }, S.err) : null,
+    viewBody());
+  return el("div", {}, head, main);
+}
+
+function viewBody() {
+  switch (S.view) {
+    case "leads": return leadsView();
+    case "followups": return followupsView();
+    case "form": return formView();
+    case "products": return productsView();
+    case "reports": return reportsView();
+    case "users": return usersView();
+    case "targets": return targetsView();
+    case "territories": return territoriesView();
+    case "customers": return customerRegistryView();
+    case "team": return teamView();
+    case "account": return accountView();
+    default: return dashboardView();
+  }
+}
+
+function openStageLeads(stage) {
+  S.filters = { stage: stage || "", product: "", owner: "", q: "" };
+  S.leadsPage = 1;
+  S.view = "leads";
+  S.msg = "";
+  S.err = "";
+  render();
+  refreshLeadList(1);
+}
+
+async function changeForecastPeriod(period) {
+  S.forecastPeriod = period;
+  S.forecast = null;
+  render();
+  try {
+    S.forecast = await api("GET", "/api/forecast?period=" + encodeURIComponent(period));
+    S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+function forecastView(metric) {
+  if (!S.forecast) return el("section", { class: "card" }, el("h3", {}, "Revenue forecast"), el("p", {}, "Loading forecast..."));
+  var f = S.forecast;
+  var t = f.totals;
+  return el("section", { class: "card forecast-section", "aria-label": "Revenue forecast" },
+    el("div", { class: "pipeline-header" },
+      el("div", {},
+        el("h3", {}, "Revenue forecast"),
+        el("p", { class: "muted" }, "Weighted open opportunities expected to close from " + f.period.from + " to " + f.period.to + ".")),
+      label("Forecast period", el("select", {
+        value: S.forecastPeriod,
+        onChange: function (e) { changeForecastPeriod(e.target.value); }
+      }, options([{ value: "month", label: "This month" }, { value: "quarter", label: "This quarter" }])))),
+    el("div", { class: "grid" },
+      metric(money(t.weighted_forecast), "Weighted forecast"),
+      metric(money(t.open_pipeline_value), "Dated open pipeline", t.open_opportunities + " opportunities"),
+      metric(money(t.won_revenue), "Won revenue", t.won_deals + " deals in period")),
+    el("div", { class: "forecast-notes" },
+      el("p", {}, el("strong", {}, "Needs close date: "), t.undated_count + " open leads · " + money(t.undated_value) + " not included in the forecast."),
+      el("p", {}, el("strong", {}, "Past expected close date: "), t.overdue_close_date_count + " open leads · " + money(t.overdue_close_date_value) + " need a date review."),
+      el("p", { class: "muted" }, "Starting probabilities: New 10%, Contacted 20%, Qualified 40%, Proposal 60%, Negotiation 80%. Treat these as estimates and recalibrate as you collect outcomes.")),
+    el("h4", {}, "Weighted forecast by stage"),
+    table(["Open stage", "Leads", "Pipeline value", "Probability", "Weighted value"],
+      f.by_stage.map(function (row) {
+        return [row.stage, String(row.count), money(row.value), row.probability + "%", money(row.weighted_value)];
+      }), [1, 2, 3, 4], function (i) { openStageLeads(f.by_stage[i].stage); }));
+}
+
+// ---------- dashboard ----------
+function targetSummaryView() {
+  var plan = S.targetSummary;
+  if (!plan) return null;
+  var actual = plan.totals.actual;
+  var target = plan.annual_target;
+  var attainment = target > 0 ? Math.round(actual / target * 100) : null;
+  return el("section", { class: "card", "aria-label": "Annual sales target" },
+    el("div", { class: "pipeline-header" },
+      el("div", {}, el("h3", {}, plan.year + " sales target"),
+        el("p", { class: "muted" }, "Targets follow your role scope. Monthly allocation uses " +
+          (plan.weight_source === "manual" ? "admin-adjusted weights." :
+            plan.weight_source === "equal" ? "equal monthly weights because there is no won-revenue history." :
+              "the previous three years of won revenue, with a small equal-month smoothing factor."))),
+      S.me.role === "admin" ? el("button", { type: "button", onClick: function () { go("targets"); } }, "Manage target") : null),
+    el("div", { class: "grid" },
+      el("div", { class: "metric" }, el("strong", {}, money(target)), el("span", {}, "Annual target")),
+      el("div", { class: "metric" }, el("strong", {}, money(actual)), el("span", {}, "Won revenue")),
+      el("div", { class: "metric" }, el("strong", {}, attainment === null ? "n/a" : attainment + "%"), el("span", {}, "Target attainment")),
+      el("div", { class: "metric" }, el("strong", {}, money(plan.totals.weighted_forecast)), el("span", {}, "Weighted forecast for year"))),
+    table(["Month", "Target", "Won", "Weighted forecast", "Attainment"],
+      plan.months.map(function (month) {
+        return [
+          new Date(plan.year, month.month - 1, 1).toLocaleString("en-US", { month: "long" }),
+          money(month.target), money(month.actual), money(month.weighted_forecast),
+          month.attainment === null ? "n/a" : Math.round(month.attainment) + "%"
+        ];
+      }), [1, 2, 3, 4]));
+}
+
+function dashboardView() {
+  var d = S.overview;
+  if (!d) return el("p", {}, "Loading dashboard...");
+  var t = d.totals;
+  var metric = function (v, t, d) { return el("div", { class: "card metric" }, el("strong", {}, v), el("span", {}, t + (d ? " - " + d : ""))); };
+  var openStages = d.by_stage.filter(function (x) { return OPEN.indexOf(x.stage) >= 0; });
+  var maxValue = Math.max.apply(null, openStages.map(function (x) { return x.value; }).concat([1]));
+  var maxSource = Math.max.apply(null, d.by_source.map(function (x) { return x.count; }).concat([1]));
+  var stageRows = Object.create(null);
+  d.by_stage.forEach(function (x) { stageRows[x.stage] = x; });
+  var pipelineCards = STAGES.map(function (stage, index) {
+    var row = stageRows[stage] || { count: 0, value: 0 };
+    var isOutcome = stage === "Won" || stage === "Lost";
+    return el("button", {
+      type: "button",
+      class: "pipeline-stage" + (stage === "Won" ? " pipeline-won" : stage === "Lost" ? " pipeline-lost" : ""),
+      "aria-label": "View " + row.count + " leads in " + stage,
+      onClick: function () { openStageLeads(stage); }
+    },
+      el("span", { class: "pipeline-position" }, isOutcome ? "Outcome" : "Step " + (index + 1) + " of " + OPEN.length),
+      el("strong", { class: "pipeline-title" }, stage),
+      el("span", { class: "pipeline-guidance" }, STAGE_GUIDANCE[stage]),
+      el("span", { class: "pipeline-count" }, row.count + (row.count === 1 ? " lead" : " leads")),
+      el("span", { class: "pipeline-value" }, money(row.value)));
+  });
+  return el("div", {},
+    el("h2", {}, S.me.role === "admin" ? "Dashboard: all leads" : S.me.role === "manager" ? "Dashboard: my team" : "Dashboard: my leads"),
+    el("h3", {}, "KPIs at a glance"),
+    el("div", { class: "grid" },
+      metric(money(t.open_value), "Open pipeline", t.open_count + " leads"),
+      metric(money(t.won_value), "Won", t.won_count + " deals"),
+      metric(pct(t.win_rate), "Win rate", t.won_count + " won, " + t.lost_count + " lost"),
+      metric(String(d.overdue_count), "Overdue follow-ups", ""),
+      metric(d.kpis.avg_deal_value === null ? "n/a" : money(d.kpis.avg_deal_value), "Average won deal"),
+      metric(d.kpis.avg_sales_cycle_days === null ? "n/a" : Math.round(d.kpis.avg_sales_cycle_days) + " days", "Average sales cycle"),
+      metric(String(d.kpis.stale_open_count), "Stale open leads", "not updated in 14+ days"),
+      metric(String(d.kpis.missing_followup_count), "No next follow-up", "open leads")),
+    forecastView(metric),
+    targetSummaryView(),
+    el("section", { class: "card pipeline-section", "aria-label": "Sales pipeline stages" },
+      el("div", { class: "pipeline-header" },
+        el("div", {}, el("h3", {}, "Sales pipeline"),
+          el("p", { class: "muted" }, "Select a stage to review its leads. Won and Lost are closing outcomes.")),
+        el("button", { type: "button", onClick: function () { openStageLeads(""); } }, "View all leads")),
+      el("div", { class: "pipeline-board" }, pipelineCards)),
+    el("div", { class: "grid" },
+      el("div", { class: "card" }, el("h3", {}, "Open pipeline by stage"),
+        openStages.map(function (x) { return barRow(x.stage, x.value, maxValue, money(x.value)); })),
+      el("div", { class: "card" }, el("h3", {}, "Leads by source"),
+        d.by_source.map(function (x) { return barRow(x.source, x.count, maxSource, String(x.count)); }))),
+    el("div", { class: "card" }, el("h3", {}, "Next follow-ups"),
+      d.next_followups.length ? table(["Date", "Company", "Stage", "Value"],
+        d.next_followups.map(function (l) { return [dueTag(l), l.company, l.stage, money(l.value)]; }), [3],
+        function (i) { openForm(d.next_followups[i]); }) : el("p", {}, "No open follow-ups.")));
+}
+
+// ---------- leads list ----------
+function filteredLeads() {
+  return S.leads;
+}
+
+function refreshLeadList(page) {
+  loadLeadPage(page).then(render).catch(function (e) { S.err = e.message; render(); });
+}
+
+function leadsTable() {
+  var list = filteredLeads();
+  if (!list.length) return el("p", {}, "No leads match these filters.");
+  var columns = ["Company", "Contact", "Products", "Stage", "Owner"];
+  if (S.config.territory_management_enabled) columns.push("Territory");
+  columns.push("Value", "Expected close", "Next follow-up");
+  return table(columns, list.map(function (l) {
+    var row = [l.company, l.contact, l.lines.map(function (x) { return x.product_name + " x" + x.qty; }).join(", "), l.stage, l.owner_name];
+    if (S.config.territory_management_enabled) row.push(l.territory_name || "-");
+    row.push(money(l.value), l.expected_close_date || "Not set", dueTag(l));
+    return row;
+  }), [S.config.territory_management_enabled ? 6 : 5], function (i) { openForm(list[i]); });
+}
+
+function leadsView() {
+  var wrap = el("div", {}, leadsTable());
+  var f = S.filters;
+  var sel = function (key, title, opts) {
+    return label(title, el("select", {
+      value: f[key],
+      onChange: function (e) { f[key] = e.target.value; refreshLeadList(1); }
+    }, opts));
+  };
+  var q = el("input", { type: "text", value: f.q, placeholder: "Company, contact, phone, email, location or note", onInput: function (e) {
+    f.q = e.target.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () { refreshLeadList(1); }, 250);
+  } });
+  var prodOpts = [{ value: "", label: "All products" }].concat(S.products.map(function (p) { return { value: String(p.id), label: p.name }; }));
+  var ownerList = S.me.role === "admin" ? S.users : S.teamUsers;
+  var ownerOpts = [{ value: "", label: "All owners" }].concat(ownerList.map(function (u) { return { value: String(u.id), label: u.name }; }));
+  return el("div", {}, el("h2", {}, "Leads"),
+    el("div", { class: "row card" },
+      sel("stage", "Stage", options([{ value: "", label: "All stages" }].concat(STAGES))),
+      sel("product", "Product", options(prodOpts)),
+      canAssignLeads() ? sel("owner", "Owner", options(ownerOpts)) : null,
+      label("Search", q),
+      el("a", { class: "btn", href: "/api/export/leads.csv" }, "Export CSV")),
+    wrap,
+    el("div", { class: "row pagination" },
+      el("button", { disabled: S.leadsPage <= 1, onClick: function () { refreshLeadList(S.leadsPage - 1); } }, "Previous"),
+      el("span", {}, S.leadsTotal + " leads - page " + S.leadsPage + " of " + Math.max(1, Math.ceil(S.leadsTotal / S.leadsPageSize))),
+      el("button", { disabled: S.leadsPage >= Math.ceil(S.leadsTotal / S.leadsPageSize), onClick: function () { refreshLeadList(S.leadsPage + 1); } }, "Next")));
+}
+
+function followupsView() {
+  var list = S.followups;
+  var pages = Math.max(1, Math.ceil(S.followupsTotal / 25));
+  return el("div", {}, el("h2", {}, "Follow-ups"),
+    list.length ? table(["Due", "Company", "Contact", "Stage", "Owner", "Value", "Expected close", "Note"],
+      list.map(function (l) { return [dueTag(l), l.company, l.contact, l.stage, l.owner_name, money(l.value), l.expected_close_date || "Not set", l.note]; }), [5],
+      function (i) { openForm(list[i]); }) : el("p", {}, "No open leads."),
+    S.followupsTotal > 25 ? el("div", { class: "row pagination" },
+      el("button", { disabled: S.followupsPage <= 1, onClick: function () {
+        loadFollowupPage(S.followupsPage - 1).then(render).catch(function (e) { S.err = e.message; render(); });
+      } }, "Previous"),
+      el("span", {}, S.followupsTotal + " open leads - page " + S.followupsPage + " of " + pages),
+      el("button", { disabled: S.followupsPage >= pages, onClick: function () {
+        loadFollowupPage(S.followupsPage + 1).then(render).catch(function (e) { S.err = e.message; render(); });
+      } }, "Next")) : null);
+}
+
+// ---------- lead form ----------
+function addLine() {
+  var p = S.products.filter(function (x) { return x.active; })[0];
+  S.form.lines.push({ product_id: p ? p.id : "", qty: 1, unit_price: p ? p.price : 0 });
+}
+
+async function openForm(lead) {
+  S.err = ""; S.msg = "";
+  if (lead) {
+    S.form = {
+      id: lead.id, company: lead.company, contact: lead.contact, email: lead.email, phone: lead.phone,
+      source: lead.source, stage: lead.stage, owner_id: lead.owner_id, next_followup: lead.next_followup || "",
+      expected_close_date: lead.expected_close_date || "",
+      country: lead.country || "", region: lead.region || "", city: lead.city || "", postal_code: lead.postal_code || "",
+      customer_record_id: lead.customer_record_id || "", customer_record_company: lead.customer_record_company || "",
+      note: lead.note, lost_reason: lead.lost_reason,
+      lines: lead.lines.map(function (x) { return { product_id: x.product_id, qty: x.qty, unit_price: x.unit_price }; }),
+      activities: []
+    };
+    S.view = "form"; render();
+    try {
+      var d = await api("GET", "/api/leads/" + lead.id);
+      S.form.activities = d.activities;
+      if (actWrap) actWrap.replaceChildren(activitiesNode());
+    } catch (e) {}
+  } else {
+    S.form = { id: null, company: "", contact: "", email: "", phone: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [] };
+    addLine();
+    S.view = "form"; render();
+  }
+}
+
+async function submitLead(body) {
+  var f = S.form;
+  try {
+    if (f.id) await api("PATCH", "/api/leads/" + f.id, body);
+    else await api("POST", "/api/leads", body);
+    await loadLeadPage(f.id ? S.leadsPage : 1);
+    S.overview = await api("GET", "/api/overview");
+    S.forecast = await api("GET", "/api/forecast?period=" + S.forecastPeriod);
+    S.msg = "Lead saved"; S.err = ""; S.view = "leads"; S.form = null;
+  } catch (e) {
+    if (e.data && e.data.duplicate && !body.force && confirm(e.message + "\n\nSave it anyway?")) {
+      body.force = true;
+      return submitLead(body);
+    }
+    S.err = e.message;
+  }
+  render();
+}
+
+function saveLead() {
+  var f = S.form;
+  var body = {
+    company: f.company, contact: f.contact, email: f.email, phone: f.phone, source: f.source,
+    stage: f.stage, next_followup: f.next_followup, expected_close_date: f.expected_close_date, note: f.note, lost_reason: f.lost_reason,
+    lines: f.lines.map(function (l) { return { product_id: Number(l.product_id), qty: Number(l.qty), unit_price: Number(l.unit_price) }; })
+  };
+  if (S.config.territory_management_enabled) {
+    body.country = f.country;
+    body.region = f.region;
+    body.city = f.city;
+    body.postal_code = f.postal_code;
+  }
+  body.customer_record_id = f.customer_record_id ? Number(f.customer_record_id) : null;
+  if (canAssignLeads()) body.owner_id = Number(f.owner_id);
+  submitLead(body);
+}
+
+async function deleteLead() {
+  if (!confirm("Delete this lead and its history? This cannot be undone.")) return;
+  try {
+    await api("DELETE", "/api/leads/" + S.form.id);
+    await loadLeadPage(S.leadsPage);
+    if (!S.leads.length && S.leadsPage > 1) await loadLeadPage(S.leadsPage - 1);
+    S.overview = await api("GET", "/api/overview");
+    S.forecast = await api("GET", "/api/forecast?period=" + S.forecastPeriod);
+    S.msg = "Lead deleted"; S.view = "leads"; S.form = null;
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+function activitiesNode() {
+  var type = el("select", {}, options(ACTIVITY_TYPES));
+  var note = el("input", { type: "text", placeholder: "What happened?" });
+  var btn = el("button", {
+    type: "button", class: "primary",
+    onClick: async function () {
+      if (!note.value.trim()) return;
+      try {
+        await api("POST", "/api/leads/" + S.form.id + "/activities", { type: type.value, note: note.value });
+        var d = await api("GET", "/api/leads/" + S.form.id);
+        S.form.activities = d.activities;
+        actWrap.replaceChildren(activitiesNode());
+      } catch (e) { alert(e.message); }
+    }
+  }, "Add");
+  var items = S.form.activities.map(function (a) {
+    return el("li", {}, el("strong", {}, a.type), " ", a.note, " ", el("small", {}, a.user_name + ", " + a.created_at.slice(0, 16).replace("T", " ")));
+  });
+  return el("div", {}, el("h3", {}, "Activity"), el("div", { class: "row" }, type, note, btn), el("ul", { class: "timeline" }, items));
+}
+
+function formView() {
+  var f = S.form;
+  var admin = S.me.role === "admin";
+  var canAssign = canAssignLeads();
+  var text = function (title, key, type) {
+    return label(title, el("input", {
+      type: type || "text",
+      value: f[key] == null ? "" : f[key],
+      onInput: function (e) {
+        f[key] = e.target.value;
+        if (["country", "region", "city", "postal_code"].indexOf(key) >= 0) f.territorySuggestion = null;
+      }
+    }));
+  };
+  var pick = function (title, key, opts, rerender) {
+    return label(title, el("select", { value: String(f[key]), onChange: function (e) { f[key] = e.target.value; if (rerender) render(); } }, options(opts)));
+  };
+
+  var totalEl = el("strong", {}, "");
+  var warnEl = el("p", { class: "error" }, "");
+  var lineEls = [];
+  function refresh() {
+    var t = 0, warns = [];
+    f.lines.forEach(function (l, i) {
+      var q = Number(l.qty) || 0, p = Number(l.unit_price) || 0;
+      t += q * p;
+      lineEls[i].textContent = money(q * p);
+      var prod = productById(l.product_id);
+      if (prod && !admin && p < prod.price * (1 - S.config.max_discount) - 0.005) {
+        warns.push(prod.name + " is more than " + Math.round(S.config.max_discount * 100) + "% below list price, so an admin must approve it.");
+      }
+    });
+    totalEl.textContent = money(t);
+    warnEl.textContent = warns.join(" ");
+  }
+
+  var lineRows = f.lines.map(function (l, i) {
+    var totalSpan = el("span", {});
+    lineEls.push(totalSpan);
+    var prodOpts = S.products.filter(function (p) { return p.active || p.id === Number(l.product_id); }).map(function (p) {
+      return { value: String(p.id), label: p.code + " - " + p.name + (p.active ? "" : " (inactive)") + " - list " + money(p.price) + " per " + p.unit };
+    });
+    return el("div", { class: "line-row" },
+      el("select", {
+        value: String(l.product_id),
+        onChange: function (e) {
+          l.product_id = Number(e.target.value);
+          var p = productById(l.product_id);
+          if (p) l.unit_price = p.price;
+          render();
+        }
+      }, options(prodOpts)),
+      el("input", { type: "number", min: "0", step: "any", value: String(l.qty), onInput: function (e) { l.qty = e.target.value; refresh(); } }),
+      el("input", { type: "number", min: "0", step: "any", value: String(l.unit_price), onInput: function (e) { l.unit_price = e.target.value; refresh(); } }),
+      totalSpan,
+      el("button", { type: "button", class: "danger", onClick: function () { f.lines.splice(i, 1); render(); } }, "x"));
+  });
+
+  actWrap = el("div", {});
+  if (f.id) actWrap.appendChild(activitiesNode());
+
+  var ownersList = admin ? S.users : S.teamUsers;
+  var owners = ownersList.filter(function (u) { return u.active; }).map(function (u) { return { value: String(u.id), label: u.name }; });
+  function recordsForCurrentOwner(records) {
+    var leadOwner = ownersList.filter(function (owner) { return owner.id === Number(f.owner_id); })[0];
+    var registryManagerId = leadOwner && leadOwner.role === "manager"
+      ? leadOwner.id
+      : leadOwner && leadOwner.role === "sales" ? leadOwner.manager_id : null;
+    return records.filter(function (record) {
+      return leadOwner && leadOwner.role === "admin" || (registryManagerId && record.manager_id === registryManagerId);
+    });
+  }
+  var visibleCustomerRecords = recordsForCurrentOwner(S.customerRecords);
+  var customerSelect = el("select", {});
+  function refreshCustomerSelect() {
+    var listed = visibleCustomerRecords.map(function (record) {
+      return {
+        value: String(record.id),
+        label: record.company + " (" + record.record_type + ")" + (record.contact ? " - " + record.contact : "")
+      };
+    });
+    if (f.customer_record_id && !listed.some(function (record) { return record.value === String(f.customer_record_id); })) {
+      listed.push({
+        value: String(f.customer_record_id),
+        label: (f.customer_record_company || "Previously linked customer") + " (not in this owner's available list)"
+      });
+    }
+    customerSelect.replaceChildren.apply(customerSelect, options([{ value: "", label: "No linked customer" }].concat(listed)));
+    customerSelect.value = f.customer_record_id ? String(f.customer_record_id) : "";
+  }
+  refreshCustomerSelect();
+  var customerSearch = el("input", {
+    type: "search",
+    placeholder: "Search the manager's suspect and customer list",
+    onInput: function (e) {
+      if (customerSearchTimer) clearTimeout(customerSearchTimer);
+      var query = e.target.value;
+      var version = ++customerSearchVersion;
+      customerSearchTimer = setTimeout(async function () {
+        var params = new URLSearchParams({ q: query, active_only: "true", page: "1", page_size: "100" });
+        try {
+          var result = await api("GET", "/api/customer-records?" + params.toString());
+          if (version !== customerSearchVersion || S.view !== "form" || S.form !== f) return;
+          S.customerRecords = result.items;
+          visibleCustomerRecords = recordsForCurrentOwner(S.customerRecords);
+          refreshCustomerSelect();
+        } catch (e) {
+          if (version === customerSearchVersion && S.view === "form" && S.form === f) {
+            S.err = e.message;
+            render();
+          }
+        }
+      }, 250);
+    }
+  });
+  var customerPicker = label("Suspect / customer list record", customerSelect);
+  customerSelect.addEventListener("change", function (e) {
+    f.customer_record_id = e.target.value || "";
+    var record = S.customerRecords.filter(function (item) { return item.id === Number(f.customer_record_id); })[0];
+    if (record) {
+      f.customer_record_company = record.company;
+      f.company = record.company;
+      f.contact = record.contact || "";
+      f.email = record.email || "";
+      f.phone = record.phone || "";
+      f.country = record.country || "";
+      f.region = record.region || "";
+      f.city = record.city || "";
+      f.postal_code = record.postal_code || "";
+    } else if (!f.customer_record_id) {
+      f.customer_record_company = "";
+    }
+    render();
+  });
+  var customerRegistryFields = el("div", { class: "customer-picker" },
+    customerPicker,
+    label("Search available records", customerSearch),
+    f.customer_record_id && !visibleCustomerRecords.some(function (record) { return record.id === Number(f.customer_record_id); })
+      ? el("p", { class: "error" }, "This record is not available to the selected lead owner. Choose another record or select No linked customer.")
+      : null,
+    el("p", { class: "muted" }, "Selecting a record copies its contact and location details and links it to this lead. The registry entry remains reusable for future opportunities."));
+  var locationFields = S.config.territory_management_enabled
+    ? [text("Country", "country"), text("State / region", "region"), text("City", "city"), text("Postal code", "postal_code")]
+    : [];
+  var territoryHelp = S.config.territory_management_enabled && canAssign
+    ? el("div", { class: "territory-suggestion" },
+      el("button", {
+        type: "button",
+        onClick: async function () {
+          try {
+            f.territorySuggestion = await api("POST", "/api/territories/suggest", {
+              country: f.country, region: f.region, city: f.city, postal_code: f.postal_code
+            });
+            S.err = "";
+          } catch (e) { S.err = e.message; }
+          render();
+        }
+      }, "Suggest territory and owner"),
+      f.territorySuggestion ? el("span", {},
+        f.territorySuggestion.territory ? "Territory: " + f.territorySuggestion.territory.name + ". " : "",
+        f.territorySuggestion.reason,
+        f.territorySuggestion.owner ? el("button", {
+          type: "button",
+          onClick: function () { f.owner_id = f.territorySuggestion.owner.id; render(); }
+        }, "Use " + f.territorySuggestion.owner.name) : null) : null)
+    : null;
+  var node = el("div", {},
+    el("h2", {}, f.id ? "Edit lead" : "New lead"),
+    el("div", { class: "card" },
+      el("div", { class: "grid" },
+        text("Company", "company"), text("Contact", "contact"), text("Email", "email", "email"), text("Phone", "phone"),
+        pick("Source", "source", SOURCES), pick("Stage", "stage", STAGES, true),
+        canAssign ? pick("Owner", "owner_id", owners, true) : null,
+        customerRegistryFields,
+        text("Next follow-up", "next_followup", "date"), text("Expected close date", "expected_close_date", "date"),
+        locationFields),
+      territoryHelp,
+      el("div", { class: "stage-guidance", "aria-live": "polite" },
+        el("strong", {}, f.stage),
+        el("span", {}, STAGE_GUIDANCE[f.stage])),
+      f.stage === "Lost" ? text("Why was it lost?", "lost_reason") : null,
+      label("Notes", el("textarea", { rows: "3", onInput: function (e) { f.note = e.target.value; } }, f.note))),
+    el("div", { class: "card" },
+      el("h3", {}, "Products"),
+      lineRows,
+      el("button", { type: "button", onClick: function () { addLine(); render(); } }, "Add product line"),
+      warnEl,
+      el("p", {}, "Deal value: ", totalEl)),
+    el("div", { class: "row" },
+      el("button", { class: "primary", onClick: saveLead }, "Save lead"),
+      el("button", { onClick: function () { go("leads"); } }, "Cancel"),
+      f.id && admin ? el("button", { class: "danger", onClick: deleteLead }, "Delete lead") : null),
+    f.id ? el("div", { class: "card" }, actWrap) : null);
+  refresh();
+  return node;
+}
+
+// ---------- product master ----------
+async function saveProduct() {
+  var p = S.pform;
+  var body = { code: p.code, name: p.name, category: p.category, unit: p.unit, price: Number(p.price), active: !!p.active };
+  try {
+    if (p.id) await api("PATCH", "/api/products/" + p.id, body);
+    else await api("POST", "/api/products", body);
+    S.products = await api("GET", "/api/products");
+    S.overview = await api("GET", "/api/overview");
+    S.pform = null; S.msg = "Product saved"; S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+function productsView() {
+  var admin = S.me.role === "admin";
+  var productStats = Object.create(null);
+  (S.overview ? S.overview.product_stats : []).forEach(function (item) { productStats[item.product_id] = item; });
+  var rows = S.products.map(function (p) {
+    var stats = productStats[p.id] || { leads: 0, open_value: 0 };
+    var r = [p.code, p.name, p.category, money(p.price), p.unit, p.active ? "Active" : "Inactive", String(stats.leads), money(stats.open_value)];
+    if (admin) r.push(el("button", { onClick: function () { S.pform = { id: p.id, code: p.code, name: p.name, category: p.category, unit: p.unit, price: p.price, active: !!p.active }; render(); } }, "Edit"));
+    return r;
+  });
+  var cols = ["Code", "Product", "Category", "List price", "Unit", "Status", "Leads", "Open pipeline"];
+  if (admin) cols.push("");
+  var form = null;
+  if (admin && S.pform) {
+    var p = S.pform;
+    var inp = function (title, key, type) {
+      return label(title, el("input", { type: type || "text", value: p[key] == null ? "" : String(p[key]), step: type === "number" ? "any" : null, onInput: function (e) { p[key] = e.target.value; } }));
+    };
+    form = el("div", { class: "card" }, el("h3", {}, p.id ? "Edit product" : "New product"),
+      el("div", { class: "grid" }, inp("Code", "code"), inp("Name", "name"), inp("Category", "category"), inp("Unit (license, day...)", "unit"), inp("List price", "price", "number")),
+      label("Active (can be chosen on new leads)", el("input", { type: "checkbox", checked: p.active, onChange: function (e) { p.active = e.target.checked; } })),
+      el("div", { class: "row" }, el("button", { class: "primary", onClick: saveProduct }, "Save product"), el("button", { onClick: function () { S.pform = null; render(); } }, "Cancel")));
+  }
+  return el("div", {},
+    el("h2", {}, "Product master"),
+    el("p", {}, admin ? "Add and edit the products sales users can choose on leads." : "Only admins can change the product master."),
+    admin && !S.pform ? el("p", {}, el("button", { class: "primary", onClick: function () { S.pform = { id: null, code: "", name: "", category: "", unit: "unit", price: 0, active: true }; render(); } }, "Add product")) : null,
+    form,
+    S.products.length ? table(cols, rows, [3, 6, 7]) : el("p", {}, "No products yet."));
+}
+
+// ---------- reports ----------
+async function loadReport() {
+  try {
+    S.report = await api("GET", "/api/reports?from=" + encodeURIComponent(S.rfrom) + "&to=" + encodeURIComponent(S.rto));
+    S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+function reportsView() {
+  var r = S.report;
+  var out = [el("h2", {}, "Reports"),
+    el("div", { class: "row card" },
+      label("Created from", el("input", { type: "date", value: S.rfrom, onInput: function (e) { S.rfrom = e.target.value; } })),
+      label("Created to", el("input", { type: "date", value: S.rto, onInput: function (e) { S.rto = e.target.value; } })),
+      el("button", { class: "primary", onClick: loadReport }, "Run report"),
+      el("a", { class: "btn", href: "/api/export/leads.csv" }, "Export all leads (CSV)"))];
+  if (!r) return el("div", {}, out);
+  var t = r.totals;
+  var metric = function (v, name) { return el("div", { class: "card metric" }, el("strong", {}, v), el("span", {}, name)); };
+  var maxOwner = Math.max.apply(null, r.by_owner.map(function (x) { return x.open_value + x.won_value; }).concat([1]));
+  var maxFun = Math.max.apply(null, r.funnel.map(function (x) { return x.count; }).concat([1]));
+  out.push(
+    el("div", { class: "grid" },
+      metric(String(t.leads), "Leads in range"), metric(money(t.open_value), "Open pipeline"), metric(money(t.won_value), "Won value"),
+      metric(pct(t.win_rate), "Win rate"), metric(t.avg_deal === null ? "n/a" : money(t.avg_deal), "Average deal"),
+      metric(t.avg_cycle_days === null ? "n/a" : Math.round(t.avg_cycle_days) + " days", "Average sales cycle")),
+    el("div", { class: "card" }, el("h3", {}, "Pipeline by owner"),
+      table(["Owner", "Leads", "Open value", "Won value", "Win rate"],
+        r.by_owner.map(function (x) { return [x.owner, String(x.leads), money(x.open_value), money(x.won_value), pct(x.win_rate)]; }), [1, 2, 3, 4]),
+      r.by_owner.map(function (x) { return barRow(x.owner, x.open_value + x.won_value, maxOwner, money(x.open_value + x.won_value)); })),
+    el("div", { class: "card" }, el("h3", {}, "Results by product"),
+      r.by_product.length ? table(["Product", "Leads", "Units", "Open value", "Won value"],
+        r.by_product.map(function (x) { return [x.code + " - " + x.name, String(x.leads), String(x.units), money(x.open_value), money(x.won_value)]; }), [1, 2, 3, 4]) : el("p", {}, "No product lines in this range.")),
+    el("div", { class: "card" }, el("h3", {}, "Funnel"),
+      r.funnel.map(function (x) { return barRow(x.stage, x.count, maxFun, x.count + " (" + money(x.value) + ")"); })),
+    el("div", { class: "card" }, el("h3", {}, "Lead sources"),
+      table(["Source", "Leads", "Won value"], r.by_source.map(function (x) { return [x.source, String(x.leads), money(x.won_value)]; }), [1, 2])),
+    r.lost_reasons.length ? el("div", { class: "card" }, el("h3", {}, "Lost reasons"),
+      table(["Reason", "Leads", "Value"], r.lost_reasons.map(function (x) { return [x.reason, String(x.leads), money(x.value)]; }), [1, 2])) : null,
+    r.monthly_won.length ? el("div", { class: "card" }, el("h3", {}, "Won by month"),
+      table(["Month", "Deals", "Value"], r.monthly_won.map(function (x) { return [x.month, String(x.deals), money(x.value)]; }), [1, 2])) : null);
+  return el("div", {}, out);
+}
+
+// ---------- suspect and customer registry ----------
+async function loadCustomerRegistryPage(page) {
+  if (S.me.role === "admin" && !S.registryManagerId) {
+    S.customerData = { items: [], total: 0, page: 1, pages: 0 };
+    render();
+    return;
+  }
+  var params = new URLSearchParams({
+    page: String(page || 1),
+    page_size: "100",
+    active_only: "false",
+    q: S.customerSearch
+  });
+  if (S.me.role === "admin") params.set("manager_id", String(S.registryManagerId));
+  try {
+    S.customerData = await api("GET", "/api/customer-records?" + params.toString());
+    S.customerPage = S.customerData.page;
+    S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+async function uploadCustomerWorkbook() {
+  if (!S.registryFile) {
+    S.err = "Choose an .xlsx workbook to upload.";
+    render();
+    return;
+  }
+  if (S.me.role === "admin" && !S.registryManagerId) {
+    S.err = "Select a Sales Manager before importing.";
+    render();
+    return;
+  }
+  var query = S.me.role === "admin" ? "?manager_id=" + encodeURIComponent(S.registryManagerId) : "";
+  try {
+    var response = await fetch("/api/customer-records/import.xlsx" + query, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "X-Requested-With": "fetch"
+      },
+      body: S.registryFile,
+      credentials: "same-origin"
+    });
+    var data = await response.json().catch(function () { return {}; });
+    if (!response.ok) throw new Error(data.error || "Customer-list upload failed");
+    S.registryImportResult = data;
+    S.registryFile = null;
+    S.customerRecords = (await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100")).items;
+    S.msg = "Import finished: " + data.created + " added, " + data.updated + " updated, " + data.skipped + " skipped";
+    S.err = "";
+    await loadCustomerRegistryPage(S.customerPage);
+  } catch (e) {
+    S.err = e.message;
+    S.msg = "";
+    render();
+  }
+}
+
+function customerRegistryView() {
+  if (S.me.role !== "admin" && S.me.role !== "manager") return el("p", { class: "error" }, "Managers and admins only");
+  if (!S.customerData) return el("p", {}, "Loading customer list...");
+  var managers = S.me.role === "admin"
+    ? S.users.filter(function (user) { return user.role === "manager" && user.active; })
+    : [];
+  var selectedManager = S.me.role === "admin"
+    ? managers.filter(function (manager) { return manager.id === Number(S.registryManagerId); })[0]
+    : S.me;
+  var templateUrl = selectedManager
+    ? "/api/customer-records/template.xlsx" + (S.me.role === "admin" ? "?manager_id=" + encodeURIComponent(selectedManager.id) : "")
+    : null;
+  var search = el("input", { type: "search", value: S.customerSearch, placeholder: "Company, contact, email, phone or city" });
+  var managerPicker = S.me.role === "admin"
+    ? label("Sales Manager", el("select", {
+      value: S.registryManagerId == null ? "" : String(S.registryManagerId),
+      onChange: function (e) {
+        S.registryManagerId = e.target.value ? Number(e.target.value) : null;
+        S.customerData = null;
+        S.registryImportResult = null;
+        S.registryFile = null;
+        S.customerSearch = "";
+        loadCustomerRegistryPage(1);
+      }
+    }, options([{ value: "", label: "Select a manager" }].concat(managers.map(function (manager) {
+      return { value: String(manager.id), label: manager.name };
+    })))))
+    : null;
+  var importButton = null;
+  var uploadFile = el("input", {
+    type: "file",
+    accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    onChange: function (e) {
+      S.registryFile = e.target.files[0] || null;
+      if (importButton) importButton.disabled = !selectedManager || !S.registryFile;
+    }
+  });
+  var rows = S.customerData.items.map(function (record) {
+    return [String(record.id), record.company, record.contact || "-", record.email || "-", record.phone || "-",
+      record.record_type, record.active ? "Active" : "Inactive", String(record.linked_leads)];
+  });
+  var pages = Math.max(1, S.customerData.pages || 1);
+  var resultView = S.registryImportResult
+    ? el("div", { class: "card" },
+      el("h3", {}, "Import results"),
+      el("p", {}, S.registryImportResult.created + " added · " + S.registryImportResult.updated + " updated · " +
+        S.registryImportResult.skipped + " skipped (omitted rows were preserved)"),
+      S.registryImportResult.errors.length
+        ? table(["Workbook row", "Issue"], S.registryImportResult.errors.map(function (error) {
+          return [String(error.row), error.message];
+        }))
+        : el("p", { class: "notice" }, "All non-empty rows were imported successfully.")) : null;
+  importButton = el("button", {
+    type: "button",
+    class: "primary",
+    disabled: !selectedManager || !S.registryFile,
+    onClick: uploadCustomerWorkbook
+  }, "Import list");
+  return el("div", {},
+    el("h2", {}, "Suspects & customers"),
+    el("p", {}, "Maintain a manager-owned list of prospective and existing customers. Managers and their direct Sales Executives can use active records when creating leads. Excel uploads merge rows by Customer ID (or match new rows by email, phone, then company/contact); records omitted from an upload are not deleted."),
+    el("section", { class: "card" },
+      managerPicker,
+      templateUrl
+        ? el("a", { class: "btn", href: templateUrl, download: "customer-registry.xlsx" }, "Download Excel list / template")
+        : null,
+      label("Upload updated Excel workbook (.xlsx; max 5 MB)", uploadFile),
+      importButton,
+      el("p", { class: "muted" }, "Keep the downloaded column headers unchanged. Use Customer ID to edit existing rows; leave it blank for new records. Set Active to No to deactivate without deleting.")),
+    resultView,
+    el("div", { class: "row card" },
+      label("Search list", search),
+      el("button", { type: "button", onClick: function () { S.customerSearch = search.value; loadCustomerRegistryPage(1); } }, "Search")),
+    table(["Customer ID", "Company", "Contact", "Email", "Phone", "Type", "Status", "Linked leads"], rows, [0, 7]),
+    el("div", { class: "row pagination" },
+      el("button", { disabled: S.customerPage <= 1, onClick: function () { loadCustomerRegistryPage(S.customerPage - 1); } }, "Previous"),
+      el("span", {}, S.customerData.total + " records - page " + S.customerPage + " of " + pages),
+      el("button", { disabled: S.customerPage >= pages, onClick: function () { loadCustomerRegistryPage(S.customerPage + 1); } }, "Next")));
+}
+
+// ---------- users ----------
+function monthLabel(month) {
+  return new Date(2000, month - 1, 1).toLocaleString("en-US", { month: "long" });
+}
+
+function targetFormFromSummary(summary) {
+  return {
+    year: summary.year,
+    amount: summary.company_target || 0,
+    month_weights: summary.months.map(function (month) { return month.weight; })
+  };
+}
+
+async function loadTargetYear(year) {
+  try {
+    var parsed = Number(year);
+    if (!Number.isInteger(parsed) || parsed < 2000 || parsed > 2100) throw new Error("Year must be from 2000 to 2100");
+    S.targetSummary = await api("GET", "/api/targets/" + parsed);
+    S.targetYear = parsed;
+    S.targetForm = targetFormFromSummary(S.targetSummary);
+    S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+async function saveTarget() {
+  var form = S.targetForm;
+  try {
+    if (!S.targetSummary || Number(form.year) !== S.targetSummary.year) {
+      throw new Error("Load the selected year before saving its target.");
+    }
+    var body = { amount: Number(form.amount) };
+    var weightsChanged = form.month_weights.some(function (weight, index) {
+      return Math.abs(Number(weight) - S.targetSummary.months[index].weight) > 0.0001;
+    });
+    if (weightsChanged) body.month_weights = form.month_weights.map(Number);
+    S.targetSummary = await api("PUT", "/api/targets/" + Number(form.year), body);
+    S.targetYear = Number(form.year);
+    S.targetForm = targetFormFromSummary(S.targetSummary);
+    S.msg = "Annual target saved and distributed";
+    S.err = "";
+  } catch (e) { S.err = e.message; S.msg = ""; }
+  render();
+}
+
+function targetsView() {
+  if (S.me.role !== "admin") return el("p", { class: "error" }, "Admins only");
+  if (!S.targetForm) S.targetForm = targetFormFromSummary(S.targetSummary);
+  var form = S.targetForm;
+  var monthInputs = form.month_weights.map(function (weight, index) {
+    return label(monthLabel(index + 1), el("input", {
+      type: "number", min: "0", step: "any", value: String(weight),
+      onInput: function (e) { form.month_weights[index] = e.target.value; }
+    }));
+  });
+  var allocation = S.targetSummary && S.targetSummary.allocations;
+  return el("div", {},
+    el("h2", {}, "Annual sales targets"),
+    el("p", {}, "Set a company revenue target for a calendar year. Monthly weights start from the previous three years of closed-won revenue (or equal months when no history exists). You can edit the weights; territory, manager-team, and Sales Executive allocation weights are managed under Territories and Users."),
+    el("section", { class: "card" },
+      el("div", { class: "row" },
+        label("Calendar year", el("input", {
+          type: "number", min: "2000", max: "2100", step: "1", value: String(form.year),
+          onInput: function (e) { form.year = e.target.value; }
+        })),
+        el("button", { type: "button", onClick: function () { loadTargetYear(form.year); } }, "Load year"),
+        label("Annual revenue target", el("input", {
+          type: "number", min: "0", step: "any", value: String(form.amount),
+          onInput: function (e) { form.amount = e.target.value; }
+        }))),
+      el("h3", {}, "Monthly distribution weights"),
+      el("div", { class: "grid month-weight-grid" }, monthInputs),
+      el("p", { class: "muted" }, "Weights are normalized automatically when saved. A month may be set to zero; at least one month must be greater than zero."),
+      el("button", { type: "button", class: "primary", onClick: saveTarget }, "Save annual target")),
+    S.targetSummary ? el("section", { class: "card" },
+      el("h3", {}, "Target performance - " + S.targetSummary.year),
+      el("div", { class: "grid" },
+        el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.company_target)), el("span", {}, "Company target")),
+        el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.totals.actual)), el("span", {}, "Won revenue")),
+        el("div", { class: "metric" }, el("strong", {}, money(S.targetSummary.totals.weighted_forecast)), el("span", {}, "Weighted forecast"))),
+      table(["Month", "Weight", "Allocated target", "Won revenue", "Weighted forecast", "Attainment"],
+        S.targetSummary.months.map(function (month) {
+          return [monthLabel(month.month), month.weight.toFixed(1) + "%", money(month.target), money(month.actual),
+            money(month.weighted_forecast), month.attainment === null ? "n/a" : Math.round(month.attainment) + "%"];
+        }), [1, 2, 3, 4, 5])) : null,
+    allocation ? el("section", { class: "card" },
+      el("h3", {}, "Target allocation by territory"),
+      allocation.territories.length ? table(["Territory / pool", "Relative weight", "Annual target"],
+        allocation.territories.map(function (item) { return [item.territory_name, String(item.weight), money(item.annual_target)]; }), [1, 2]) :
+        el("p", {}, S.config.territory_management_enabled
+          ? "No active Sales Executives are available to receive target allocations."
+          : "Territory management is disabled; the company target is allocated directly to active Sales Executives."),
+      allocation.teams.length ? table(["Territory", "Manager team", "Relative weight", "Annual target"],
+        allocation.teams.map(function (item) {
+          return [item.territory_name, item.team_name, String(item.weight), money(item.annual_target)];
+        }), [2, 3]) : null,
+      el("h3", {}, "Target allocation by user"),
+      table(["User", "Role", "Territory", "Relative weight", "Annual target"],
+        allocation.users.map(function (item) {
+          return [item.name, roleName(item.role), item.territory_name || "Unassigned", String(item.allocation_weight), money(item.annual_target)];
+        }), [3, 4])) : null);
+}
+
+async function saveTerritory() {
+  var territory = S.territoryForm;
+  var body = {
+    name: territory.name,
+    country: territory.country,
+    region: territory.region,
+    city: territory.city,
+    postal_code: territory.postal_code,
+    active: !!territory.active,
+    allocation_weight: Number(territory.allocation_weight)
+  };
+  try {
+    if (territory.id) await api("PATCH", "/api/territories/" + territory.id, body);
+    else await api("POST", "/api/territories", body);
+    S.territories = await api("GET", "/api/territories");
+    S.users = await api("GET", "/api/users");
+    S.targetSummary = await api("GET", "/api/targets/" + S.targetYear);
+    S.territoryForm = null;
+    S.msg = "Territory saved; matching leads were refreshed";
+    S.err = "";
+  } catch (e) { S.err = e.message; S.msg = ""; }
+  render();
+}
+
+function territoriesView() {
+  if (S.me.role !== "admin" || !S.config.territory_management_enabled) {
+    return el("p", { class: "error" }, "Territory management is not available.");
+  }
+  var form = null;
+  if (S.territoryForm) {
+    var t = S.territoryForm;
+    var inp = function (title, key) {
+      return label(title, el("input", {
+        type: "text", value: t[key] || "",
+        onInput: function (e) { t[key] = e.target.value; }
+      }));
+    };
+    form = el("section", { class: "card" },
+      el("h3", {}, t.id ? "Edit territory" : "New territory"),
+      el("div", { class: "grid" },
+        inp("Name", "name"), inp("Country", "country"), inp("State / region", "region"),
+        inp("City", "city"), inp("Postal code", "postal_code"),
+        label("Target allocation weight", el("input", {
+          type: "number", min: "0.01", max: "1000", step: "any", value: String(t.allocation_weight || 1),
+          onInput: function (e) { t.allocation_weight = e.target.value; }
+        }))),
+      label("Active", el("input", { type: "checkbox", checked: t.active, onChange: function (e) { t.active = e.target.checked; } })),
+      el("div", { class: "row" },
+        el("button", { type: "button", class: "primary", onClick: saveTerritory }, "Save territory"),
+        el("button", { type: "button", onClick: function () { S.territoryForm = null; render(); } }, "Cancel")));
+  }
+  var rows = S.territories.map(function (territory) {
+    var geo = [territory.country, territory.region, territory.city, territory.postal_code].filter(Boolean).join(" / ");
+    return [territory.name, geo, String(territory.member_count), String(territory.allocation_weight),
+      territory.active ? "Active" : "Inactive",
+      el("button", { type: "button", onClick: function () {
+        S.territoryForm = {
+          id: territory.id, name: territory.name, country: territory.country, region: territory.region,
+          city: territory.city, postal_code: territory.postal_code, active: !!territory.active,
+          allocation_weight: territory.allocation_weight
+        };
+        render();
+      } }, "Edit")];
+  });
+  return el("div", {},
+    el("h2", {}, "Territory management"),
+    el("p", {}, "Geographic rules match exact country, region, city, and postal-code values (case-insensitive). The most specific unique match wins. Equally specific overlaps produce no automatic owner suggestion and require an admin to resolve."),
+    !S.territoryForm ? el("p", {}, el("button", { type: "button", class: "primary", onClick: function () {
+      S.territoryForm = { id: null, name: "", country: "", region: "", city: "", postal_code: "", active: true, allocation_weight: 1 };
+      render();
+    } }, "Add territory")) : null,
+    form,
+    table(["Territory", "Geographic match", "Members", "Target weight", "Status", ""], rows, [2, 3]));
+}
+
+async function saveUser() {
+  var u = S.uform;
+  var body = {
+    name: u.name, email: u.email, role: u.role, active: !!u.active,
+    manager_id: u.role === "sales" && u.manager_id ? Number(u.manager_id) : null,
+    target_weight: Number(u.target_weight || 1),
+    team_target_weight: Number(u.team_target_weight || 1)
+  };
+  if (S.config.territory_management_enabled) {
+    body.territory_id = u.role === "sales" && u.territory_id ? Number(u.territory_id) : null;
+  }
+  if (u.password) body.password = u.password;
+  try {
+    if (u.id) await api("PATCH", "/api/users/" + u.id, body);
+    else await api("POST", "/api/users", body);
+    S.users = await api("GET", "/api/users");
+    S.territories = S.config.territory_management_enabled ? await api("GET", "/api/territories") : [];
+    S.overview = await api("GET", "/api/overview");
+    S.targetSummary = await api("GET", "/api/targets/" + S.targetYear);
+    S.uform = null; S.msg = "User saved"; S.err = "";
+  } catch (e) { S.err = e.message; }
+  render();
+}
+
+function usersView() {
+  var ownerCounts = Object.create(null);
+  (S.overview ? S.overview.owner_counts : []).forEach(function (item) { ownerCounts[item.owner_id] = item.count; });
+  var rows = S.users.map(function (u) {
+    var n = ownerCounts[u.id] || 0;
+    return [u.name, u.email, roleName(u.role), u.manager_name || "-", u.territory_name || "-",
+      u.role === "sales" ? String(u.target_weight || 1) : "-",
+      u.role === "manager" ? String(u.team_target_weight || 1) : "-",
+      u.active ? "Active" : "Inactive", String(n),
+      el("button", { onClick: function () {
+        S.uform = { id: u.id, name: u.name, email: u.email, role: u.role, manager_id: u.manager_id, territory_id: u.territory_id, target_weight: u.target_weight || 1, team_target_weight: u.team_target_weight || 1, active: !!u.active, password: "" };
+        render();
+      } }, "Edit")];
+  });
+  var form = null;
+  if (S.uform) {
+    var u = S.uform;
+    var inp = function (title, key, type) {
+      return label(title, el("input", { type: type || "text", value: u[key] == null ? "" : String(u[key]), autocomplete: "off", onInput: function (e) { u[key] = e.target.value; } }));
+    };
+    var managerOptions = [{ value: "", label: "No manager" }].concat(S.users
+      .filter(function (candidate) { return candidate.active && candidate.role === "manager"; })
+      .map(function (manager) { return { value: String(manager.id), label: manager.name }; }));
+    var territoryOptions = [{ value: "", label: "Unassigned" }].concat(S.territories
+      .filter(function (territory) { return territory.active; })
+      .map(function (territory) { return { value: String(territory.id), label: territory.name }; }));
+    form = el("div", { class: "card" }, el("h3", {}, u.id ? "Edit user" : "New user"),
+      el("div", { class: "grid" }, inp("Name", "name"), inp("Email", "email", "email"),
+        label("Role", el("select", { value: u.role, onChange: function (e) { u.role = e.target.value; render(); } }, options([
+          { value: "sales", label: "Sales Executive" },
+          { value: "manager", label: "Sales Manager" },
+          { value: "admin", label: "Admin" }
+        ]))),
+        u.role === "sales" ? label("Manager", el("select", {
+          value: u.manager_id == null ? "" : String(u.manager_id),
+          onChange: function (e) { u.manager_id = e.target.value || null; }
+        }, options(managerOptions))) : null,
+        u.role === "sales" ? label("Target allocation weight", el("input", {
+          type: "number", min: "0.01", max: "1000", step: "any", value: String(u.target_weight || 1),
+          onInput: function (e) { u.target_weight = e.target.value; }
+        })) : null,
+        u.role === "manager" ? label("Team target weight", el("input", {
+          type: "number", min: "0.01", max: "1000", step: "any", value: String(u.team_target_weight || 1),
+          onInput: function (e) { u.team_target_weight = e.target.value; }
+        })) : null,
+        S.config.territory_management_enabled && u.role === "sales" ? label("Territory", el("select", {
+          value: u.territory_id == null ? "" : String(u.territory_id),
+          onChange: function (e) { u.territory_id = e.target.value || null; }
+        }, options(territoryOptions))) : null,
+        inp(u.id ? "New password (leave empty to keep)" : "Password (10+ characters)", "password", "password")),
+      label("Active", el("input", { type: "checkbox", checked: u.active, onChange: function (e) { u.active = e.target.checked; } })),
+      el("div", { class: "row" }, el("button", { class: "primary", onClick: saveUser }, "Save user"), el("button", { onClick: function () { S.uform = null; render(); } }, "Cancel")));
+  }
+  return el("div", {}, el("h2", {}, "Users"),
+    !S.uform ? el("p", {}, el("button", { class: "primary", onClick: function () {
+      S.uform = { id: null, name: "", email: "", role: "sales", manager_id: null, territory_id: null, target_weight: 1, team_target_weight: 1, active: true, password: "" };
+      render();
+    } }, "Add user")) : null,
+    form,
+    table(["Name", "Email", "Role", "Manager", "Territory", "Rep weight", "Team weight", "Status", "Leads", ""], rows, [5, 6, 8]),
+    el("p", {}, "Weights are relative. With territories enabled, the target is distributed company → territory → manager team → Sales Executive. With territories disabled, it is allocated directly to active Sales Executives by rep weight. Reassign a manager's users before deactivating or changing that manager's role."));
+}
+
+function teamView() {
+  var rows = S.teamUsers.map(function (u) {
+    return [u.name, u.email, roleName(u.role), u.manager_name || "-", u.active ? "Active" : "Inactive", String(u.lead_count)];
+  });
+  return el("div", {}, el("h2", {}, "My team"),
+    el("p", {}, "You can view and assign leads within this team. User accounts and roles are administered by an admin."),
+    table(["Name", "Email", "Role", "Manager", "Status", "Leads"], rows, [5]));
+}
+
+// ---------- account ----------
+function accountView() {
+  var cur = el("input", { type: "password", autocomplete: "current-password" });
+  var nxt = el("input", { type: "password", autocomplete: "new-password" });
+  return el("div", {}, el("h2", {}, "My account"),
+    el("div", { class: "card" },
+      el("p", {}, S.me.name + " - " + S.me.email),
+      label("Current password", cur), label("New password (10+ characters)", nxt),
+      el("button", {
+        class: "primary",
+        onClick: async function () {
+          try { await api("POST", "/api/password", { current: cur.value, next: nxt.value }); S.msg = "Password changed"; S.err = ""; }
+          catch (e) { S.err = e.message; S.msg = ""; }
+          render();
+        }
+      }, "Change password")));
+}
+
+boot();
