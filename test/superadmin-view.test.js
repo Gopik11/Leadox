@@ -720,6 +720,50 @@ test("sales My Day retains performance metrics and completes a scoped task", asy
   assert.match(root.textContent, /Overdue Follow-Ups \(0\)/);
 });
 
+test("My Day shows accurate attention and productivity and saves a task note", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const lead = { id: 7, company: "Example", value: 100 };
+  const task = { key: "assignment:7:1", kind: "assignment", lead_id: 7, company: "Example",
+    due_at: "2026-03-01", created_at: "2026-02-28T10:00:00Z", priority: "Normal" };
+  const myDay = { today: "2026-03-01", tasks: [task], high_value: [lead], whatsapp_enabled: false,
+    attention: { inactive: [lead], missing_close: [lead], stale: [], high_value_at_risk: [lead] } };
+  const period = { counts: { tasks: 2, calls: 3, followups: 1, meetings: 1, pipeline: 0 },
+    targets: { calls: 10, followups: 5, meetings: 2 } };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, body: options.body && JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async function () { return url === "/api/my-day" ? myDay : { ok: true }; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { FORECASTING: false } };
+  context.S.myDay = myDay;
+  context.S.coaching = { score: 45, periods: { day: period, week: period, month: period } };
+  context.S.products = [{ code: "W1", name: "Widget", category: "Tools", price: 100, active: 1 }];
+  context.render();
+  assert.match(root.textContent, /Today's completion score: 45/);
+  assert.match(root.textContent, /Tasks completed: 3.*Calls logged: 3/);
+  assert.match(root.textContent, /Opportunities missing close date \(1\)/);
+  assert.match(root.textContent, /High-value opportunities at risk \(1\)/);
+  assert.match(root.textContent, /Recently Assigned Leads \(1\)/);
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Search Product"; })[0].events.click();
+  const productInput = findAll(root, function (node) { return node.attributes.placeholder === "Product name, code or category"; })[0];
+  productInput.events.input({ target: { value: "widget" } });
+  const productForm = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Search active products"); })[0];
+  productForm.events.submit({ preventDefault: function () {} });
+  assert.match(root.textContent, /W1 · Widget/);
+  const assignment = findAll(root, function (node) { return node.tag === "details" && node.textContent.includes("Manager Assignments"); })[0];
+  findAll(assignment, function (node) { return node.attributes["aria-label"] === "Note for Example"; })[0].events.input({ target: { value: "Contact tomorrow" } });
+  await findAll(assignment, function (node) { return node.tag === "button" && node.textContent === "Add Note"; })[0].events.click();
+  assert.deepEqual(requests[0], { url: "/api/leads/7/activities", body: { type: "note", note: "Contact tomorrow" } });
+  assert.match(root.textContent, /Note saved/);
+});
+
 test("calendar modes and reminder controls use their scoped APIs", async function () {
   const root = new Element("root");
   const requests = [];
@@ -818,6 +862,48 @@ test("collaboration hub searches comments and marks mentions read", async functi
   await findAll(root, function (node) { return node.tag === "form" && findAll(node, function (child) { return child === search; }).length; })[0]
     .events.submit({ preventDefault: function () {} });
   assert.ok(requests.some(function (item) { return item.url.includes("q=renewal"); }));
+});
+
+test("customer conversations show registry visibility and send replies and mentions", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const items = [{ id: 21, customer_record_id: 7, company: "Example", body: "Please call",
+    kind: "instruction", author_name: "Manager", created_at: "2026-03-01T10:00:00Z" }];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method, body: options.body && JSON.parse(options.body) });
+      let data;
+      if (options.method === "POST") data = { id: 22 };
+      else if (url.startsWith("/api/collaboration/comments?customer_record_id=")) data = { items: items, page: 1, pages: 1 };
+      else if (url === "/api/customer-records/7") data = { id: 7, company: "Example" };
+      else if (url === "/api/customer-records/7/collaboration/people") data = [{ id: 3, name: "Manager" }];
+      else if (url === "/api/collaboration/notifications") data = { items: [], unread_count: 0 };
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return data; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.view = "collaboration";
+  await context.openCustomerConversation(7);
+  assert.match(root.textContent, /Customer conversation: Example/);
+  assert.match(root.textContent, /manager's team/);
+  const section = findAll(root, function (node) { return node.tag === "section" && node.textContent.includes("Customer conversation: Example"); })[0];
+  findAll(section, function (node) { return node.tag === "button" && node.textContent === "Reply"; })[0].events.click();
+  assert.match(root.textContent, /Replying to comment #21/);
+  const textarea = findAll(root, function (node) { return node.tag === "textarea" && node.attributes.maxlength === "2000"; })[0];
+  textarea.events.input({ target: { value: "Calling today" } });
+  const mention = findAll(root, function (node) { return node.tag === "input" && node.attributes.type === "checkbox"; })[0];
+  mention.events.change({ target: { checked: true } });
+  const form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Customer comment"); })[0];
+  await form.events.submit({ preventDefault: function () {} });
+  const posted = requests.find(function (item) { return item.method === "POST"; });
+  assert.equal(posted.url, "/api/customer-records/7/collaboration/comments");
+  assert.deepEqual(posted.body, { kind: "comment", body: "Calling today", mentions: [3], reply_to: 21 });
 });
 
 test("private collaboration opens a conversation and searches its messages", async function () {

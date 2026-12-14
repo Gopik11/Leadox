@@ -19,13 +19,13 @@ var S = {
   products: [], leads: [], leadsTotal: 0, leadsPage: 1, leadsPageSize: 25,
   followups: [], followupsTotal: 0, followupsPage: 1, overview: null, forecast: null, forecastPeriod: "month", users: [], teamUsers: [],
   managerDashboard: null, managerDashboardError: "", managerDashboardLoading: false, managerFollowupSaving: null, managerSnapshotSaving: false,
-  myDay: null, myDayError: "", myDayLoading: false, myDaySaving: false,
-  myDaySearchOpen: false, myDaySearch: "", myDaySearchResults: null,
+  myDay: null, myDayError: "", myDayLoading: false, myDaySaving: false, myDayNotes: {},
+  myDaySearchOpen: false, myDaySearch: "", myDaySearchResults: null, myDayProductSearchOpen: false, myDayProductSearch: "", myDayProductResults: null,
   calendar: null, calendarError: "", calendarLoading: false, calendarView: "month",
   calendarDate: new Date().toISOString().slice(0, 10),
   notifications: null, notificationsError: "", notificationsLoading: false, notificationsSaving: false,
   collaboration: { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false },
-  collaborationNotifications: null, collaborationNotificationsError: "", collaborationLead: null,
+  collaborationNotifications: null, collaborationNotificationsError: "", collaborationLead: null, customerCollaboration: null,
   threads: null,
   managerTeamSort: "revenue",
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
@@ -220,7 +220,7 @@ async function api(method, url, body) {
       var collaborationChanged = S.config.features.COLLABORATION !== (collaboration === "enabled");
       S.config.features.COLLABORATION = collaboration === "enabled";
       if (collaboration === "disabled") {
-        S.collaborationLead = null; S.collaborationNotifications = null;
+        S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null;
         if (S.view === "collaboration") S.view = "dashboard";
       }
       if (collaborationChanged) render();
@@ -235,7 +235,7 @@ async function api(method, url, body) {
     S.marketDraft = { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" };
     S.me = null; S.assistant = null; S.copilot = null; S.invitationResult = null; S.inviteForm = null;
     S.company = null; S.companyLogoChange = undefined; S.guidedImport = null; S.productImportFile = null;
-    collaborationVersion++; collaborationNotificationsVersion++; S.collaborationLead = null; S.collaborationNotifications = null;
+    collaborationVersion++; collaborationNotificationsVersion++; S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null;
     S.collaboration = { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false };
     S.onboarding = null; S.err = "Please sign in again"; render();
   }
@@ -304,7 +304,7 @@ async function loadAll() {
   var customerData = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100");
   S.customerRecords = customerData.items;
   if (S.me.role === "manager") await loadManagerDashboard();
-  if (S.me.role === "sales") await loadMyDay();
+  if (S.me.role === "sales") { await loadMyDay(); await loadCoaching(); }
   if (S.me.role !== "viewer") await loadNotifications();
   if (S.config.features && S.config.features.COLLABORATION) await loadCollaborationNotifications();
   if (S.me.role === "admin") {
@@ -345,6 +345,7 @@ async function myDayAction(task, action, due, nextDate, reason) {
       next_followup: nextDate, followup_defer_reason: reason });
     S.overview = await api("GET", "/api/overview");
     await loadMyDay();
+    await loadCoaching();
     S.msg = action === "complete" ? "Task completed." : "Task rescheduled.";
   } catch (error) { S.err = error.message; }
   S.myDaySaving = false; render();
@@ -353,6 +354,22 @@ async function myDayAction(task, action, due, nextDate, reason) {
 async function openMyDayLead(id) {
   try { await openForm(await api("GET", "/api/leads/" + id)); }
   catch (error) { S.err = error.message; render(); }
+}
+
+async function addMyDayNote(task) {
+  if (S.myDaySaving) return;
+  var note = (S.myDayNotes[task.key] || "").trim();
+  if (!note) { S.err = "Enter a note before saving."; render(); return; }
+  var user = S.me;
+  S.myDaySaving = true; S.err = ""; render();
+  try {
+    await api("POST", "/api/leads/" + task.lead_id + "/activities", { type: "note", note: note });
+    if (S.me !== user) return;
+    delete S.myDayNotes[task.key];
+    S.msg = "Note saved.";
+    await loadMyDay();
+  } catch (error) { if (S.me === user) S.err = error.message; }
+  finally { if (S.me === user) { S.myDaySaving = false; render(); } }
 }
 
 function calendarRange() {
@@ -946,7 +963,7 @@ async function logout() {
     subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
     managerDashboardVersion++; myDayVersion++; calendarVersion++; notificationsVersion++; coachingVersion++; marketVersion++; marketSaveVersion++;
     collaborationVersion++; collaborationNotificationsVersion++;
-    S.collaborationLead = null; S.collaborationNotifications = null;
+    S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null;
     S.threads = null;
     S.collaboration = { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false };
     S.me = null; S.company = null; S.companyLogoChange = undefined; S.inviteForm = null; S.invitationResult = null;
@@ -960,8 +977,9 @@ async function logout() {
     S.subscriptionOverview = null; S.subscriptionPlans = []; S.subscriptionWorkspace = null; S.subscriptionWorkspaceId = null;
     S.subscriptionDraft = null; S.subscriptionSaving = false; S.subscriptionMessage = "";
     S.managerDashboard = null; S.managerDashboardError = ""; S.managerFollowupSaving = null; S.managerSnapshotSaving = false;
-    S.myDay = null; S.myDayError = ""; S.myDaySaving = false;
+    S.myDay = null; S.myDayError = ""; S.myDaySaving = false; S.myDayNotes = {};
     S.myDaySearchOpen = false; S.myDaySearch = ""; S.myDaySearchResults = null;
+    S.myDayProductSearchOpen = false; S.myDayProductSearch = ""; S.myDayProductResults = null;
     S.calendar = null; S.calendarError = ""; S.notifications = null; S.notificationsError = ""; S.notificationsSaving = false;
     S.assistant = null; S.copilot = null;
     S.coaching = null; S.coachingGoals = null; S.coachingError = ""; S.coachingSaving = false;
@@ -1788,7 +1806,7 @@ function performanceDashboardView() {
 
 function calendarView() {
   var labels = { followup: "Follow-up", closing: "Expected close", call: "Call",
-    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", market_followup: "Market follow-up" };
+    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", assignment: "Manager assignment", market_followup: "Market follow-up" };
   function move(direction) {
     var date = new Date(S.calendarDate + "T00:00:00Z");
     if (S.calendarView === "month" || S.calendarView === "agenda") {
@@ -1912,16 +1930,87 @@ async function loadCollaborationLead(id, page) {
   if ((S.form && S.form.id === id && S.view === "form") || (S.readonlyLead && S.readonlyLead.id === id && S.view === "lead-readonly")) render();
 }
 
-function collaborationItems(items) {
+function collaborationItems(items, onReply) {
   return items.length ? el("ul", { class: "collaboration-list" }, items.map(function (item) {
     return el("li", {}, el("div", { class: "collaboration-meta" },
       el("strong", {}, item.kind === "instruction" ? "Manager instruction" : "Comment"),
       " · " + item.author_name + " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC"),
-    item.deleted_lead ? el("span", {}, item.company + " (deleted lead)") :
-      el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+    item.deleted_lead || item.deleted_customer ? el("span", {}, item.company + " (deleted record)") :
+      el("button", { class: "quiet", onClick: function () {
+        return item.customer_record_id ? openCustomerConversation(item.customer_record_id) : openMyDayLead(item.lead_id);
+      } }, item.company),
+    item.reply_to ? el("small", {}, "Reply to comment #" + item.reply_to) : null,
     el("p", { class: "collaboration-text" }, item.body),
-    item.mentioned_names ? el("small", {}, "Mentions: " + item.mentioned_names) : null);
+    item.mentioned_names ? el("small", {}, "Mentions: " + item.mentioned_names) : null,
+    onReply && S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () { onReply(item); } }, "Reply") : null);
   })) : el("p", {}, "No comments found.");
+}
+
+async function openCustomerConversation(id, page) {
+  if (S.view !== "collaboration") go("collaboration");
+  var state = S.customerCollaboration;
+  if (!state || state.id !== id) {
+    state = { id: id, items: [], people: [], page: 1, pages: 0, draft: "", kind: "comment", mentions: [], replyTo: null, error: "", loading: false, saving: false, version: 0 };
+    S.customerCollaboration = state;
+  }
+  var version = ++state.version, user = S.me;
+  state.loading = true; state.error = ""; render();
+  try {
+    var results = await Promise.all([
+      api("GET", "/api/collaboration/comments?customer_record_id=" + id + "&page=" + (page || 1)),
+      api("GET", "/api/customer-records/" + id),
+      user.role === "viewer" ? Promise.resolve([]) : api("GET", "/api/customer-records/" + id + "/collaboration/people")
+    ]);
+    if (S.customerCollaboration !== state || S.me !== user || version !== state.version) return;
+    state.items = results[0].items; state.page = results[0].page; state.pages = results[0].pages;
+    state.customer = results[1]; state.people = results[2];
+  } catch (error) {
+    if (S.customerCollaboration !== state || S.me !== user || version !== state.version) return;
+    state.error = error.message; state.items = [];
+  }
+  state.loading = false;
+  if (S.view === "collaboration") render();
+}
+
+function customerConversationView() {
+  var state = S.customerCollaboration;
+  if (!state) return null;
+  var composer = S.me.role === "viewer" || !state.customer ? null : el("form", { onSubmit: async function (event) {
+    event.preventDefault();
+    if (state.saving) return;
+    state.saving = true; state.error = ""; render();
+    try {
+      await api("POST", "/api/customer-records/" + state.id + "/collaboration/comments",
+        { kind: state.kind, body: state.draft, mentions: state.mentions, reply_to: state.replyTo });
+      if (S.customerCollaboration !== state) return;
+      state.draft = ""; state.mentions = []; state.kind = "comment"; state.replyTo = null;
+      await openCustomerConversation(state.id, 1);
+      await loadCollaborationNotifications();
+    } catch (error) { if (S.customerCollaboration === state) state.error = error.message; }
+    finally { state.saving = false; if (S.customerCollaboration === state) render(); }
+  } },
+  S.me.role === "manager" || S.me.role === "admin" ? label("Message type", el("select", { value: state.kind,
+    onChange: function (event) { state.kind = event.target.value; } }, options([
+      { value: "comment", label: "Comment" }, { value: "instruction", label: "Manager instruction" }
+    ]))) : null,
+  state.replyTo ? el("p", {}, "Replying to comment #" + state.replyTo, " ",
+    el("button", { type: "button", onClick: function () { state.replyTo = null; render(); } }, "Cancel reply")) : null,
+  label("Customer comment", el("textarea", { rows: "3", maxlength: "2000", value: state.draft,
+    onInput: function (event) { state.draft = event.target.value; } })),
+  state.people.length ? el("fieldset", { class: "collaboration-mentions" }, el("legend", {}, "Mention users"),
+    state.people.map(function (person) {
+      return label("@" + person.name, el("input", { type: "checkbox", checked: state.mentions.includes(person.id),
+        onChange: function (event) { state.mentions = event.target.checked ? state.mentions.concat([person.id]) :
+          state.mentions.filter(function (id) { return id !== person.id; }); } }));
+    })) : null,
+  el("button", { type: "submit", disabled: state.saving }, "Post"));
+  return el("section", { class: "card" }, el("h3", {}, "Customer conversation" + (state.customer ? ": " + state.customer.company : "")),
+    el("p", { class: "muted" }, "Visible to everyone who can access this customer registry record, including the manager's team."),
+    composer, state.error ? el("p", { class: "error" }, state.error) : null,
+    state.loading ? el("p", {}, "Loading...") : collaborationItems(state.items, function (item) { state.replyTo = item.id; render(); }),
+    el("button", { disabled: state.page <= 1, onClick: function () { return openCustomerConversation(state.id, state.page - 1); } }, "Previous"),
+    el("span", {}, " Page " + state.page + " of " + Math.max(1, state.pages) + " "),
+    el("button", { disabled: state.page >= state.pages, onClick: function () { return openCustomerConversation(state.id, state.page + 1); } }, "Next"));
 }
 
 function threadState() {
@@ -2123,14 +2212,17 @@ function collaborationView() {
   var search = el("input", { type: "search", value: state.query, placeholder: "Comment or company",
     onInput: function (event) { state.query = event.target.value; } });
   return el("div", { class: "collaboration-hub" }, el("h2", {}, "Collaboration Hub"),
-    el("p", { class: "muted" }, "Lead and opportunity conversations follow your current record permissions."),
+    el("p", { class: "muted" }, "Lead, opportunity and customer conversations follow your current record permissions."),
+    customerConversationView(),
     collaborationThreadsView(),
     el("section", { class: "card" }, el("h3", {}, "Notifications"),
       S.collaborationNotificationsError ? el("p", { class: "error" }, "Notifications could not be loaded: " + S.collaborationNotificationsError) : null,
       el("button", { onClick: loadCollaborationNotifications }, "Refresh notifications"),
       notifications && notifications.items.length ? el("ul", { class: "collaboration-list" }, notifications.items.map(function (item) {
         return el("li", {}, (item.kind === "instruction" ? "Manager instruction" : "Mention") + " · ",
-          el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+          el("button", { class: "quiet", onClick: function () {
+            return item.customer_record_id ? openCustomerConversation(item.customer_record_id) : openMyDayLead(item.lead_id);
+          } }, item.company),
           " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC ",
           item.read_at ? "Read" : el("button", { onClick: async function () {
             try { await api("PATCH", "/api/collaboration/notifications/" + item.id + "/read", {}); await loadCollaborationNotifications(); }
@@ -2157,9 +2249,9 @@ function collaborationLeadView(id) {
     if (state.saving) return;
     state.saving = true; state.error = ""; render();
     try {
-      await api("POST", "/api/leads/" + id + "/collaboration/comments", { kind: state.kind, body: state.draft, mentions: state.mentions });
+      await api("POST", "/api/leads/" + id + "/collaboration/comments", { kind: state.kind, body: state.draft, mentions: state.mentions, reply_to: state.replyTo || null });
       if (S.collaborationLead !== state) return;
-      state.draft = ""; state.mentions = []; state.kind = "comment";
+      state.draft = ""; state.mentions = []; state.kind = "comment"; state.replyTo = null;
       await loadCollaborationLead(id, 1);
       loadCollaborationNotifications();
     } catch (error) { if (S.collaborationLead === state) state.error = error.message; }
@@ -2167,6 +2259,8 @@ function collaborationLeadView(id) {
   } },
   canInstruct ? label("Message type", el("select", { value: state.kind, onChange: function (event) { state.kind = event.target.value; } },
     options([{ value: "comment", label: "Comment" }, { value: "instruction", label: "Manager instruction" }]))) : null,
+  state.replyTo ? el("p", {}, "Replying to comment #" + state.replyTo, " ",
+    el("button", { type: "button", onClick: function () { state.replyTo = null; render(); } }, "Cancel reply")) : null,
   label("Comment", el("textarea", { rows: "3", maxlength: "2000", value: state.draft, onInput: function (event) { state.draft = event.target.value; } })),
   state.people.length ? el("fieldset", { class: "collaboration-mentions" }, el("legend", {}, "Mention users"),
     state.people.map(function (person) {
@@ -2186,7 +2280,7 @@ function collaborationLeadView(id) {
       } catch (error) { threadState().error = error.message; if (S.view === "collaboration") render(); }
     } }, "Open private collaboration"),
     composer, state.error ? el("p", { class: "error" }, state.error) : null,
-    state.loading ? el("p", {}, "Loading...") : collaborationItems(state.items),
+    state.loading ? el("p", {}, "Loading...") : collaborationItems(state.items, function (item) { state.replyTo = item.id; render(); }),
     el("div", { class: "row" }, el("button", { disabled: state.page <= 1, onClick: function () { return loadCollaborationLead(id, state.page - 1); } }, "Previous"),
       el("span", {}, "Page " + state.page + " of " + Math.max(1, state.pages)),
       el("button", { disabled: state.page >= state.pages, onClick: function () { return loadCollaborationLead(id, state.page + 1); } }, "Next")));
@@ -2479,9 +2573,26 @@ function myDayView() {
   } }, label("Search your manager's customer registry", customerSearch), el("button", { type: "submit" }, "Search"),
   S.myDaySearchResults ? el("div", {},
     el("p", {}, S.myDaySearchResults.total + " results; showing up to 25."),
-    S.myDaySearchResults.items.length ? table(["Customer", "Contact", "Email", "Phone"], S.myDaySearchResults.items.map(function (record) {
-      return [record.company, record.contact || "—", record.email || "—", record.phone || "—"];
+    S.myDaySearchResults.items.length ? table(["Customer", "Contact", "Email", "Phone", "Conversation"], S.myDaySearchResults.items.map(function (record) {
+      return [record.company, record.contact || "—", record.email || "—", record.phone || "—",
+        S.config.features && S.config.features.COLLABORATION ? el("button", { type: "button", onClick: function () { return openCustomerConversation(record.id); } }, "Discuss") : ""];
     })) : el("p", {}, "No matching customers.")) : null) : null;
+  var productSearch = el("input", { type: "search", value: S.myDayProductSearch, placeholder: "Product name, code or category",
+    onInput: function (event) { S.myDayProductSearch = event.target.value; } });
+  var productSearchForm = S.myDayProductSearchOpen ? el("form", { onSubmit: function (event) {
+    event.preventDefault();
+    var query = S.myDayProductSearch.trim().toLowerCase();
+    if (!query) { S.err = "Enter a product name, code or category."; render(); return; }
+    S.myDayProductResults = S.products.filter(function (product) {
+      return product.active && [product.name, product.code, product.category].some(function (value) {
+        return String(value || "").toLowerCase().includes(query);
+      });
+    });
+    S.err = ""; render();
+  } }, label("Search active products", productSearch), el("button", { type: "submit" }, "Search products"),
+  S.myDayProductResults ? (S.myDayProductResults.length ? el("ul", {}, S.myDayProductResults.map(function (product) {
+    return el("li", {}, product.code + " · " + product.name + " · " + money(product.price));
+  })) : el("p", {}, "No matching active products.")) : null) : null;
   function dateText(due) {
     return due.length > 10 ? due.slice(0, 16).replace("T", " ") + " UTC" : due + " (time not set)";
   }
@@ -2504,56 +2615,93 @@ function myDayView() {
           task.kind === "followup" ? reason.value : undefined);
       } }, "Complete"),
       due,
-      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "reschedule", due.value); } }, "Reschedule"));
+      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "reschedule", due.value); } }, "Reschedule"),
+      el("input", { type: "text", maxlength: "1000", value: S.myDayNotes[task.key] || "", placeholder: "Add a note",
+        "aria-label": "Note for " + task.company, onInput: function (event) { S.myDayNotes[task.key] = event.target.value; } }),
+      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return addMyDayNote(task); } }, "Add Note"));
     return [task.priority, task.company, dateText(task.due_at), labels[task.kind], actions];
   }
   if (!d) return el("section", { class: "card" }, el("h2", {}, "My Day"),
     S.myDayError ? el("div", {}, el("p", { class: "error" }, "My Day could not be loaded: " + S.myDayError),
       el("button", { onClick: loadMyDay }, "Retry")) : el("p", {}, "Loading My Day..."));
+  var recentStart = new Date(Date.parse(d.today + "T00:00:00Z") - 6 * 86400000).toISOString().slice(0, 10);
+  var highIds = new Set(d.high_value.filter(function (lead) { return lead.value > 0; }).map(function (lead) { return lead.id; }));
   var groups = [
     ["Overdue Follow-Ups", d.tasks.filter(function (t) { return t.kind === "followup" && t.due_at.slice(0, 10) < d.today; })],
     ["Today's Follow-Ups", d.tasks.filter(function (t) { return t.kind === "followup" && t.due_at.slice(0, 10) === d.today; })],
-    ["Scheduled Calls", d.tasks.filter(function (t) { return t.kind === "call"; })],
-    ["Meetings", d.tasks.filter(function (t) { return t.kind === "meeting"; })],
+    ["Today's Calls and Overdue Calls", d.tasks.filter(function (t) { return t.kind === "call"; })],
+    ["Today's Meetings and Overdue Meetings", d.tasks.filter(function (t) { return t.kind === "meeting"; })],
     ["Demonstrations", d.tasks.filter(function (t) { return t.kind === "demo"; })],
     ["Proposal Follow-Ups", d.tasks.filter(function (t) { return t.kind === "proposal"; })],
     ["Closing Opportunities", d.tasks.filter(function (t) { return t.kind === "closing"; })],
     ["Lead Inactivity", d.tasks.filter(function (t) { return t.kind === "inactivity"; })],
-    ["Manager Assignments", d.tasks.filter(function (t) { return t.kind === "assignment"; })]
+    ["Manager Assignments", d.tasks.filter(function (t) { return t.kind === "assignment"; })],
+    ["High Priority Opportunities", d.tasks.filter(function (t) { return highIds.has(t.lead_id) && t.due_at.slice(0, 10) <= d.today; })],
+    ["Recently Assigned Leads", d.tasks.filter(function (t) {
+      return t.kind === "assignment" && t.created_at && t.created_at.slice(0, 10) >= recentStart && t.created_at.slice(0, 10) <= d.today;
+    })]
   ];
   var agenda = d.tasks.filter(function (t) { return t.due_at.slice(0, 10) === d.today; }).sort(function (a, b) {
     return (a.due_at.length === 10) - (b.due_at.length === 10) || a.due_at.localeCompare(b.due_at);
   });
+  var attention = d.attention;
+  function attentionList(title, leads) {
+    return el("details", {}, el("summary", {}, title + " (" + leads.length + ")"),
+      leads.length ? el("ul", {}, leads.map(function (lead) {
+        return el("li", {}, el("button", { type: "button", onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
+          " · " + money(lead.value));
+      })) : el("p", {}, "None."));
+  }
+  var productivity = S.coaching ? el("div", {},
+    el("p", {}, "Today's completion score: " + S.coaching.score + " / 100"),
+    ["day", "week", "month"].map(function (period) {
+      var p = S.coaching.periods[period];
+      return el("section", {}, el("h4", {}, period === "day" ? "Daily progress" : period === "week" ? "Weekly progress" : "Monthly progress"),
+        el("p", {}, "Tasks completed: " + (p.counts.tasks + p.counts.followups) +
+          " · Calls logged: " + p.counts.calls + " / " + p.targets.calls +
+          " · Follow-ups closed: " + p.counts.followups + " / " + p.targets.followups +
+          " · Meetings logged: " + p.counts.meetings + " / " + p.targets.meetings));
+    }),
+    el("p", { class: "muted" }, "The score uses five daily personal goals, including pipeline activity. Calls and meetings count logged activities, not scheduled or completed reminders.")) :
+    S.coachingError ? el("p", { class: "error" }, "Productivity could not be loaded: " + S.coachingError) : el("p", {}, "Loading productivity...");
   return el("div", { class: "my-day" },
     el("h2", {}, "My Day"),
     el("p", { class: "muted" }, "Dates and scheduled times are UTC. Date-only reminders do not have a time."),
+    el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Work"),
+      el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
+      groups.map(function (group) {
+        return el("details", { open: group[1].length > 0 },
+          el("summary", {}, group[0] + " (" + group[1].length + ")"),
+          group[1].length ? table(["Priority", "Customer", "Due (UTC)", "Action", "Quick actions"], group[1].map(taskRow)) : el("p", {}, "None."));
+      })),
     el("section", { class: "card", "aria-label": "Quick actions" }, el("h3", {}, "Quick Actions"),
       el("div", { class: "my-day-actions" },
         el("button", { onClick: function () { openForm(null); } }, "Create Lead"),
         el("button", { onClick: function () { quick("call"); } }, "Log Call"),
         el("button", { onClick: function () { quick("followup"); } }, "Schedule Follow-Up"),
         el("button", { onClick: function () { quick("meeting"); } }, "Create Meeting"),
-        el("button", { onClick: function () { S.myDaySearchOpen = !S.myDaySearchOpen; render(); } }, "Search Customer")),
-      searchForm),
+        el("button", { onClick: function () { S.myDaySearchOpen = !S.myDaySearchOpen; render(); } }, "Search Customer"),
+        el("button", { onClick: function () { S.myDayProductSearchOpen = !S.myDayProductSearchOpen; render(); } }, "Search Product")),
+      searchForm, productSearchForm),
+    el("section", { class: "card", "aria-label": "Productivity" }, el("h3", {}, "Productivity"), productivity),
     el("section", { class: "card", "aria-label": "Attention center" }, el("h3", {}, "Attention Center"),
       el("div", { class: "grid" },
         el("div", { class: "metric" }, el("strong", {}, groups[0][1].length), el("span", {}, "Overdue follow-ups")),
-        el("div", { class: "metric" }, el("strong", {}, groups[7][1].length), el("span", {}, "Leads without activity for 7 days")),
+        el("div", { class: "metric" }, el("strong", {}, attention ? attention.inactive.length : groups[7][1].length), el("span", {}, "Leads without update or activity for 7 days")),
         el("div", { class: "metric" }, el("strong", {}, groups[6][1].length), el("span", {}, "Upcoming closures")),
         el("div", { class: "metric" }, el("strong", {}, d.high_value.length), el("span", {}, "Highest-value open opportunities"))),
+      attention ? el("div", {},
+        attentionList("Opportunities missing close date", attention.missing_close),
+        attentionList("Stale opportunities (14+ days)", attention.stale),
+        attentionList("High-value opportunities at risk", attention.high_value_at_risk)) : null,
       d.high_value.length ? el("ul", {}, d.high_value.map(function (l) {
         return el("li", {}, el("button", { onClick: function () { return openMyDayLead(l.id); } }, l.company), " " + money(l.value));
       })) : null),
     el("section", { class: "card", "aria-label": "Today's agenda" }, el("h3", {}, "Today's Agenda"),
-      agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {}, dateText(t.due_at) + " · " + labels[t.kind] + " · " + t.company); })) :
-        el("p", {}, "No tasks due today.")),
-    el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Tasks"),
-      el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
-      groups.map(function (group) {
-        return el("details", { open: group[1].length > 0 },
-          el("summary", {}, group[0] + " (" + group[1].length + ")"),
-          group[1].length ? table(["Priority", "Customer", "Due (UTC)", "Action", "Quick actions"], group[1].map(taskRow)) : el("p", {}, "None."));
-      })));
+      agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {},
+        dateText(t.due_at) + " · " + labels[t.kind] + " · ",
+        el("button", { type: "button", onClick: function () { return openMyDayLead(t.lead_id); } }, t.company)); })) :
+        el("p", {}, "No tasks due today.")));
 }
 
 function managerDashboardView() {

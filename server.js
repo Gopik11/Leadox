@@ -325,8 +325,10 @@ db.exec([
   "CREATE INDEX IF NOT EXISTS idx_activities_actor_created ON activities(user_id, created_at, lead_id);",
   "CREATE TABLE IF NOT EXISTS collaboration_comments (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
-  "  lead_id INTEGER NOT NULL, company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id),",
-  "  kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL",
+  "  lead_id INTEGER, customer_record_id INTEGER, reply_to INTEGER REFERENCES collaboration_comments(id),",
+  "  company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL,",
+  "  CHECK ((lead_id IS NOT NULL AND customer_record_id IS NULL) OR (lead_id IS NULL AND customer_record_id IS NOT NULL))",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_comments_tenant_lead ON collaboration_comments(tenant_id, lead_id, id DESC);",
   "CREATE TRIGGER IF NOT EXISTS collaboration_comments_no_update BEFORE UPDATE ON collaboration_comments BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
@@ -516,6 +518,26 @@ function tableSql(table) {
 }
 
 const migration = db.transaction(function () {
+  if (!tableColumns("collaboration_comments").includes("customer_record_id")) {
+    db.exec([
+      "CREATE TABLE collaboration_comments_new (",
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+      "lead_id INTEGER, customer_record_id INTEGER, reply_to INTEGER REFERENCES collaboration_comments(id),",
+      "company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id),",
+      "kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL,",
+      "CHECK ((lead_id IS NOT NULL AND customer_record_id IS NULL) OR (lead_id IS NULL AND customer_record_id IS NOT NULL)));",
+      "INSERT INTO collaboration_comments_new (id,tenant_id,lead_id,company_snapshot,author_id,kind,body,created_at)",
+      "SELECT id,tenant_id,lead_id,company_snapshot,author_id,kind,body,created_at FROM collaboration_comments;",
+      "DROP TRIGGER IF EXISTS collaboration_mentions_tenant_insert;",
+      "DROP TRIGGER IF EXISTS collaboration_notifications_tenant_insert;",
+      "DROP TABLE collaboration_comments;",
+      "ALTER TABLE collaboration_comments_new RENAME TO collaboration_comments;",
+      "CREATE INDEX idx_collaboration_comments_tenant_lead ON collaboration_comments(tenant_id,lead_id,id DESC);",
+      "CREATE TRIGGER collaboration_comments_no_update BEFORE UPDATE ON collaboration_comments BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+      "CREATE TRIGGER collaboration_comments_no_delete BEFORE DELETE ON collaboration_comments BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;"
+    ].join("\n"));
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_collaboration_comments_tenant_customer ON collaboration_comments(tenant_id,customer_record_id,id DESC)");
   if (tableSql("my_day_events").indexOf("'demo'") < 0) {
     db.exec([
       "CREATE TABLE my_day_events_new (",
@@ -715,7 +737,11 @@ db.exec([
 ].join("\n"));
 db.exec([
   "CREATE TRIGGER IF NOT EXISTS collaboration_comments_tenant_insert BEFORE INSERT ON collaboration_comments",
-  "WHEN NOT EXISTS (SELECT 1 FROM leads l JOIN users u ON u.id = NEW.author_id AND u.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND l.tenant_id = NEW.tenant_id)",
+  "WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.author_id AND u.tenant_id = NEW.tenant_id) OR",
+  "(NEW.lead_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM leads l WHERE l.id = NEW.lead_id AND l.tenant_id = NEW.tenant_id)) OR",
+  "(NEW.customer_record_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM customer_records c WHERE c.id = NEW.customer_record_id AND c.tenant_id = NEW.tenant_id)) OR",
+  "(NEW.reply_to IS NOT NULL AND NOT EXISTS (SELECT 1 FROM collaboration_comments p WHERE p.id = NEW.reply_to AND p.tenant_id = NEW.tenant_id",
+  "AND p.lead_id IS NEW.lead_id AND p.customer_record_id IS NEW.customer_record_id))",
   "BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary violation'); END;",
   "CREATE TRIGGER IF NOT EXISTS collaboration_mentions_tenant_insert BEFORE INSERT ON collaboration_mentions",
   "WHEN NOT EXISTS (SELECT 1 FROM collaboration_comments c JOIN users u ON u.id = NEW.user_id AND u.tenant_id = c.tenant_id WHERE c.id = NEW.comment_id)",
@@ -3578,75 +3604,117 @@ function collaborationPeople(user, lead) {
   ).all(user.tenant_id, user.id, lead.owner_id, lead.owner_id, user.tenant_id);
 }
 
+function collaborationCustomer(user, id) {
+  const record = db.prepare("SELECT id, tenant_id, manager_id, assigned_to, company FROM customer_records WHERE id = ? AND tenant_id = ?")
+    .get(id, user.tenant_id);
+  if (!record || !customerRecordVisible(record, user)) throw new HttpError(404, "Customer record not found");
+  return record;
+}
+
+function customerCollaborationPeople(user, record) {
+  return db.prepare("SELECT id, name, role FROM users WHERE tenant_id = ? AND active = 1 AND must_change_password = 0 AND id <> ? " +
+    "AND (role IN ('admin','viewer') OR (role = 'manager' AND id = ?) OR (role = 'sales' AND manager_id = ?)) ORDER BY name, id")
+    .all(user.tenant_id, user.id, record.manager_id, record.manager_id);
+}
+
+function customerCollaborationScope(user) {
+  if (user.role === "admin" || user.role === "viewer") return { sql: "cr.tenant_id = ?", params: [user.tenant_id] };
+  return { sql: "cr.tenant_id = ? AND cr.manager_id = ?", params: [user.tenant_id, user.role === "manager" ? user.id : (user.manager_id || null)] };
+}
+
 app.get("/api/leads/:id/collaboration/people", auth, h(function (req, res) {
   requireCollaboration(req.user);
   res.json(collaborationPeople(req.user, collaborationLead(req.user, idParam(req))));
 }));
 
-app.post("/api/leads/:id/collaboration/comments", auth, h(function (req, res) {
+app.get("/api/customer-records/:id/collaboration/people", auth, h(function (req, res) {
   requireCollaboration(req.user);
-  const id = idParam(req);
-  const body = bodyObject(req);
+  res.json(customerCollaborationPeople(req.user, collaborationCustomer(req.user, idParam(req))));
+}));
+
+function postCollaborationComment(user, id, body, customer) {
   if (!["comment", "instruction"].includes(body.kind)) throw new HttpError(400, "Choose comment or instruction");
-  if (body.kind === "instruction" && !["admin", "manager"].includes(req.user.role)) throw new HttpError(403, "Only managers and admins can give instructions");
+  if (body.kind === "instruction" && !["admin", "manager"].includes(user.role)) throw new HttpError(403, "Only managers and admins can give instructions");
   if (typeof body.body !== "string" || !body.body.trim() || body.body.trim().length > 2000) throw new HttpError(400, "Enter a comment of 1 to 2,000 characters");
   if (!Array.isArray(body.mentions) || body.mentions.length > 50 ||
       body.mentions.some(function (value) { return !Number.isSafeInteger(value) || value <= 0; }) ||
       new Set(body.mentions).size !== body.mentions.length) throw new HttpError(400, "Select up to 50 distinct users to mention");
-  const result = db.transaction(function () {
-    const lead = collaborationLead(req.user, id);
-    const eligible = new Set(collaborationPeople(req.user, lead).map(function (person) { return person.id; }));
-    if (body.mentions.some(function (value) { return !eligible.has(value); })) throw new HttpError(400, "A mentioned user cannot access this lead");
+  if (body.reply_to != null && (!Number.isSafeInteger(body.reply_to) || body.reply_to <= 0)) throw new HttpError(400, "Invalid reply");
+  return db.transaction(function () {
+    const record = customer ? collaborationCustomer(user, id) : collaborationLead(user, id);
+    const eligible = new Set((customer ? customerCollaborationPeople(user, record) : collaborationPeople(user, record)).map(function (person) { return person.id; }));
+    if (body.mentions.some(function (value) { return !eligible.has(value); })) throw new HttpError(400, "A mentioned user cannot access this record");
+    if (body.reply_to != null && !db.prepare("SELECT id FROM collaboration_comments WHERE id = ? AND tenant_id = ? AND lead_id IS ? AND customer_record_id IS ?")
+      .get(body.reply_to, user.tenant_id, customer ? null : id, customer ? id : null)) throw new HttpError(400, "Reply must reference this conversation");
     const stamp = now();
-    const comment = db.prepare("INSERT INTO collaboration_comments (tenant_id, lead_id, company_snapshot, author_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(req.user.tenant_id, id, lead.company, req.user.id, body.kind, body.body.trim(), stamp);
+    const comment = db.prepare("INSERT INTO collaboration_comments (tenant_id, lead_id, customer_record_id, reply_to, company_snapshot, author_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(user.tenant_id, customer ? null : id, customer ? id : null, body.reply_to || null, record.company, user.id, body.kind, body.body.trim(), stamp);
     const commentId = Number(comment.lastInsertRowid);
     const mention = db.prepare("INSERT INTO collaboration_mentions (comment_id, user_id) VALUES (?, ?)");
     const notify = db.prepare("INSERT INTO collaboration_notifications (tenant_id, user_id, comment_id, kind, created_at) VALUES (?, ?, ?, ?, ?)");
     function notifyUser(userId, kind) {
-      try { notify.run(req.user.tenant_id, userId, commentId, kind, stamp); }
+      try { notify.run(user.tenant_id, userId, commentId, kind, stamp); }
       catch (error) { throw new Error("Unable to record collaboration notification", { cause: error }); }
     }
+    const ownerId = customer ? record.assigned_to : record.owner_id;
     body.mentions.forEach(function (userId) {
       mention.run(commentId, userId);
-      notifyUser(userId, body.kind === "instruction" && userId === lead.owner_id ? "instruction" : "mention");
+      notifyUser(userId, body.kind === "instruction" && userId === ownerId ? "instruction" : "mention");
     });
-    if (body.kind === "instruction" && eligible.has(lead.owner_id) && !body.mentions.includes(lead.owner_id)) {
-      notifyUser(lead.owner_id, "instruction");
+    if (body.kind === "instruction" && eligible.has(ownerId) && !body.mentions.includes(ownerId)) {
+      notifyUser(ownerId, "instruction");
     }
     return commentId;
   })();
-  res.status(201).json({ id: result });
+}
+
+app.post("/api/leads/:id/collaboration/comments", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  res.status(201).json({ id: postCollaborationComment(req.user, idParam(req), bodyObject(req), false) });
+}));
+
+app.post("/api/customer-records/:id/collaboration/comments", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  res.status(201).json({ id: postCollaborationComment(req.user, idParam(req), bodyObject(req), true) });
 }));
 
 app.get("/api/collaboration/comments", auth, h(function (req, res) {
   requireCollaboration(req.user);
   const scope = userScope(req.user, "l");
+  const customerScope = customerCollaborationScope(req.user);
   const page = positiveInt(req.query.page, 1, "Page", 1000000);
   const pageSize = positiveInt(req.query.page_size, 25, "Page size", 100);
   const q = str(req.query.q, 200);
-  const params = [req.user.tenant_id, ...scope.params];
-  let visible = "(" + scope.sql;
-  if (req.user.role === "admin") { visible += " OR (l.id IS NULL AND c.tenant_id = ?)"; params.push(req.user.tenant_id); }
+  const params = [req.user.tenant_id, ...scope.params, ...customerScope.params];
+  let visible = "((" + scope.sql + ") OR (" + customerScope.sql + ")";
+  if (req.user.role === "admin") { visible += " OR ((c.lead_id IS NOT NULL AND l.id IS NULL) OR (c.customer_record_id IS NOT NULL AND cr.id IS NULL))"; }
   visible += ")";
   let where = " WHERE c.tenant_id = ? AND " + visible;
   if (req.query.lead_id !== undefined) {
+    if (req.query.customer_record_id !== undefined) throw new HttpError(400, "Choose one conversation record");
     const leadId = positiveInt(req.query.lead_id, null, "Lead", Number.MAX_SAFE_INTEGER);
     collaborationLead(req.user, leadId);
     where += " AND c.lead_id = ?"; params.push(leadId);
   }
+  if (req.query.customer_record_id !== undefined) {
+    const customerId = positiveInt(req.query.customer_record_id, null, "Customer", Number.MAX_SAFE_INTEGER);
+    collaborationCustomer(req.user, customerId);
+    where += " AND c.customer_record_id = ?"; params.push(customerId);
+  }
   if (q) {
     where += " AND (instr(lower(c.body), lower(?)) > 0 OR instr(lower(c.company_snapshot), lower(?)) > 0 " +
-      "OR instr(lower(COALESCE(l.company, '')), lower(?)) > 0 OR instr(lower(u.name), lower(?)) > 0 " +
+      "OR instr(lower(COALESCE(l.company, cr.company, '')), lower(?)) > 0 OR instr(lower(u.name), lower(?)) > 0 " +
       "OR EXISTS (SELECT 1 FROM collaboration_mentions sm JOIN users su ON su.id = sm.user_id " +
       "WHERE sm.comment_id = c.id AND instr(lower(su.name), lower(?)) > 0))";
     params.push(q, q, q, q, q);
   }
   const from = " FROM collaboration_comments c LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id" +
+    " LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id" +
     " JOIN users u ON u.id = c.author_id AND u.tenant_id = c.tenant_id";
   const total = db.prepare("SELECT COUNT(*) AS count" + from + where).get(...params).count;
-  const items = db.prepare("SELECT c.id, c.lead_id, COALESCE(l.company, c.company_snapshot) AS company, " +
-    "CASE WHEN l.id IS NULL THEN 1 ELSE 0 END AS deleted_lead, c.kind, c.body, c.created_at, u.name AS author_name, " +
+  const items = db.prepare("SELECT c.id, c.lead_id, c.customer_record_id, c.reply_to, COALESCE(l.company, cr.company, c.company_snapshot) AS company, " +
+    "CASE WHEN c.lead_id IS NOT NULL AND l.id IS NULL THEN 1 ELSE 0 END AS deleted_lead, " +
+    "CASE WHEN c.customer_record_id IS NOT NULL AND cr.id IS NULL THEN 1 ELSE 0 END AS deleted_customer, c.kind, c.body, c.created_at, u.name AS author_name, " +
     "(SELECT group_concat(mu.name, ', ') FROM collaboration_mentions m JOIN users mu ON mu.id = m.user_id WHERE m.comment_id = c.id) AS mentioned_names" +
     from + where + " ORDER BY c.id DESC LIMIT ? OFFSET ?").all(...params, pageSize, (page - 1) * pageSize);
   res.json({ items: items, total: total, page: page, pages: Math.ceil(total / pageSize) });
@@ -3655,22 +3723,27 @@ app.get("/api/collaboration/comments", auth, h(function (req, res) {
 app.get("/api/collaboration/notifications", auth, h(function (req, res) {
   requireCollaboration(req.user);
   const scope = userScope(req.user, "l");
+  const customerScope = customerCollaborationScope(req.user);
   const from = " FROM collaboration_notifications n JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
-    "JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id WHERE n.tenant_id = ? AND n.user_id = ? AND " + scope.sql;
-  const params = [req.user.tenant_id, req.user.id, ...scope.params];
+    "LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id " +
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND ((" + scope.sql + ") OR (" + customerScope.sql + "))";
+  const params = [req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params];
   const unread = db.prepare("SELECT COUNT(*) AS count" + from + " AND n.read_at IS NULL").get(...params).count;
-  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, c.lead_id, l.company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
+  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, c.lead_id, c.customer_record_id, COALESCE(l.company, cr.company) AS company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
   res.json({ items: items, unread_count: unread, limit: 100 });
 }));
 
 app.patch("/api/collaboration/notifications/:id/read", auth, h(function (req, res) {
   requireCollaboration(req.user);
   const scope = userScope(req.user, "l");
+  const customerScope = customerCollaborationScope(req.user);
   const notification = db.prepare("SELECT n.id FROM collaboration_notifications n " +
     "JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
-    "JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
-    "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND " + scope.sql)
-    .get(idParam(req), req.user.tenant_id, req.user.id, ...scope.params);
+    "LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id " +
+    "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND ((" + scope.sql + ") OR (" + customerScope.sql + "))")
+    .get(idParam(req), req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params);
   if (!notification) throw new HttpError(404, "Notification not found");
   db.prepare("UPDATE collaboration_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND user_id = ?")
     .run(now(), notification.id, req.user.id);
@@ -3956,7 +4029,7 @@ app.get("/api/calendar", auth, h(function (req, res) {
     "FROM my_day_events e JOIN leads l ON l.id = e.lead_id AND e.assigned_to = l.owner_id " +
     "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
     "WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") " +
-    "AND e.kind IN ('call','meeting','demo','proposal') AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
+    "AND e.kind IN ('call','meeting','demo','proposal','assignment') AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
     "AND substr(e.due_at,1,10) >= ? AND substr(e.due_at,1,10) <= ?"
   ).all(...scope.params, from, to).forEach(function (event) {
     events.push({ id: "event:" + event.id, type: event.kind, lead_id: event.lead_id, company: event.company,
@@ -4037,7 +4110,7 @@ function myDayTasks(user) {
   ).all(user.tenant_id, user.id, user.id);
   const stateMap = new Map(states.map(function (s) { return [s.kind + ":" + s.lead_id + ":" + s.source, s]; }));
   const tasks = [];
-  function add(kind, lead, source, due, eventId) {
+  function add(kind, lead, source, due, eventId, createdAt) {
     const key = kind + ":" + lead.id + ":" + source;
     const state = stateMap.get(key);
     if (state && state.completed_at) return;
@@ -4045,7 +4118,7 @@ function myDayTasks(user) {
     const cutoff = kind === "closing" ? closeLimit : today;
     if (due.slice(0, 10) > cutoff) return;
     tasks.push({ key: key, kind: kind, lead_id: lead.id, company: lead.company, phone: lead.phone,
-      email: lead.email, value: lead.value, due_at: due, event_id: eventId || null,
+      email: lead.email, value: lead.value, due_at: due, event_id: eventId || null, created_at: createdAt || null,
       priority: due.slice(0, 10) < today ? "High" : kind === "closing" ? "Medium" : "Normal" });
   }
   leads.forEach(function (lead) {
@@ -4060,12 +4133,28 @@ function myDayTasks(user) {
     "WHERE l.tenant_id = ? AND l.owner_id = ? AND e.assigned_to = ? AND e.completed_at IS NULL AND e.cancelled_at IS NULL AND e.due_at < ?"
   ).all(user.tenant_id, user.id, user.id, tomorrow).forEach(function (event) {
     const lead = byId.get(event.lead_id);
-    if (lead) add(event.kind, lead, String(event.id), event.due_at, event.id);
+    if (lead) add(event.kind, lead, String(event.id), event.due_at, event.id, event.created_at);
   });
   tasks.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.company.localeCompare(b.company) || a.key.localeCompare(b.key); });
+  const currentTime = Date.parse(now());
+  function lastChange(lead) {
+    return lead.last_activity && lead.last_activity > lead.updated_at ? lead.last_activity : lead.updated_at;
+  }
+  function inactiveFor(lead, days) {
+    return currentTime - Date.parse(lastChange(lead)) >= days * 86400000;
+  }
+  function summary(lead) { return { id: lead.id, company: lead.company, value: lead.value }; }
+  const highValue = leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5);
   return { today: today, tasks: tasks,
-    high_value: leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5)
-      .map(function (lead) { return { id: lead.id, company: lead.company, value: lead.value }; }),
+    high_value: highValue.map(summary),
+    attention: {
+      inactive: leads.filter(function (lead) { return inactiveFor(lead, 7); }).map(summary),
+      missing_close: leads.filter(function (lead) { return !lead.expected_close_date; }).map(summary),
+      stale: leads.filter(function (lead) { return inactiveFor(lead, 14); }).map(summary),
+      high_value_at_risk: highValue.filter(function (lead) {
+        return lead.value > 0 && (inactiveFor(lead, 7) || (lead.next_followup && lead.next_followup < today));
+      }).map(summary)
+    },
     whatsapp_enabled: featureEnabled(user.tenant_id, "WHATSAPP") };
 }
 

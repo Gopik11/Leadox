@@ -876,7 +876,24 @@ test("migrates an existing single-tenant database without orphaning business dat
     proc.kill();
     await once(proc, "exit");
     const featureEraDb = new Database(legacyPath);
+    featureEraDb.pragma("foreign_keys = OFF");
     featureEraDb.exec(
+      "INSERT INTO collaboration_comments(id,tenant_id,lead_id,company_snapshot,author_id,kind,body,created_at) " +
+      "VALUES(42,1,1,'Legacy opportunity',3,'comment','Existing discussion','2026-01-01T00:00:00Z');" +
+      "INSERT INTO collaboration_mentions(comment_id,user_id) VALUES(42,1);" +
+      "INSERT INTO collaboration_notifications(tenant_id,user_id,comment_id,kind,created_at) VALUES(1,1,42,'mention','2026-01-01T00:00:00Z');" +
+      "CREATE TABLE collaboration_comments_old (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id), " +
+      "lead_id INTEGER NOT NULL, company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id), " +
+      "kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL);" +
+      "INSERT INTO collaboration_comments_old SELECT id,tenant_id,lead_id,company_snapshot,author_id,kind,body,created_at FROM collaboration_comments;" +
+      "DROP TRIGGER collaboration_mentions_tenant_insert; DROP TRIGGER collaboration_notifications_tenant_insert;" +
+      "DROP TABLE collaboration_comments; ALTER TABLE collaboration_comments_old RENAME TO collaboration_comments;" +
+      "CREATE TRIGGER collaboration_mentions_tenant_insert BEFORE INSERT ON collaboration_mentions " +
+      "WHEN NOT EXISTS (SELECT 1 FROM collaboration_comments c JOIN users u ON u.id=NEW.user_id AND u.tenant_id=c.tenant_id WHERE c.id=NEW.comment_id) " +
+      "BEGIN SELECT RAISE(ABORT,'collaboration tenant boundary violation'); END;" +
+      "CREATE TRIGGER collaboration_notifications_tenant_insert BEFORE INSERT ON collaboration_notifications " +
+      "WHEN NOT EXISTS (SELECT 1 FROM collaboration_comments c JOIN users u ON u.id=NEW.user_id AND u.tenant_id=c.tenant_id WHERE c.id=NEW.comment_id AND c.tenant_id=NEW.tenant_id) " +
+      "BEGIN SELECT RAISE(ABORT,'collaboration tenant boundary violation'); END;" +
       "CREATE TABLE my_day_events_old (id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE, " +
       "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','proposal','assignment')), " +
       "due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id), " +
@@ -906,6 +923,15 @@ test("migrates an existing single-tenant database without orphaning business dat
     assert.equal(retainedFeatures.history.total, 1);
     assert.equal(retainedFeatures.history.items[0].new_override, 1);
     const restartedDb = new Database(legacyPath);
+    assert.deepEqual(restartedDb.prepare("SELECT id,lead_id,customer_record_id,reply_to,body FROM collaboration_comments WHERE id = 42").get(),
+      { id: 42, lead_id: 1, customer_record_id: null, reply_to: null, body: "Existing discussion" });
+    assert.equal(restartedDb.prepare("SELECT COUNT(*) AS n FROM collaboration_mentions WHERE comment_id=42").get().n, 1);
+    assert.equal(restartedDb.prepare("SELECT COUNT(*) AS n FROM collaboration_notifications WHERE comment_id=42").get().n, 1);
+    assert.deepEqual(restartedDb.pragma("foreign_key_check"), []);
+    assert.throws(function () { restartedDb.prepare("DELETE FROM collaboration_comments WHERE id=42").run(); }, /append-only/);
+    const foreignAdmin = restartedDb.prepare("SELECT id FROM users WHERE tenant_id = ? AND role = 'admin'").get(workspace.id).id;
+    assert.throws(function () { restartedDb.prepare("INSERT INTO collaboration_mentions(comment_id,user_id) VALUES(42,?)").run(foreignAdmin); }, /tenant boundary/);
+    assert.throws(function () { restartedDb.prepare("INSERT INTO collaboration_notifications(tenant_id,user_id,comment_id,kind,created_at) VALUES(1,?,42,'mention',?)").run(foreignAdmin, legacyTimestamp); }, /tenant boundary/);
     assert.deepEqual(restartedDb.prepare("SELECT kind, due_at, source_date FROM my_day_events").get(),
       { kind: "proposal", due_at: "2026-01-04", source_date: "2026-01-01" });
     restartedDb.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, created_at, created_by) VALUES (1, 3, 'demo', ?, ?, 3)")
@@ -920,6 +946,8 @@ test("migrates an existing single-tenant database without orphaning business dat
     proc = spawn(process.execPath, ["server.js"], legacyOptions);
     await waitReady(proc, url);
     const idempotentDb = new Database(legacyPath);
+    assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM collaboration_comments WHERE id = 42").get().count, 1);
+    assert.deepEqual(idempotentDb.pragma("foreign_key_check"), []);
     assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 2);
     assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE action = 'subscription_created'").get().count, 2);
     assert.equal(idempotentDb.prepare("SELECT COUNT(*) AS count FROM platform_activity WHERE event_type = 'SUBSCRIPTION_CREATED'").get().count, 2);
@@ -1623,7 +1651,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const assigned = await json(assignedResponse);
   const agingDb = new Database(dbPath);
   try {
-    const old = new Date(Date.now() - 9 * 86400000).toISOString();
+    const old = new Date(Date.now() - 15 * 86400000).toISOString();
     agingDb.prepare("UPDATE leads SET created_at = ?, updated_at = ? WHERE id = ?").run(old, old, assigned.id);
     agingDb.prepare("UPDATE activities SET created_at = ? WHERE lead_id = ?").run(old, assigned.id);
   } finally { agingDb.close(); }
@@ -1632,6 +1660,11 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   let myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
   assert.deepEqual(myDay.tasks.filter(function (task) { return task.lead_id === assigned.id; }).map(function (task) { return task.kind; }).sort(),
     ["assignment", "closing", "followup", "inactivity"]);
+  assert.ok(myDay.attention.inactive.some(function (item) { return item.id === assigned.id; }));
+  assert.ok(myDay.attention.stale.some(function (item) { return item.id === assigned.id; }));
+  assert.ok(myDay.attention.high_value_at_risk.some(function (item) { return item.id === assigned.id; }));
+  assert.ok(!myDay.attention.missing_close.some(function (item) { return item.id === assigned.id; }));
+  assert.ok(myDay.tasks.find(function (item) { return item.lead_id === assigned.id && item.kind === "assignment"; }).created_at);
   const inactivity = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "inactivity"; });
   let notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
   const alertKinds = notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).map(function (item) { return item.kind; }).sort();
@@ -1646,6 +1679,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal((await request("/api/notifications/preferences", "PATCH", { email_enabled: true }, salesCookie)).status, 409);
   assert.equal((await request("/api/notifications")).status, 401);
   assert.ok(!(await json(await request("/api/my-day", "GET", undefined, tenantSalesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id; }));
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, tenantSalesCookie))).attention.stale.some(function (item) { return item.id === assigned.id; }));
   assert.equal((await request("/api/my-day/actions", "POST", { key: inactivity.key, action: "complete" }, tenantSalesCookie)).status, 409);
   assert.equal((await request("/api/my-day/actions", "POST", { key: inactivity.key, action: "reschedule", due_at: today }, salesCookie)).status, 200);
   myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
@@ -1667,7 +1701,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const calendarUrl = "/api/calendar?from=" + yesterday + "&to=" + today;
   const ownCalendar = await json(await request(calendarUrl, "GET", undefined, salesCookie));
   assert.equal(ownCalendar.timezone, "UTC");
-  assert.ok(["followup", "closing", "call", "meeting", "demo", "proposal"].every(function (kind) {
+  assert.ok(["followup", "closing", "call", "meeting", "demo", "proposal", "assignment"].every(function (kind) {
     return ownCalendar.events.some(function (event) { return event.lead_id === assigned.id && event.type === kind; });
   }));
   assert.equal(ownCalendar.events.find(function (event) { return event.lead_id === assigned.id && event.type === "followup"; }).all_day, true);
@@ -1714,6 +1748,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const deferredResponse = await request("/api/leads", "POST", Object.assign({}, actionBody, { followup_defer_reason: "Waiting for customer" }), salesCookie);
   assert.equal(deferredResponse.status, 201);
   const deferred = await json(deferredResponse);
+  assert.ok((await json(await request("/api/my-day", "GET", undefined, salesCookie))).attention.missing_close.some(function (item) { return item.id === deferred.id; }));
   let review = await json(await request(calendarUrl, "GET", undefined, salesCookie));
   assert.ok(review.undated_actions.some(function (row) { return row.id === deferred.id && row.followup_defer_reason === "Waiting for customer"; }));
   assert.ok(!(await json(await request(calendarUrl, "GET", undefined, otherCookie))).undated_actions.some(function (row) { return row.id === deferred.id; }));
@@ -1753,6 +1788,44 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal(collaborationLeadResponse.status, 201);
   const collaborationLead = await json(collaborationLeadResponse);
   const commentsUrl = "/api/leads/" + collaborationLead.id + "/collaboration/comments";
+  const customerDb = new Database(dbPath);
+  let customerId, otherCustomerId;
+  try {
+    const insertCustomer = customerDb.prepare("INSERT INTO customer_records (tenant_id,manager_id,company,assigned_to,created_at,updated_at) VALUES (?,?,?,?,?,?)");
+    const stamp = new Date().toISOString();
+    customerId = Number(insertCustomer.run(1, manager.id, "Shared Customer", sales.id, stamp, stamp).lastInsertRowid);
+    otherCustomerId = Number(insertCustomer.run(1, otherManager.id, "Other Customer", otherSales.id, stamp, stamp).lastInsertRowid);
+  } finally { customerDb.close(); }
+  const customerUrl = "/api/customer-records/" + customerId + "/collaboration";
+  assert.ok((await json(await request(customerUrl + "/people", "GET", undefined, salesCookie))).some(function (person) { return person.id === manager.id; }));
+  assert.equal((await request(customerUrl + "/people", "GET", undefined, otherCookie)).status, 404);
+  assert.equal((await request(customerUrl + "/people", "GET", undefined, tenantSalesCookie)).status, 404);
+  const customerPost = await request(customerUrl + "/comments", "POST", { kind: "instruction", body: "Please call Friday", mentions: [sales.id] }, managerCookie);
+  assert.equal(customerPost.status, 201);
+  const customerComment = await json(customerPost);
+  const reply = await request(customerUrl + "/comments", "POST", { kind: "comment", body: "Will call", mentions: [manager.id], reply_to: customerComment.id }, salesCookie);
+  assert.equal(reply.status, 201);
+  assert.equal((await request("/api/customer-records/" + otherCustomerId + "/collaboration/comments", "POST",
+    { kind: "comment", body: "Invalid reply", mentions: [], reply_to: customerComment.id }, adminCookie)).status, 400);
+  const customerCommentsUrl = "/api/collaboration/comments?customer_record_id=" + customerId;
+  const customerComments = await json(await request(customerCommentsUrl, "GET", undefined, salesCookie));
+  assert.equal(customerComments.total, 2);
+  assert.ok(customerComments.items.some(function (item) { return item.reply_to === customerComment.id && item.customer_record_id === customerId; }));
+  assert.equal((await request(customerCommentsUrl, "GET", undefined, otherCookie)).status, 404);
+  assert.equal((await request(customerCommentsUrl, "GET", undefined, tenantSalesCookie)).status, 404);
+  assert.ok(!(await json(await request("/api/collaboration/comments?q=call%20Friday", "GET", undefined, otherCookie))).items.length);
+  const customerAlert = (await json(await request("/api/collaboration/notifications", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.customer_record_id === customerId && item.kind === "instruction"; });
+  assert.ok(customerAlert);
+  assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", {}, otherCookie)).status, 404);
+  assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await request(customerUrl + "/comments", "POST", { kind: "comment", body: "Invalid mention", mentions: [otherSales.id] }, salesCookie)).status, 400);
+  const reassignmentDb = new Database(dbPath);
+  try { reassignmentDb.prepare("UPDATE customer_records SET manager_id=?, assigned_to=? WHERE id=?").run(otherManager.id, otherSales.id, customerId); }
+  finally { reassignmentDb.close(); }
+  assert.equal((await request(customerCommentsUrl, "GET", undefined, salesCookie)).status, 404);
+  assert.ok(!(await json(await request("/api/collaboration/notifications", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === customerAlert.id; }));
+  assert.equal((await json(await request(customerCommentsUrl, "GET", undefined, otherCookie))).total, 2);
   const people = await json(await request("/api/leads/" + collaborationLead.id + "/collaboration/people", "GET", undefined, salesCookie));
   assert.ok(people.some(function (person) { return person.id === manager.id; }));
   assert.ok(!people.some(function (person) { return person.id === otherSales.id || person.id === tenantManager.id; }));
