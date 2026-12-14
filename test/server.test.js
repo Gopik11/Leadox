@@ -1122,6 +1122,9 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   const marketingResponse = await requestWithHost(baseUrl, "/", "www.leadox.cloud");
   assert.equal(marketingResponse.status, 200);
   assert.match(marketingResponse.body, /A clearer path from lead to close/);
+  assert.match(marketingResponse.body, /GUIDED ONBOARDING/);
+  assert.match(marketingResponse.body, /Workspaces are provisioned by a LeadOx Superadmin/);
+  assert.match(marketingResponse.body, /href="https:\/\/app\.leadox\.cloud\/"/);
   const marketingApiResponse = await requestWithHost(baseUrl, "/api/health", "www.leadox.cloud");
   assert.equal(marketingApiResponse.status, 404);
 
