@@ -446,8 +446,8 @@ db.exec([
   "CREATE TABLE IF NOT EXISTS my_day_events (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
   "  assigned_to INTEGER NOT NULL REFERENCES users(id),",
-  "  kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment')),",
-  "  due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment','meeting_review','stage_review','instruction_review')),",
+  "  due_at TEXT NOT NULL, source_date TEXT, source_ref TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
   "  completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);",
@@ -518,6 +518,11 @@ function tableSql(table) {
 }
 
 const migration = db.transaction(function () {
+  ["reminder_notifications", "collaboration_notifications", "collaboration_thread_notifications"].forEach(function (table) {
+    const columns = tableColumns(table);
+    addColumn(table, columns, "dismissed_at", "TEXT");
+    addColumn(table, columns, "pinned_at", "TEXT");
+  });
   if (!tableColumns("collaboration_comments").includes("customer_record_id")) {
     db.exec([
       "CREATE TABLE collaboration_comments_new (",
@@ -538,14 +543,16 @@ const migration = db.transaction(function () {
     ].join("\n"));
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_collaboration_comments_tenant_customer ON collaboration_comments(tenant_id,customer_record_id,id DESC)");
-  if (tableSql("my_day_events").indexOf("'demo'") < 0) {
+  if (tableSql("my_day_events").indexOf("'instruction_review'") < 0) {
+    const hasEventSourceRef = tableColumns("my_day_events").includes("source_ref");
     db.exec([
       "CREATE TABLE my_day_events_new (",
       "id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
-      "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment')),",
-      "due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
+      "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment','meeting_review','stage_review','instruction_review')),",
+      "due_at TEXT NOT NULL, source_date TEXT, source_ref TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
       "completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT);",
-      "INSERT INTO my_day_events_new SELECT id, lead_id, assigned_to, kind, due_at, source_date, created_at, created_by, completed_at, completed_by, cancelled_at FROM my_day_events;",
+      "INSERT INTO my_day_events_new (id, lead_id, assigned_to, kind, due_at, source_date, source_ref, created_at, created_by, completed_at, completed_by, cancelled_at)",
+      "SELECT id, lead_id, assigned_to, kind, due_at, source_date, " + (hasEventSourceRef ? "source_ref" : "NULL") + ", created_at, created_by, completed_at, completed_by, cancelled_at FROM my_day_events;",
       "DROP TABLE my_day_events;",
       "ALTER TABLE my_day_events_new RENAME TO my_day_events;",
       "CREATE INDEX idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);"
@@ -2786,15 +2793,29 @@ function managerDashboard(user) {
 }
 
 function logActivity(leadId, userId, type, note) {
-  db.prepare("INSERT INTO activities (lead_id, user_id, type, note, created_at) VALUES (?, ?, ?, ?, ?)").run(leadId, userId, type, note, now());
+  return Number(db.prepare("INSERT INTO activities (lead_id, user_id, type, note, created_at) VALUES (?, ?, ?, ?, ?)").run(leadId, userId, type, note, now()).lastInsertRowid);
 }
 
 function recordStageTransition(leadId, fromStage, toStage, actorId, timestamp) {
   try {
-    db.prepare("INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, actor_id, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(leadId, fromStage, toStage, actorId, timestamp);
+    return Number(db.prepare("INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, actor_id, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(leadId, fromStage, toStage, actorId, timestamp).lastInsertRowid);
   } catch (error) {
     throw new Error("Unable to record lead stage history", { cause: error });
+  }
+}
+
+function recordAutomaticReview(leadId, actor, kind, sourceRef, timestamp) {
+  const lead = db.prepare("SELECT l.owner_id FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "WHERE l.id = ? AND l.tenant_id = ? AND l.stage IN (" + OPEN_STAGE_SQL + ") AND u.role = 'sales'")
+    .get(leadId, actor.tenant_id);
+  if (!lead) return;
+  const due = new Date(Date.parse(timestamp.slice(0, 10) + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  try {
+    db.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, source_ref, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(leadId, lead.owner_id, kind, due, sourceRef, timestamp, actor.id);
+  } catch (error) {
+    throw new Error("Unable to record automatic review", { cause: error });
   }
 }
 
@@ -3590,6 +3611,24 @@ function requireCollaboration(user) {
   if (!featureEnabled(user.tenant_id, "COLLABORATION")) throw new HttpError(403, "Collaboration is disabled for this workspace", { code: "FEATURE_DISABLED" });
 }
 
+function updateNotificationState(table, id, userId, body) {
+  const action = body.action === undefined ? "read" : body.action;
+  const updates = {
+    read: "read_at = COALESCE(read_at, ?)",
+    dismiss: "dismissed_at = ?, read_at = COALESCE(read_at, ?)",
+    pin: "pinned_at = ?",
+    unpin: "pinned_at = NULL"
+  };
+  if (!Object.prototype.hasOwnProperty.call(updates, action)) throw new HttpError(400, "Invalid notification action");
+  const stamp = now();
+  const values = action === "dismiss" ? [stamp, stamp] : action === "unpin" ? [] : [stamp];
+  const extra = action === "dismiss" && table === "reminder_notifications"
+    ? ", email_status = CASE WHEN email_status = 'pending' THEN 'off' ELSE email_status END" : "";
+  const result = db.prepare("UPDATE " + table + " SET " + updates[action] + extra + " WHERE id = ? AND user_id = ? AND dismissed_at IS NULL")
+    .run(...values, id, userId);
+  if (!result.changes) throw new HttpError(404, "Notification not found");
+}
+
 function collaborationLead(user, id) {
   const lead = db.prepare("SELECT id, company, owner_id FROM leads WHERE id = ? AND tenant_id = ?").get(id, user.tenant_id);
   if (!lead || !canAccessLead(user, lead.owner_id)) throw new HttpError(404, "Lead not found");
@@ -3664,6 +3703,9 @@ function postCollaborationComment(user, id, body, customer) {
     if (body.kind === "instruction" && eligible.has(ownerId) && !body.mentions.includes(ownerId)) {
       notifyUser(ownerId, "instruction");
     }
+    if (!customer && body.kind === "instruction") {
+      recordAutomaticReview(id, user, "instruction_review", "comment:" + commentId, stamp);
+    }
     return commentId;
   })();
 }
@@ -3727,10 +3769,10 @@ app.get("/api/collaboration/notifications", auth, h(function (req, res) {
   const from = " FROM collaboration_notifications n JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
     "LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
     "LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id " +
-    "WHERE n.tenant_id = ? AND n.user_id = ? AND ((" + scope.sql + ") OR (" + customerScope.sql + "))";
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND n.dismissed_at IS NULL AND ((" + scope.sql + ") OR (" + customerScope.sql + "))";
   const params = [req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params];
   const unread = db.prepare("SELECT COUNT(*) AS count" + from + " AND n.read_at IS NULL").get(...params).count;
-  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, c.lead_id, c.customer_record_id, COALESCE(l.company, cr.company) AS company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
+  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, c.lead_id, c.customer_record_id, COALESCE(l.company, cr.company) AS company" + from + " ORDER BY n.pinned_at IS NULL, n.id DESC LIMIT 100").all(...params);
   res.json({ items: items, unread_count: unread, limit: 100 });
 }));
 
@@ -3738,15 +3780,16 @@ app.patch("/api/collaboration/notifications/:id/read", auth, h(function (req, re
   requireCollaboration(req.user);
   const scope = userScope(req.user, "l");
   const customerScope = customerCollaborationScope(req.user);
-  const notification = db.prepare("SELECT n.id FROM collaboration_notifications n " +
-    "JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
-    "LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
-    "LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id " +
-    "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND ((" + scope.sql + ") OR (" + customerScope.sql + "))")
-    .get(idParam(req), req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params);
-  if (!notification) throw new HttpError(404, "Notification not found");
-  db.prepare("UPDATE collaboration_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND user_id = ?")
-    .run(now(), notification.id, req.user.id);
+  db.transaction(function () {
+    const notification = db.prepare("SELECT n.id FROM collaboration_notifications n " +
+      "JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
+      "LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
+      "LEFT JOIN customer_records cr ON cr.id = c.customer_record_id AND cr.tenant_id = c.tenant_id " +
+      "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND n.dismissed_at IS NULL AND ((" + scope.sql + ") OR (" + customerScope.sql + "))")
+      .get(idParam(req), req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params);
+    if (!notification) throw new HttpError(404, "Notification not found");
+    updateNotificationState("collaboration_notifications", notification.id, req.user.id, req.body === undefined ? {} : bodyObject(req));
+  })();
   res.json({ ok: true });
 }));
 
@@ -3973,7 +4016,7 @@ app.get("/api/collaboration/threads/:id/summary", auth, h(function (req, res) {
 
 function visibleThreadNotification(user, notificationId) {
   const row = db.prepare("SELECT n.id,n.message_id,m.thread_id FROM collaboration_thread_notifications n " +
-    "JOIN collaboration_thread_messages m ON m.id=n.message_id WHERE n.id=? AND n.user_id=?").get(notificationId, user.id);
+    "JOIN collaboration_thread_messages m ON m.id=n.message_id WHERE n.id=? AND n.user_id=? AND n.dismissed_at IS NULL").get(notificationId, user.id);
   if (!row) throw new HttpError(404, "Notification not found");
   accessibleThread(user, row.thread_id);
   if (!threadMessageVisible(user, row.thread_id, row.message_id)) throw new HttpError(404, "Notification not found");
@@ -3985,20 +4028,21 @@ app.get("/api/collaboration/thread-notifications", auth, h(function (req, res) {
   const scope = userScope(req.user, "l");
   const from = " FROM collaboration_thread_notifications n JOIN collaboration_thread_messages x ON x.id=n.message_id " +
     "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
-    "WHERE n.user_id=? AND t.tenant_id=? AND " + scope.sql +
+    "WHERE n.user_id=? AND t.tenant_id=? AND n.dismissed_at IS NULL AND " + scope.sql +
     " AND EXISTS (SELECT 1 FROM collaboration_thread_members a WHERE a.thread_id=t.id AND a.user_id=? AND a.left_at IS NULL)" +
     " AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? " +
     "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id))";
   const params = [req.user.id, req.user.tenant_id, ...scope.params, req.user.id, req.user.id];
   const unread = db.prepare("SELECT COUNT(*) AS n" + from + " AND n.read_at IS NULL").get(...params).n;
-  const items = db.prepare("SELECT n.id,n.created_at,n.read_at,t.id AS thread_id,t.title,t.kind,l.company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
+  const items = db.prepare("SELECT n.id,n.created_at,n.read_at,n.pinned_at,t.id AS thread_id,t.title,t.kind,l.company" + from + " ORDER BY n.pinned_at IS NULL, n.id DESC LIMIT 100").all(...params);
   res.json({ items: items, unread_count: unread });
 }));
 
 app.patch("/api/collaboration/thread-notifications/:id/read", auth, h(function (req, res) {
-  const notification = visibleThreadNotification(req.user, idParam(req));
-  db.prepare("UPDATE collaboration_thread_notifications SET read_at=COALESCE(read_at,?) WHERE id=? AND user_id=?")
-    .run(now(), notification.id, req.user.id);
+  db.transaction(function () {
+    const notification = visibleThreadNotification(req.user, idParam(req));
+    updateNotificationState("collaboration_thread_notifications", notification.id, req.user.id, req.body === undefined ? {} : bodyObject(req));
+  })();
   res.json({ ok: true });
 }));
 
@@ -4029,7 +4073,7 @@ app.get("/api/calendar", auth, h(function (req, res) {
     "FROM my_day_events e JOIN leads l ON l.id = e.lead_id AND e.assigned_to = l.owner_id " +
     "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
     "WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") " +
-    "AND e.kind IN ('call','meeting','demo','proposal','assignment') AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
+    "AND e.kind IN ('call','meeting','demo','proposal','assignment','meeting_review','stage_review','instruction_review') AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
     "AND substr(e.due_at,1,10) >= ? AND substr(e.due_at,1,10) <= ?"
   ).all(...scope.params, from, to).forEach(function (event) {
     events.push({ id: "event:" + event.id, type: event.kind, lead_id: event.lead_id, company: event.company,
@@ -4053,17 +4097,21 @@ app.get("/api/calendar", auth, h(function (req, res) {
   res.json({ from: from, to: to, timezone: "UTC", events: events, undated_actions: undated, undated_total: undatedTotal });
 }));
 
+const reminderVisibilitySql = "(l.owner_id = n.user_id OR (n.kind = 'manager_closing' AND EXISTS " +
+  "(SELECT 1 FROM users owner JOIN users manager ON manager.id = n.user_id AND manager.tenant_id = n.tenant_id AND manager.role = 'manager' " +
+  "WHERE owner.id = l.owner_id AND owner.tenant_id = n.tenant_id AND owner.role = 'sales' AND owner.manager_id = manager.id)))";
+
 app.get("/api/notifications", auth, h(function (req, res) {
   reminders.syncUser(req.user);
   const notifications = db.prepare(
-    "SELECT n.id, n.kind, n.created_at, n.read_at, n.email_status, l.id AS lead_id, l.company, l.stage, l.next_followup, l.followup_defer_reason " +
-    "FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id AND l.owner_id = n.user_id " +
-    "WHERE n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL ORDER BY n.created_at DESC, n.id DESC LIMIT 100"
+    "SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, n.email_status, l.id AS lead_id, l.company, l.stage, l.next_followup, l.followup_defer_reason " +
+    "FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id " +
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND " + reminderVisibilitySql + " AND n.resolved_at IS NULL AND n.dismissed_at IS NULL ORDER BY n.pinned_at IS NULL, n.created_at DESC, n.id DESC LIMIT 100"
   ).all(req.user.tenant_id, req.user.id);
   const unread = db.prepare(
     "SELECT COUNT(*) AS count FROM reminder_notifications n JOIN leads l " +
-    "ON l.id = n.lead_id AND l.tenant_id = n.tenant_id AND l.owner_id = n.user_id " +
-    "WHERE n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL AND n.read_at IS NULL"
+    "ON l.id = n.lead_id AND l.tenant_id = n.tenant_id " +
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND " + reminderVisibilitySql + " AND n.resolved_at IS NULL AND n.dismissed_at IS NULL AND n.read_at IS NULL"
   ).get(req.user.tenant_id, req.user.id).count;
   const pref = db.prepare("SELECT email_enabled FROM notification_preferences WHERE user_id = ?").get(req.user.id);
   res.json({ items: notifications, unread_count: unread, email_enabled: Boolean(pref && pref.email_enabled), smtp_configured: Boolean(smtpTransport), limit: 100 });
@@ -4085,18 +4133,20 @@ app.patch("/api/notifications/preferences", auth, h(function (req, res) {
 app.patch("/api/notifications/:id/read", auth, h(function (req, res) {
   const id = idParam(req);
   reminders.syncUser(req.user);
-  const result = db.prepare(
-    "UPDATE reminder_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND tenant_id = ? AND user_id = ? AND resolved_at IS NULL " +
-    "AND EXISTS (SELECT 1 FROM leads l WHERE l.id = reminder_notifications.lead_id AND l.tenant_id = ? AND l.owner_id = ?)"
-  ).run(now(), id, req.user.tenant_id, req.user.id, req.user.tenant_id, req.user.id);
-  if (!result.changes) throw new HttpError(404, "Notification not found");
+  db.transaction(function () {
+    const visible = db.prepare("SELECT n.id FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id " +
+      "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL AND n.dismissed_at IS NULL AND " + reminderVisibilitySql)
+      .get(id, req.user.tenant_id, req.user.id);
+    if (!visible) throw new HttpError(404, "Notification not found");
+    updateNotificationState("reminder_notifications", id, req.user.id, req.body === undefined ? {} : bodyObject(req));
+  })();
   res.json({ ok: true });
 }));
 
-function myDayTasks(user) {
+function myDayTasks(user, includeFuture) {
   const today = now().slice(0, 10);
-  const tomorrow = new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
   const closeLimit = new Date(Date.parse(today + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
+  const horizon = new Date(Date.parse(today + "T00:00:00Z") + 7 * 86400000).toISOString().slice(0, 10);
   const leads = db.prepare(
     "SELECT l.id, l.company, l.phone, l.email, l.next_followup, l.expected_close_date, l.updated_at, " +
     "COALESCE((SELECT SUM(qty * unit_price) FROM lead_lines WHERE lead_id = l.id), 0) AS value, " +
@@ -4110,16 +4160,18 @@ function myDayTasks(user) {
   ).all(user.tenant_id, user.id, user.id);
   const stateMap = new Map(states.map(function (s) { return [s.kind + ":" + s.lead_id + ":" + s.source, s]; }));
   const tasks = [];
+  const upcoming = [];
   function add(kind, lead, source, due, eventId, createdAt) {
     const key = kind + ":" + lead.id + ":" + source;
     const state = stateMap.get(key);
     if (state && state.completed_at) return;
     if (state && state.due_at) due = state.due_at;
     const cutoff = kind === "closing" ? closeLimit : today;
-    if (due.slice(0, 10) > cutoff) return;
-    tasks.push({ key: key, kind: kind, lead_id: lead.id, company: lead.company, phone: lead.phone,
+    const task = { key: key, kind: kind, lead_id: lead.id, company: lead.company, phone: lead.phone,
       email: lead.email, value: lead.value, due_at: due, event_id: eventId || null, created_at: createdAt || null,
-      priority: due.slice(0, 10) < today ? "High" : kind === "closing" ? "Medium" : "Normal" });
+      priority: due.slice(0, 10) < today ? "High" : kind === "closing" ? "Medium" : "Normal" };
+    if (due.slice(0, 10) > today && due.slice(0, 10) <= closeLimit) upcoming.push(task);
+    if (includeFuture || due.slice(0, 10) <= cutoff) tasks.push(task);
   }
   leads.forEach(function (lead) {
     if (lead.next_followup) add("followup", lead, lead.next_followup, lead.next_followup);
@@ -4130,12 +4182,13 @@ function myDayTasks(user) {
   });
   db.prepare(
     "SELECT e.* FROM my_day_events e JOIN leads l ON l.id = e.lead_id " +
-    "WHERE l.tenant_id = ? AND l.owner_id = ? AND e.assigned_to = ? AND e.completed_at IS NULL AND e.cancelled_at IS NULL AND e.due_at < ?"
-  ).all(user.tenant_id, user.id, user.id, tomorrow).forEach(function (event) {
+    "WHERE l.tenant_id = ? AND l.owner_id = ? AND e.assigned_to = ? AND e.completed_at IS NULL AND e.cancelled_at IS NULL AND (? = 1 OR e.due_at < ?)"
+  ).all(user.tenant_id, user.id, user.id, includeFuture ? 1 : 0, horizon).forEach(function (event) {
     const lead = byId.get(event.lead_id);
     if (lead) add(event.kind, lead, String(event.id), event.due_at, event.id, event.created_at);
   });
   tasks.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.company.localeCompare(b.company) || a.key.localeCompare(b.key); });
+  upcoming.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.company.localeCompare(b.company) || a.key.localeCompare(b.key); });
   const currentTime = Date.parse(now());
   function lastChange(lead) {
     return lead.last_activity && lead.last_activity > lead.updated_at ? lead.last_activity : lead.updated_at;
@@ -4145,7 +4198,7 @@ function myDayTasks(user) {
   }
   function summary(lead) { return { id: lead.id, company: lead.company, value: lead.value }; }
   const highValue = leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5);
-  return { today: today, tasks: tasks,
+  return { today: today, tasks: tasks, upcoming: upcoming,
     high_value: highValue.map(summary),
     attention: {
       inactive: leads.filter(function (lead) { return inactiveFor(lead, 7); }).map(summary),
@@ -4208,7 +4261,7 @@ app.post("/api/my-day/actions", auth, h(function (req, res) {
   const b = bodyObject(req);
   if (typeof b.key !== "string" || !["complete", "reschedule"].includes(b.action)) throw new HttpError(400, "Invalid task action");
   db.transaction(function () {
-    const task = myDayTasks(req.user).tasks.find(function (item) { return item.key === b.key; });
+    const task = myDayTasks(req.user, true).tasks.find(function (item) { return item.key === b.key; });
     if (!task) throw new HttpError(409, "This task is no longer available; refresh My Day");
     const stamp = now();
     let due;
@@ -4645,6 +4698,7 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const closing = f.stage === "Won" || f.stage === "Lost";
   const closedAt = closing ? (cur.closed_at && cur.stage === f.stage ? cur.closed_at : stamp) : null;
   db.transaction(function () {
+    let stageHistoryId = null;
     db.prepare(
       "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, industry = ?, website = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, followup_defer_reason = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
     ).run(f.company, f.contact, f.email, f.phone, f.industry, f.website, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
@@ -4656,7 +4710,7 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
     }
     if (f.stage !== cur.stage) {
       logActivity(id, req.user.id, "note", "Stage changed from " + cur.stage + " to " + f.stage);
-      recordStageTransition(id, cur.stage, f.stage, req.user.id, stamp);
+      stageHistoryId = recordStageTransition(id, cur.stage, f.stage, req.user.id, stamp);
     }
     if (changed) logActivity(id, req.user.id, "lead_update", "Lead updated");
     if (f.followup_defer_reason && f.followup_defer_reason !== cur.followup_defer_reason) {
@@ -4670,6 +4724,7 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
       const o = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, req.user.tenant_id);
       logActivity(id, req.user.id, "note", "Lead reassigned to " + o.name);
     }
+    if (stageHistoryId && !closing) recordAutomaticReview(id, req.user, "stage_review", "stage:" + stageHistoryId, stamp);
   })();
   res.json(fetchLeads(req.user, id)[0]);
 }));
@@ -4688,7 +4743,10 @@ app.post("/api/leads/:id/activities", auth, h(function (req, res) {
   const type = ACTIVITY_TYPES.indexOf(b.type) >= 0 ? b.type : "note";
   const note = str(b.note, 1000);
   if (!note) throw new HttpError(400, "Write what happened");
-  logActivity(id, req.user.id, type, note);
+  db.transaction(function () {
+    const activityId = logActivity(id, req.user.id, type, note);
+    if (type === "meeting") recordAutomaticReview(id, req.user, "meeting_review", "activity:" + activityId, now());
+  })();
   res.status(201).json({ ok: true });
 }));
 
@@ -4887,9 +4945,10 @@ async function runReminders() {
   remindersRunning = true;
   try {
     const users = db.prepare(
-      "SELECT u.id, u.tenant_id FROM users u JOIN tenants t ON t.id = u.tenant_id " +
+      "SELECT u.id, u.tenant_id, u.role FROM users u JOIN tenants t ON t.id = u.tenant_id " +
       "WHERE u.active = 1 AND u.must_change_password = 0 AND t.status = 'active' AND " +
       "(EXISTS (SELECT 1 FROM leads l WHERE l.tenant_id = u.tenant_id AND l.owner_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + ")) " +
+      "OR (u.role = 'manager' AND EXISTS (SELECT 1 FROM leads l JOIN users s ON s.id = l.owner_id AND s.tenant_id = l.tenant_id WHERE l.tenant_id = u.tenant_id AND s.manager_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + "))) " +
       "OR EXISTS (SELECT 1 FROM reminder_notifications n WHERE n.user_id = u.id AND n.resolved_at IS NULL))"
     ).all();
     users.forEach(function (user) { reminders.syncUser(user); });

@@ -24,6 +24,7 @@ var S = {
   calendar: null, calendarError: "", calendarLoading: false, calendarView: "month",
   calendarDate: new Date().toISOString().slice(0, 10),
   notifications: null, notificationsError: "", notificationsLoading: false, notificationsSaving: false,
+  notificationThreads: null, notificationThreadsError: "", notificationFilter: "all",
   collaboration: { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false },
   collaborationNotifications: null, collaborationNotificationsError: "", collaborationLead: null, customerCollaboration: null,
   threads: null,
@@ -340,6 +341,7 @@ function scrollMyDayTasks() {
 async function myDayAction(task, action, due, nextDate, reason) {
   if (S.myDaySaving) return;
   S.myDaySaving = true; S.err = ""; render();
+  var succeeded = false;
   try {
     await api("POST", "/api/my-day/actions", { key: task.key, action: action, due_at: due,
       next_followup: nextDate, followup_defer_reason: reason });
@@ -347,8 +349,10 @@ async function myDayAction(task, action, due, nextDate, reason) {
     await loadMyDay();
     await loadCoaching();
     S.msg = action === "complete" ? "Task completed." : "Task rescheduled.";
+    succeeded = true;
   } catch (error) { S.err = error.message; }
   S.myDaySaving = false; render();
+  return succeeded;
 }
 
 async function openMyDayLead(id) {
@@ -403,24 +407,41 @@ async function loadCalendar() {
 }
 
 function updateNotificationsBadge() {
-  var count = S.notifications ? S.notifications.unread_count : 0;
-  if (notificationsBadge) notificationsBadge.textContent = "Reminders" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
+  var count = (S.notifications ? S.notifications.unread_count : 0) +
+    (S.collaborationNotifications ? S.collaborationNotifications.unread_count : 0) +
+    (S.notificationThreads ? S.notificationThreads.unread_count : 0);
+  var error = S.notificationsError || S.collaborationNotificationsError || S.notificationThreadsError;
+  if (notificationsBadge) notificationsBadge.textContent = "Reminders" + (error ? " (!)" : count ? " (" + count + ")" : "");
   if (mobileNotificationsBadge) {
-    mobileNotificationsBadge.textContent = "Alerts" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
-    mobileNotificationsBadge.setAttribute("aria-label", S.notificationsError ? "Reminders unavailable" : "Reminders" + (count ? ": " + count + " unread" : ""));
+    mobileNotificationsBadge.textContent = "Alerts" + (error ? " (!)" : count ? " (" + count + ")" : "");
+    mobileNotificationsBadge.setAttribute("aria-label", error ? "Some notifications unavailable" : "Reminders" + (count ? ": " + count + " unread" : ""));
   }
 }
 
 async function loadNotifications() {
-  var version = ++notificationsVersion;
+  var version = ++notificationsVersion, user = S.me;
   S.notificationsLoading = true; S.notificationsError = "";
   try {
     var data = await api("GET", "/api/notifications");
-    if (version !== notificationsVersion) return;
+    if (version !== notificationsVersion || S.me !== user) return;
     S.notifications = data;
   } catch (error) {
-    if (version !== notificationsVersion) return;
+    if (version !== notificationsVersion || S.me !== user) return;
     S.notifications = null; S.notificationsError = error.message;
+  }
+  if (S.config.features && S.config.features.COLLABORATION) {
+    var sources = await Promise.allSettled([
+      api("GET", "/api/collaboration/notifications"),
+      api("GET", "/api/collaboration/thread-notifications")
+    ]);
+    if (version !== notificationsVersion || S.me !== user) return;
+    S.collaborationNotifications = sources[0].status === "fulfilled" ? sources[0].value : null;
+    S.collaborationNotificationsError = sources[0].status === "rejected" ? sources[0].reason.message : "";
+    S.notificationThreads = sources[1].status === "fulfilled" ? sources[1].value : null;
+    S.notificationThreadsError = sources[1].status === "rejected" ? sources[1].reason.message : "";
+  } else {
+    S.collaborationNotifications = null; S.notificationThreads = null;
+    S.collaborationNotificationsError = ""; S.notificationThreadsError = "";
   }
   S.notificationsLoading = false;
   if (S.view === "notifications") render(); else updateNotificationsBadge();
@@ -437,11 +458,13 @@ async function updateReminderPreference(enabled) {
   S.notificationsSaving = false; render();
 }
 
-async function markReminderRead(id) {
+async function updateNotification(source, id, action) {
   if (S.notificationsSaving) return;
   S.notificationsSaving = true; S.err = ""; render();
   try {
-    await api("PATCH", "/api/notifications/" + id + "/read", {});
+    var prefix = source === "comment" ? "/api/collaboration/notifications/" :
+      source === "thread" ? "/api/collaboration/thread-notifications/" : "/api/notifications/";
+    await api("PATCH", prefix + id + "/read", { action: action });
     await loadNotifications();
   } catch (error) { S.err = error.message; }
   S.notificationsSaving = false; render();
@@ -981,6 +1004,7 @@ async function logout() {
     S.myDaySearchOpen = false; S.myDaySearch = ""; S.myDaySearchResults = null;
     S.myDayProductSearchOpen = false; S.myDayProductSearch = ""; S.myDayProductResults = null;
     S.calendar = null; S.calendarError = ""; S.notifications = null; S.notificationsError = ""; S.notificationsSaving = false;
+    S.notificationThreads = null; S.notificationThreadsError = ""; S.notificationFilter = "all"; S.collaborationNotificationsError = "";
     S.assistant = null; S.copilot = null;
     S.coaching = null; S.coachingGoals = null; S.coachingError = ""; S.coachingSaving = false;
     S.market = null; S.marketFollowups = []; S.marketError = ""; S.marketSaving = false;
@@ -1806,7 +1830,8 @@ function performanceDashboardView() {
 
 function calendarView() {
   var labels = { followup: "Follow-up", closing: "Expected close", call: "Call",
-    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", assignment: "Manager assignment", market_followup: "Market follow-up" };
+    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", assignment: "Manager assignment",
+    meeting_review: "Meeting follow-up", stage_review: "Stage review", instruction_review: "Instruction review", market_followup: "Market follow-up" };
   function move(direction) {
     var date = new Date(S.calendarDate + "T00:00:00Z");
     if (S.calendarView === "month" || S.calendarView === "agenda") {
@@ -1837,10 +1862,21 @@ function calendarView() {
     });
     function eventNode(event) {
       var time = event.all_day ? "All day" : event.due_at.slice(11, 16) + " UTC";
+      var isOwnedEvent = S.me.role === "sales" && event.id.indexOf("event:") === 0;
+      var due = isOwnedEvent ? el("input", { type: event.all_day ? "date" : "datetime-local",
+        "aria-label": "Reschedule " + labels[event.type] + " for " + event.company }) : null;
+      var key = isOwnedEvent ? event.type + ":" + event.lead_id + ":" + event.id.slice(6) : "";
       return el("li", {}, el("button", { class: "calendar-event", onClick: function () {
         return event.type === "market_followup" ? go("market") : openMyDayLead(event.lead_id);
       } },
-        time + " · " + labels[event.type] + " · " + event.company + " (" + event.owner + ")"));
+        time + " · " + labels[event.type] + " · " + event.company + " (" + event.owner + ")"),
+      isOwnedEvent ? el("details", {}, el("summary", {}, "Event actions"),
+        el("button", { disabled: S.myDaySaving, onClick: async function () {
+          if (await myDayAction({ key: key }, "complete")) await loadCalendar();
+        } }, "Complete"),
+        due, el("button", { disabled: S.myDaySaving, onClick: async function () {
+          if (await myDayAction({ key: key }, "reschedule", due.value)) await loadCalendar();
+        } }, "Reschedule")) : null);
     }
     if (S.calendarView === "month" || S.calendarView === "week") {
       var start = new Date(range.from + "T00:00:00Z");
@@ -1859,6 +1895,9 @@ function calendarView() {
   }
   return el("div", {}, el("h2", {}, "Calendar"),
     el("p", { class: "muted" }, "UTC · visibility follows your existing lead permissions. Date-only events are all day."),
+    S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () {
+      go("leads"); S.msg = "Select a lead and use My Day scheduling to create an event."; render();
+    } }, "Schedule event from a lead") : null,
     el("div", { class: "card" }, controls, modes, el("p", {}, range.from + " to " + range.to),
       S.calendarLoading ? el("p", {}, "Loading calendar...") : null,
       S.calendarError ? el("div", {}, el("p", { class: "error" }, "Calendar could not be loaded: " + S.calendarError),
@@ -2289,12 +2328,25 @@ function collaborationLeadView(id) {
 function notificationsView() {
   var labels = { not_contacted: "Customer not contacted", proposal: "Proposal pending", missed_followup: "Follow-up missed",
     closing: "Expected close approaching", inactive: "Deal inactive", deferred_followup: "Follow-up deferred",
-    missing_next_action: "Next action needed" };
+    missing_next_action: "Next action needed", manager_closing: "High-value opportunity closing soon",
+    due_followup: "Follow-up due today", lead_assigned: "Lead assigned", meeting_created: "Meeting or demonstration created",
+    instruction: "Manager instruction", mention: "Mention received" };
   var data = S.notifications;
-  return el("div", {}, el("h2", {}, "Reminder Center"),
-    el("p", { class: "muted" }, "Alerts are generated for your own open leads. Emails contain no customer details."),
+  var items = [];
+  if (data) data.items.forEach(function (item) { items.push({ source: "reminder", item: item }); });
+  if (S.collaborationNotifications) S.collaborationNotifications.items.forEach(function (item) { items.push({ source: "comment", item: item }); });
+  if (S.notificationThreads) S.notificationThreads.items.forEach(function (item) { items.push({ source: "thread", item: item }); });
+  items = items.filter(function (entry) {
+    return S.notificationFilter === "all" || (S.notificationFilter === "unread" ? !entry.item.read_at : Boolean(entry.item.pinned_at));
+  }).sort(function (a, b) {
+    return (a.item.pinned_at ? 0 : 1) - (b.item.pinned_at ? 0 : 1) || b.item.created_at.localeCompare(a.item.created_at);
+  });
+  return el("div", {}, el("h2", {}, "Notification Center"),
+    el("p", { class: "muted" }, "Reminders and accessible collaboration alerts. Emails contain no customer details."),
     S.notificationsError ? el("div", { class: "card" }, el("p", { class: "error" }, "Reminders could not be loaded: " + S.notificationsError),
       el("button", { onClick: loadNotifications }, "Retry reminders")) : null,
+    S.collaborationNotificationsError ? el("p", { class: "error" }, "Mentions could not be loaded: " + S.collaborationNotificationsError) : null,
+    S.notificationThreadsError ? el("p", { class: "error" }, "Conversation alerts could not be loaded: " + S.notificationThreadsError) : null,
     S.notificationsLoading && !data ? el("p", {}, "Loading reminders...") : null,
     data ? el("section", { class: "card" }, el("h3", {}, "Email reminders"),
       el("p", {}, data.smtp_configured ? (data.email_enabled ? "Enabled for future alerts." : "Disabled.") : "Email delivery is not configured by the administrator."),
@@ -2302,17 +2354,32 @@ function notificationsView() {
         onClick: function () { return updateReminderPreference(!data.email_enabled); } },
       data.email_enabled ? "Disable email reminders" : "Enable email reminders"),
       el("p", { class: "muted" }, "In-app reminders remain available. No WhatsApp notifications or calendar integrations are active.")) : null,
-    data ? el("section", { class: "card" }, el("div", { class: "row" }, el("h3", {}, "Active reminders"),
-      el("button", { onClick: loadNotifications }, "Refresh reminders")),
-      el("p", { class: "muted" }, "Showing up to " + data.limit + " current alerts; resolved alerts are hidden."),
-      data.items.length ? el("ul", { class: "reminder-list" }, data.items.map(function (item) {
-        return el("li", {}, el("div", {}, el("strong", {}, labels[item.kind] || item.kind),
-          " · ", el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
-          el("div", {}, "Next action: ", dueTag(item)),
-          el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC · Email: " + item.email_status)),
-        item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
-          onClick: function () { return markReminderRead(item.id); } }, "Mark read"));
-      })) : el("p", {}, "No active reminders.")) : null);
+    el("section", { class: "card" }, el("div", { class: "row" }, el("h3", {}, "Active notifications"),
+      el("button", { onClick: loadNotifications }, "Refresh notifications")),
+      label("Filter notifications", el("select", { value: S.notificationFilter, onChange: function (event) {
+        S.notificationFilter = event.target.value; render();
+      } }, options([{ value: "all", label: "All" }, { value: "unread", label: "Unread" }, { value: "pinned", label: "Pinned" }]))),
+      el("p", { class: "muted" }, "Each source shows up to 100 accessible alerts. Dismissing an alert does not complete its task."),
+      items.length ? el("ul", { class: "reminder-list" }, items.map(function (entry) {
+        var item = entry.item, source = entry.source;
+        return el("li", {}, el("div", {}, el("strong", {}, source === "thread" ? "Conversation message" : labels[item.kind] || item.kind),
+          " · ", el("button", { class: "quiet", onClick: function () {
+            if (source === "thread") { go("collaboration"); return openThread(item.thread_id); }
+            if (item.customer_record_id) return openCustomerConversation(item.customer_record_id);
+            return openMyDayLead(item.lead_id);
+          } }, item.company || item.title),
+          source === "reminder" ? el("div", {}, "Next action: ", dueTag(item)) : null,
+          el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC" + (item.email_status ? " · Email: " + item.email_status : ""))),
+        el("div", { class: "my-day-actions" },
+          item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
+            onClick: function () { return updateNotification(source, item.id, "read"); } }, "Mark read"),
+          el("button", { disabled: S.notificationsSaving, onClick: function () {
+            return updateNotification(source, item.id, item.pinned_at ? "unpin" : "pin");
+          } }, item.pinned_at ? "Unpin" : "Pin"),
+          el("button", { disabled: S.notificationsSaving, onClick: function () {
+            return updateNotification(source, item.id, "dismiss");
+          } }, "Dismiss")));
+      })) : el("p", {}, "No matching notifications.")));
 }
 
 function copilotView() {
@@ -2553,7 +2620,8 @@ function coachingView() {
 function myDayView() {
   var d = S.myDay;
   var labels = { followup: "Follow-up", call: "Scheduled call", meeting: "Meeting", demo: "Demonstration",
-    proposal: "Proposal follow-up", closing: "Closing opportunity", inactivity: "Lead without activity", assignment: "Manager assignment" };
+    proposal: "Proposal follow-up", closing: "Closing opportunity", inactivity: "Lead without activity", assignment: "Manager assignment",
+    meeting_review: "Meeting follow-up", stage_review: "Stage review", instruction_review: "Instruction review" };
   function quick(intent) {
     go("leads");
     S.msg = intent === "call" ? "Select a lead, then log a call in Activity." :
@@ -2639,10 +2707,17 @@ function myDayView() {
     ["High Priority Opportunities", d.tasks.filter(function (t) { return highIds.has(t.lead_id) && t.due_at.slice(0, 10) <= d.today; })],
     ["Recently Assigned Leads", d.tasks.filter(function (t) {
       return t.kind === "assignment" && t.created_at && t.created_at.slice(0, 10) >= recentStart && t.created_at.slice(0, 10) <= d.today;
-    })]
+    })],
+    ["Meeting Follow-Ups", d.tasks.filter(function (t) { return t.kind === "meeting_review"; })],
+    ["Stage Reviews", d.tasks.filter(function (t) { return t.kind === "stage_review"; })],
+    ["Manager Instructions", d.tasks.filter(function (t) { return t.kind === "instruction_review"; })]
   ];
-  var agenda = d.tasks.filter(function (t) { return t.due_at.slice(0, 10) === d.today; }).sort(function (a, b) {
-    return (a.due_at.length === 10) - (b.due_at.length === 10) || a.due_at.localeCompare(b.due_at);
+  var agenda = d.tasks.filter(function (t) { return t.due_at.slice(0, 10) <= d.today; }).sort(function (a, b) {
+    var kinds = { followup: 0, meeting: 1, assignment: 2 };
+    return (a.due_at.slice(0, 10) < d.today ? 0 : 1) - (b.due_at.slice(0, 10) < d.today ? 0 : 1) ||
+      (highIds.has(a.lead_id) ? 0 : 1) - (highIds.has(b.lead_id) ? 0 : 1) ||
+      (kinds[a.kind] === undefined ? 3 : kinds[a.kind]) - (kinds[b.kind] === undefined ? 3 : kinds[b.kind]) ||
+      a.due_at.localeCompare(b.due_at) || a.key.localeCompare(b.key);
   });
   var attention = d.attention;
   function attentionList(title, leads) {
@@ -2698,10 +2773,16 @@ function myDayView() {
         return el("li", {}, el("button", { onClick: function () { return openMyDayLead(l.id); } }, l.company), " " + money(l.value));
       })) : null),
     el("section", { class: "card", "aria-label": "Today's agenda" }, el("h3", {}, "Today's Agenda"),
+      el("p", { class: "muted" }, "Overdue work comes first, then high-value opportunities and action type; date-only work has no assumed time."),
       agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {},
         dateText(t.due_at) + " · " + labels[t.kind] + " · ",
         el("button", { type: "button", onClick: function () { return openMyDayLead(t.lead_id); } }, t.company)); })) :
-        el("p", {}, "No tasks due today.")));
+        el("p", {}, "No tasks due today.")),
+    el("section", { class: "card", "aria-label": "Upcoming priorities" }, el("h3", {}, "Upcoming Priorities"),
+      d.upcoming && d.upcoming.length ? el("ul", {}, d.upcoming.map(function (t) { return el("li", {},
+        dateText(t.due_at) + " · " + labels[t.kind] + " · ",
+        el("button", { type: "button", onClick: function () { return openMyDayLead(t.lead_id); } }, t.company)); })) :
+        el("p", {}, "No priorities due in the next six UTC dates.")));
 }
 
 function managerDashboardView() {

@@ -882,6 +882,9 @@ test("migrates an existing single-tenant database without orphaning business dat
       "VALUES(42,1,1,'Legacy opportunity',3,'comment','Existing discussion','2026-01-01T00:00:00Z');" +
       "INSERT INTO collaboration_mentions(comment_id,user_id) VALUES(42,1);" +
       "INSERT INTO collaboration_notifications(tenant_id,user_id,comment_id,kind,created_at) VALUES(1,1,42,'mention','2026-01-01T00:00:00Z');" +
+      "ALTER TABLE collaboration_notifications DROP COLUMN dismissed_at; ALTER TABLE collaboration_notifications DROP COLUMN pinned_at;" +
+      "ALTER TABLE collaboration_thread_notifications DROP COLUMN dismissed_at; ALTER TABLE collaboration_thread_notifications DROP COLUMN pinned_at;" +
+      "ALTER TABLE reminder_notifications DROP COLUMN dismissed_at; ALTER TABLE reminder_notifications DROP COLUMN pinned_at;" +
       "CREATE TABLE collaboration_comments_old (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id), " +
       "lead_id INTEGER NOT NULL, company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id), " +
       "kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL);" +
@@ -898,7 +901,7 @@ test("migrates an existing single-tenant database without orphaning business dat
       "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','proposal','assignment')), " +
       "due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id), " +
       "completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT);" +
-      "INSERT INTO my_day_events_old SELECT * FROM my_day_events; DROP TABLE my_day_events;" +
+      "INSERT INTO my_day_events_old SELECT id,lead_id,assigned_to,kind,due_at,source_date,created_at,created_by,completed_at,completed_by,cancelled_at FROM my_day_events; DROP TABLE my_day_events;" +
       "ALTER TABLE my_day_events_old RENAME TO my_day_events;" +
       "CREATE INDEX idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);" +
       "CREATE TABLE audit_feature_era (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor_id INTEGER NOT NULL, " +
@@ -927,6 +930,10 @@ test("migrates an existing single-tenant database without orphaning business dat
       { id: 42, lead_id: 1, customer_record_id: null, reply_to: null, body: "Existing discussion" });
     assert.equal(restartedDb.prepare("SELECT COUNT(*) AS n FROM collaboration_mentions WHERE comment_id=42").get().n, 1);
     assert.equal(restartedDb.prepare("SELECT COUNT(*) AS n FROM collaboration_notifications WHERE comment_id=42").get().n, 1);
+    for (const table of ["collaboration_notifications", "collaboration_thread_notifications", "reminder_notifications"]) {
+      const columns = restartedDb.pragma("table_info(" + table + ")").map(function (column) { return column.name; });
+      assert.ok(columns.includes("dismissed_at") && columns.includes("pinned_at"));
+    }
     assert.deepEqual(restartedDb.pragma("foreign_key_check"), []);
     assert.throws(function () { restartedDb.prepare("DELETE FROM collaboration_comments WHERE id=42").run(); }, /append-only/);
     const foreignAdmin = restartedDb.prepare("SELECT id FROM users WHERE tenant_id = ? AND role = 'admin'").get(workspace.id).id;
@@ -1589,6 +1596,16 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal(dashboard.team[0].name, "Dashboard Sales");
   assert.ok(!JSON.stringify(dashboard).includes("Other Team Private Lead"));
   assert.ok(!JSON.stringify(dashboard).includes("Northwind Dashboard Private"));
+  const managerAlerts = await json(await request("/api/notifications", "GET", undefined, managerCookie));
+  const closeAlert = managerAlerts.items.find(function (item) { return item.kind === "manager_closing" && item.lead_id === lead.id; });
+  assert.ok(closeAlert);
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, otherCookie))).items.some(function (item) { return item.lead_id === lead.id; }));
+  assert.equal((await request("/api/notifications/" + closeAlert.id + "/read", "PATCH", { action: "pin" }, managerCookie)).status, 200);
+  assert.ok((await json(await request("/api/notifications", "GET", undefined, managerCookie))).items.find(function (item) { return item.id === closeAlert.id; }).pinned_at);
+  assert.equal((await request("/api/notifications/" + closeAlert.id + "/read", "PATCH", { action: "dismiss" }, otherCookie)).status, 404);
+  assert.equal((await request("/api/notifications/" + closeAlert.id + "/read", "PATCH", { action: "dismiss" }, managerCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, managerCookie))).items.some(function (item) { return item.id === closeAlert.id; }));
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, managerCookie))).items.some(function (item) { return item.id === closeAlert.id; }), "dismissal survives reconciliation");
   const scopedDb = new Database(dbPath);
   try {
     const old = new Date(Date.now() - 15 * 86400000).toISOString();
@@ -1668,13 +1685,13 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const inactivity = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "inactivity"; });
   let notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
   const alertKinds = notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).map(function (item) { return item.kind; }).sort();
-  assert.deepEqual(alertKinds, ["closing", "inactive", "missed_followup", "not_contacted"]);
+  assert.deepEqual(alertKinds, ["closing", "inactive", "lead_assigned", "missed_followup", "not_contacted"]);
   const notification = notifications.items.find(function (item) { return item.lead_id === assigned.id && item.kind === "missed_followup"; });
   assert.equal((await request("/api/notifications/" + notification.id + "/read", "PATCH", {}, tenantSalesCookie)).status, 404);
   assert.equal((await request("/api/notifications/" + notification.id + "/read", "PATCH", {}, salesCookie)).status, 200);
   notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
   assert.ok(notifications.items.find(function (item) { return item.id === notification.id; }).read_at);
-  assert.equal(notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).length, 4, "refresh must not duplicate alerts");
+  assert.equal(notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).length, 5, "refresh must not duplicate alerts");
   assert.equal(notifications.unread_count, notifications.items.filter(function (item) { return !item.read_at; }).length);
   assert.equal((await request("/api/notifications/preferences", "PATCH", { email_enabled: true }, salesCookie)).status, 409);
   assert.equal((await request("/api/notifications")).status, 401);
@@ -1788,6 +1805,51 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal(collaborationLeadResponse.status, 201);
   const collaborationLead = await json(collaborationLeadResponse);
   const commentsUrl = "/api/leads/" + collaborationLead.id + "/collaboration/comments";
+  const failedReviewDb = new Database(dbPath);
+  try {
+    failedReviewDb.exec("CREATE TRIGGER test_review_failure BEFORE INSERT ON my_day_events WHEN NEW.kind='meeting_review' BEGIN SELECT RAISE(ABORT,'review failure'); END");
+    assert.equal((await request("/api/leads/" + collaborationLead.id + "/activities", "POST",
+      { type: "meeting", note: "Must roll back" }, salesCookie)).status, 500);
+    assert.equal(failedReviewDb.prepare("SELECT COUNT(*) AS n FROM activities WHERE lead_id=? AND note='Must roll back'").get(collaborationLead.id).n, 0);
+  } finally { failedReviewDb.exec("DROP TRIGGER IF EXISTS test_review_failure"); failedReviewDb.close(); }
+  assert.equal((await request("/api/leads/" + collaborationLead.id + "/activities", "POST",
+    { type: "meeting", note: "Discussed next steps" }, salesCookie)).status, 201);
+  assert.equal((await request("/api/leads/" + collaborationLead.id, "PATCH", { stage: "Contacted" }, salesCookie)).status, 200);
+  assert.equal((await request(commentsUrl, "POST", { kind: "instruction", body: "Review next steps", mentions: [] }, managerCookie)).status, 201);
+  const tomorrow = new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  let reviewItems = (await json(await request("/api/my-day", "GET", undefined, salesCookie))).upcoming.filter(function (item) {
+    return item.lead_id === collaborationLead.id && ["meeting_review", "stage_review", "instruction_review"].includes(item.kind);
+  });
+  assert.deepEqual(reviewItems.map(function (item) { return item.kind; }).sort(), ["instruction_review", "meeting_review", "stage_review"]);
+  assert.ok(reviewItems.every(function (item) { return item.due_at === tomorrow; }));
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, otherCookie))).upcoming.some(function (item) { return item.lead_id === collaborationLead.id; }));
+  const restrictedOwnerDb = new Database(dbPath);
+  try {
+    restrictedOwnerDb.prepare("UPDATE users SET must_change_password=1 WHERE id=?").run(sales.id);
+    assert.equal((await request(commentsUrl, "POST", { kind: "instruction", body: "Review after activation", mentions: [] }, managerCookie)).status, 201);
+    assert.equal(restrictedOwnerDb.prepare("SELECT COUNT(*) AS n FROM my_day_events WHERE lead_id=? AND kind='instruction_review'").get(collaborationLead.id).n, 2);
+  } finally { restrictedOwnerDb.prepare("UPDATE users SET must_change_password=0 WHERE id=?").run(sales.id); restrictedOwnerDb.close(); }
+  const reviewDb = new Database(dbPath);
+  try {
+    const sources = reviewDb.prepare("SELECT kind,source_ref FROM my_day_events WHERE lead_id=? AND kind LIKE '%_review' ORDER BY kind").all(collaborationLead.id);
+    assert.ok(sources.some(function (item) { return item.kind === "meeting_review" && /^activity:\d+$/.test(item.source_ref); }));
+    assert.ok(sources.some(function (item) { return item.kind === "stage_review" && /^stage:\d+$/.test(item.source_ref); }));
+    assert.ok(sources.some(function (item) { return item.kind === "instruction_review" && /^comment:\d+$/.test(item.source_ref); }));
+    reviewDb.prepare("UPDATE my_day_events SET due_at=? WHERE lead_id=? AND kind='meeting_review'").run(today, collaborationLead.id);
+  } finally { reviewDb.close(); }
+  const dueReview = (await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.find(function (item) {
+    return item.lead_id === collaborationLead.id && item.kind === "meeting_review";
+  });
+  assert.equal((await request("/api/my-day/actions", "POST", { key: dueReview.key, action: "complete" }, otherCookie)).status, 409);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: dueReview.key, action: "complete" }, salesCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.some(function (item) { return item.key === dueReview.key; }));
+  const futureReview = reviewItems.find(function (item) { return item.kind === "stage_review"; });
+  const rescheduled = new Date(Date.parse(today + "T00:00:00Z") + 4 * 86400000).toISOString().slice(0, 10);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: futureReview.key, action: "reschedule", due_at: rescheduled }, otherCookie)).status, 409);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: futureReview.key, action: "reschedule", due_at: rescheduled }, salesCookie)).status, 200);
+  assert.ok((await json(await request("/api/calendar?from=" + today + "&to=" + rescheduled, "GET", undefined, salesCookie))).events
+    .some(function (item) { return item.id === "event:" + futureReview.event_id && item.due_at === rescheduled; }));
+  assert.equal((await request("/api/my-day/actions", "POST", { key: futureReview.key, action: "complete" }, salesCookie)).status, 200);
   const customerDb = new Database(dbPath);
   let customerId, otherCustomerId;
   try {
@@ -1819,6 +1881,10 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.ok(customerAlert);
   assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", {}, otherCookie)).status, 404);
   assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", { action: "pin" }, salesCookie)).status, 200);
+  assert.ok((await json(await request("/api/collaboration/notifications", "GET", undefined, salesCookie))).items.find(function (item) { return item.id === customerAlert.id; }).pinned_at);
+  assert.equal((await request("/api/collaboration/notifications/" + customerAlert.id + "/read", "PATCH", { action: "dismiss" }, salesCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/collaboration/notifications", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === customerAlert.id; }));
   assert.equal((await request(customerUrl + "/comments", "POST", { kind: "comment", body: "Invalid mention", mentions: [otherSales.id] }, salesCookie)).status, 400);
   const reassignmentDb = new Database(dbPath);
   try { reassignmentDb.prepare("UPDATE customer_records SET manager_id=?, assigned_to=? WHERE id=?").run(otherManager.id, otherSales.id, customerId); }
@@ -1905,7 +1971,11 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const threadNotifications = await json(await request("/api/collaboration/thread-notifications", "GET", undefined, salesCookie));
   const threadNotification = threadNotifications.items.find(function (item) { return item.thread_id === threadId; });
   assert.ok(threadNotification);
-  assert.equal((await request("/api/collaboration/thread-notifications/" + threadNotification.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await request("/api/collaboration/thread-notifications/" + threadNotification.id + "/read", "PATCH", undefined, salesCookie)).status, 200);
+  assert.equal((await request("/api/collaboration/thread-notifications/" + threadNotification.id + "/read", "PATCH", { action: "pin" }, salesCookie)).status, 200);
+  assert.ok((await json(await request("/api/collaboration/thread-notifications", "GET", undefined, salesCookie))).items.find(function (item) { return item.id === threadNotification.id; }).pinned_at);
+  assert.equal((await request("/api/collaboration/thread-notifications/" + threadNotification.id + "/read", "PATCH", { action: "dismiss" }, salesCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/collaboration/thread-notifications", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === threadNotification.id; }));
   const broadcastResponse = await request("/api/collaboration/threads", "POST", {
     lead_id: collaborationLead.id, kind: "broadcast", title: "Team update", body: "Update", recipients: [sales.id]
   }, managerCookie);

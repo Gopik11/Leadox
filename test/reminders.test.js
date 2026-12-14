@@ -15,7 +15,7 @@ function fixture(transport) {
     "CREATE TABLE my_day_events (id INTEGER PRIMARY KEY, lead_id INTEGER, assigned_to INTEGER, kind TEXT, due_at TEXT, completed_at TEXT, cancelled_at TEXT);",
     "CREATE TABLE notification_preferences (user_id INTEGER PRIMARY KEY, email_enabled INTEGER);",
     "CREATE TABLE reminder_notifications (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, lead_id INTEGER, kind TEXT, occurrence TEXT, " +
-      "created_at TEXT, read_at TEXT, resolved_at TEXT, email_status TEXT, email_attempts INTEGER DEFAULT 0, email_next_attempt TEXT, email_lease_until TEXT, email_lease_token TEXT, UNIQUE(user_id,kind,occurrence));",
+      "created_at TEXT, read_at TEXT, resolved_at TEXT, dismissed_at TEXT, pinned_at TEXT, email_status TEXT, email_attempts INTEGER DEFAULT 0, email_next_attempt TEXT, email_lease_until TEXT, email_lease_token TEXT, UNIQUE(user_id,kind,occurrence));",
     "INSERT INTO tenants VALUES (1,'active');",
     "INSERT INTO users VALUES (1,1,'recipient@example.test',1,0);",
     "INSERT INTO notification_preferences VALUES (1,1);"
@@ -122,5 +122,45 @@ test("undated next actions produce owner reminders and resolve when scheduled", 
     db.prepare("UPDATE leads SET next_followup = NULL, owner_id = 2").run();
     service.syncUser({ id: 1, tenant_id: 1 });
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE user_id = 1 AND resolved_at IS NULL").get().n, 0);
+  } finally { db.close(); }
+});
+
+test("manager closing alerts use the five highest-value team opportunities and resolve when scope changes", function () {
+  const { db, service } = fixture(null);
+  try {
+    db.exec("ALTER TABLE users ADD COLUMN role TEXT; ALTER TABLE users ADD COLUMN manager_id INTEGER; " +
+      "CREATE TABLE lead_lines (lead_id INTEGER, qty REAL, unit_price REAL); " +
+      "UPDATE users SET role='sales',manager_id=2 WHERE id=1; " +
+      "INSERT INTO users (id,tenant_id,email,active,must_change_password,role) VALUES(2,1,'manager@example.test',1,0,'manager');");
+    const today = new Date().toISOString().slice(0, 10);
+    db.prepare("UPDATE leads SET expected_close_date=? WHERE id=1").run(today);
+    const insertLead = db.prepare("INSERT INTO leads (id,tenant_id,owner_id,stage,created_at,updated_at,expected_close_date) VALUES (?,1,1,'New',?,?,?)");
+    const insertLine = db.prepare("INSERT INTO lead_lines VALUES (?,1,?)");
+    for (let id = 1; id <= 6; id++) {
+      if (id > 1) insertLead.run(id, new Date().toISOString(), new Date().toISOString(), today);
+      insertLine.run(id, id * 100);
+    }
+    service.syncUser({ id: 2, tenant_id: 1, role: "manager" });
+    const alerts = db.prepare("SELECT lead_id,email_status FROM reminder_notifications WHERE user_id=2 AND kind='manager_closing' AND resolved_at IS NULL ORDER BY lead_id").all();
+    assert.deepEqual(alerts.map(function (row) { return row.lead_id; }), [2, 3, 4, 5, 6]);
+    assert.ok(alerts.every(function (row) { return row.email_status === "off"; }));
+    db.prepare("UPDATE users SET manager_id=NULL WHERE id=1").run();
+    service.syncUser({ id: 2, tenant_id: 1, role: "manager" });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE user_id=2 AND resolved_at IS NULL").get().n, 0);
+  } finally { db.close(); }
+});
+
+test("dismissing a reminder hides that occurrence but not a changed follow-up", function () {
+  const { db, service } = fixture(null);
+  try {
+    service.syncUser({ id: 1, tenant_id: 1 });
+    const first = db.prepare("SELECT id FROM reminder_notifications WHERE kind='missed_followup'").get().id;
+    db.prepare("UPDATE reminder_notifications SET dismissed_at=? WHERE id=?").run(new Date().toISOString(), first);
+    service.syncUser({ id: 1, tenant_id: 1 });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE dismissed_at IS NULL AND resolved_at IS NULL").get().n, 0);
+    db.prepare("UPDATE leads SET next_followup='2000-01-01' WHERE id=1").run();
+    service.syncUser({ id: 1, tenant_id: 1 });
+    const next = db.prepare("SELECT id FROM reminder_notifications WHERE dismissed_at IS NULL AND resolved_at IS NULL").get();
+    assert.ok(next && next.id !== first);
   } finally { db.close(); }
 });

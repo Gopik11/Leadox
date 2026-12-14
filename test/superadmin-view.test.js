@@ -764,6 +764,65 @@ test("My Day shows accurate attention and productivity and saves a task note", a
   assert.match(root.textContent, /Note saved/);
 });
 
+test("My Day agenda orders overdue and high-value work before other current work", function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 1, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: {} };
+  context.S.myDay = { today: "2026-03-10", whatsapp_enabled: false, high_value: [{ id: 2, company: "Important", value: 100 }],
+    tasks: [
+      { key: "meeting:3:1", kind: "meeting", lead_id: 3, company: "Ordinary", due_at: "2026-03-10T08:00:00Z", priority: "Normal" },
+      { key: "followup:2:today", kind: "followup", lead_id: 2, company: "Important", due_at: "2026-03-10", priority: "Normal" },
+      { key: "followup:1:past", kind: "followup", lead_id: 1, company: "Overdue", due_at: "2026-03-09", priority: "High" }
+    ] };
+  context.render();
+  const agenda = findAll(root, function (node) { return node.attributes["aria-label"] === "Today's agenda"; })[0];
+  const rows = findAll(agenda, function (node) { return node.tag === "li"; }).map(function (node) { return node.textContent; });
+  assert.match(rows[0], /Overdue/);
+  assert.match(rows[1], /Important/);
+  assert.match(rows[2], /Ordinary/);
+});
+
+test("notification center combines sources and updates notification state", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const common = { created_at: "2026-03-31T08:00:00Z", read_at: null, pinned_at: null };
+  const data = {
+    "/api/notifications": { items: [Object.assign({ id: 1, kind: "missed_followup", lead_id: 7, company: "Lead" }, common)], unread_count: 1, limit: 100 },
+    "/api/collaboration/notifications": { items: [Object.assign({ id: 2, kind: "mention", lead_id: 7, company: "Lead" }, common)], unread_count: 1 },
+    "/api/collaboration/thread-notifications": { items: [Object.assign({ id: 3, thread_id: 8, company: "Lead" }, common)], unread_count: 1 }
+  };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, opts) {
+      if (opts.method === "PATCH") requests.push({ url: url, body: JSON.parse(opts.body) });
+      return { ok: true, status: 200, json: async function () { return data[url] || { ok: true }; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 1, role: "sales", name: "Sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.view = "notifications";
+  await context.loadNotifications();
+  assert.match(root.textContent, /Follow-up missed/);
+  assert.match(root.textContent, /Mention received/);
+  assert.match(root.textContent, /Conversation message/);
+  const comment = findAll(root, function (node) { return node.tag === "li" && node.textContent.includes("Mention received"); })[0];
+  await findAll(comment, function (node) { return node.tag === "button" && node.textContent === "Pin"; })[0].events.click();
+  assert.deepEqual(requests[0], { url: "/api/collaboration/notifications/2/read", body: { action: "pin" } });
+  context.S.notificationFilter = "unread";
+  data["/api/collaboration/notifications"].items[0].read_at = "2026-03-31T09:00:00Z";
+  await context.loadNotifications();
+  assert.doesNotMatch(root.textContent, /Mention received/);
+});
+
 test("calendar modes and reminder controls use their scoped APIs", async function () {
   const root = new Element("root");
   const requests = [];
@@ -781,7 +840,7 @@ test("calendar modes and reminder controls use their scoped APIs", async functio
       if (url === "/api/notifications/preferences") enabled = JSON.parse(options.body).email_enabled;
       if (url === "/api/notifications/4/read") read = true;
       const body = url.startsWith("/api/calendar?") ? {
-        events: [{ lead_id: 7, type: "demo", due_at: "2026-03-31T09:00:00.000Z", all_day: false, company: "Example", owner: "Sales" }],
+        events: [{ id: "event:1", lead_id: 7, type: "demo", due_at: "2026-03-31T09:00:00.000Z", all_day: false, company: "Example", owner: "Sales" }],
         undated_total: 2, undated_actions: [
           { id: 8, company: "Deferred", owner_name: "Sales", followup_defer_reason: "Waiting for customer" },
           { id: 9, company: "Legacy", owner_name: "Sales", followup_defer_reason: "" }
