@@ -81,6 +81,15 @@ tr.click:hover { background: #f1f5ff; }
 .feature-drawer h3 { margin-top: 20px; }
 .feature-history { list-style: none; padding: 0; }
 .feature-history li { padding: 8px 0; border-top: 1px solid #e6e9ee; overflow-wrap: anywhere; }
+.manager-dashboard > .muted { margin: 0 0 16px; }
+.manager-dashboard .grid { margin-bottom: 16px; align-items: start; }
+.manager-dashboard .grid > .card { min-width: 0; }
+.manager-metric-detail { display: block; color: #5b6572; }
+.manager-alerts { border-left: 4px solid #b45309; }
+.manager-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 220px; }
+.manager-dashboard details summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.manager-dashboard h4 { margin: 16px 0 8px; }
+@media (max-width: 700px) { .manager-quick-actions .btn, .manager-quick-actions button { min-height: 44px; } }
 @media (max-width: 700px) { .platform-timeline li { flex-wrap: wrap; gap: 6px 12px; } .platform-timeline time { flex-basis: 100%; } }
 .pipeline-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
 .pipeline-board { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }

@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const bcrypt = require("bcryptjs");
 const Database = require("better-sqlite3");
@@ -1294,6 +1295,147 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   } finally {
     activityDb.exec("DROP TRIGGER IF EXISTS test_activity_failure");
     activityDb.close();
+  }
+});
+
+test("manager command center tracks team-scoped activity, conversions, follow-ups and forecast snapshots", async function () {
+  function sessionFor(email) {
+    const database = new Database(dbPath);
+    try {
+      const user = database.prepare("SELECT id FROM users WHERE email = ?").get(email);
+      const token = crypto.randomBytes(32).toString("hex");
+      const hash = crypto.createHash("sha256").update(token).digest("hex");
+      database.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+        .run(hash, user.id, Date.now() + 3600000);
+      return "sid=" + token;
+    } finally { database.close(); }
+  }
+  const adminCookie = sessionFor("admin@example.test");
+  async function createUser(name, email, role, managerId) {
+    const response = await request("/api/users", "POST", { name: name, email: email, role: role,
+      manager_id: managerId, password: "dashboard-test-password-2026" }, adminCookie);
+    assert.equal(response.status, 201);
+    return json(response);
+  }
+  const manager = await createUser("Dashboard Manager", "dashboard-manager@example.test", "manager");
+  await createUser("Dashboard Sales", "dashboard-sales@example.test", "sales", manager.id);
+  const otherManager = await createUser("Other Manager", "dashboard-other-manager@example.test", "manager");
+  await createUser("Other Sales", "dashboard-other-sales@example.test", "sales", otherManager.id);
+  const managerCookie = sessionFor("dashboard-manager@example.test");
+  const salesCookie = sessionFor("dashboard-sales@example.test");
+  const otherCookie = sessionFor("dashboard-other-sales@example.test");
+  const productResponse = await request("/api/products", "POST", {
+    code: "DASHBOARD-ITEM", name: "Dashboard item", category: "Services", unit: "unit", price: 100, active: true
+  }, adminCookie);
+  assert.equal(productResponse.status, 201);
+  const product = await json(productResponse);
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.parse(today + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+  const leadResponse = await request("/api/leads", "POST", { company: "Dashboard Team Lead", next_followup: yesterday,
+    expected_close_date: today, lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] }, salesCookie);
+  assert.equal(leadResponse.status, 201);
+  const lead = await json(leadResponse);
+  const otherLeadResponse = await request("/api/leads", "POST", { company: "Other Team Private Lead", next_followup: yesterday,
+    lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] }, otherCookie);
+  assert.equal(otherLeadResponse.status, 201);
+  const otherLead = await json(otherLeadResponse);
+  const tenantAdminCookie = sessionFor("northwind-admin@example.test");
+  const tenantManagerResponse = await request("/api/users", "POST", {
+    name: "Northwind Manager", email: "northwind-manager@example.test", role: "manager", password: "dashboard-test-password-2026"
+  }, tenantAdminCookie);
+  assert.equal(tenantManagerResponse.status, 201);
+  const tenantManagerCookie = sessionFor("northwind-manager@example.test");
+  const tenantProducts = await json(await request("/api/products", "GET", undefined, tenantAdminCookie));
+  const tenantLeadResponse = await request("/api/leads", "POST", {
+    company: "Northwind Dashboard Private", next_followup: yesterday,
+    lines: [{ product_id: tenantProducts[0].id, qty: 1, unit_price: 175 }]
+  }, tenantManagerCookie);
+  assert.equal(tenantLeadResponse.status, 201);
+  const tenantLead = await json(tenantLeadResponse);
+  const directDb = new Database(dbPath);
+  try {
+    directDb.exec("CREATE TRIGGER test_stage_tracking_failure BEFORE INSERT ON lead_stage_history WHEN NEW.from_stage IS NOT NULL BEGIN SELECT RAISE(ABORT, 'stage history failure'); END");
+    assert.equal((await request("/api/leads/" + lead.id, "PATCH", { stage: "Contacted" }, salesCookie)).status, 500);
+    assert.equal(directDb.prepare("SELECT stage FROM leads WHERE id = ?").get(lead.id).stage, "New");
+    directDb.exec("DROP TRIGGER test_stage_tracking_failure");
+  } finally {
+    directDb.exec("DROP TRIGGER IF EXISTS test_stage_tracking_failure");
+    directDb.close();
+  }
+  for (const stage of ["Contacted", "Qualified", "Proposal"]) {
+    assert.equal((await request("/api/leads/" + lead.id, "PATCH", { stage: stage }, salesCookie)).status, 200);
+  }
+  assert.equal((await request("/api/leads/" + lead.id, "PATCH", { stage: "Proposal" }, salesCookie)).status, 200);
+  assert.equal((await request("/api/leads/" + lead.id + "/activities", "POST", { type: "call", note: "Called the prospect" }, salesCookie)).status, 201);
+  assert.equal((await request("/api/manager/dashboard", "GET", undefined, salesCookie)).status, 403);
+  assert.equal((await request("/api/manager/dashboard", "GET", undefined, adminCookie)).status, 403);
+  assert.equal((await request("/api/manager/dashboard")).status, 401);
+  assert.equal((await request("/api/leads/" + otherLead.id + "/followup-completions", "POST", {}, managerCookie)).status, 404);
+  assert.equal((await request("/api/leads/" + tenantLead.id + "/followup-completions", "POST", {}, managerCookie)).status, 404);
+  assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, tenantManagerCookie)).status, 404);
+  const tenantDashboard = await json(await request("/api/manager/dashboard", "GET", undefined, tenantManagerCookie));
+  assert.equal(tenantDashboard.followups[0].id, tenantLead.id);
+  assert.ok(!JSON.stringify(tenantDashboard).includes("Dashboard Team Lead"));
+  const response = await request("/api/manager/dashboard", "GET", undefined, managerCookie);
+  assert.equal(response.status, 200);
+  let dashboard = await json(response);
+  assert.equal(dashboard.totals.open_value, 100);
+  assert.equal(dashboard.totals.weighted_pipeline, 60);
+  assert.equal(dashboard.totals.overdue, 1);
+  assert.equal(dashboard.followups[0].id, lead.id);
+  assert.equal(dashboard.activity.calls, 1);
+  assert.equal(dashboard.activity.updates, 3);
+  assert.equal(dashboard.activity.contacted, 1);
+  assert.equal(dashboard.conversions.lead_to_opportunity.percent, 100);
+  assert.equal(dashboard.conversions.opportunity_to_proposal.percent, 100);
+  assert.equal(dashboard.conversions.proposal_to_won.percent, 0);
+  assert.equal(dashboard.team.length, 1);
+  assert.equal(dashboard.team[0].name, "Dashboard Sales");
+  assert.ok(!JSON.stringify(dashboard).includes("Other Team Private Lead"));
+  assert.ok(!JSON.stringify(dashboard).includes("Northwind Dashboard Private"));
+  const scopedDb = new Database(dbPath);
+  try {
+    const old = new Date(Date.now() - 15 * 86400000).toISOString();
+    scopedDb.prepare("UPDATE leads SET updated_at = ?, created_at = ? WHERE id = ?").run(old, old, lead.id);
+    scopedDb.prepare("UPDATE activities SET created_at = ? WHERE lead_id = ?").run(old, lead.id);
+    const critical = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+    assert.equal(critical.health.find(function (item) { return item.category === "Critical"; }).count, 1);
+    assert.equal(critical.totals.stalled, 1);
+    assert.equal(critical.age.find(function (item) { return item.category === "8–15 days"; }).count, 1);
+    scopedDb.prepare("UPDATE leads SET updated_at = ?, created_at = ? WHERE id = ?").run(new Date().toISOString(), new Date().toISOString(), lead.id);
+  } finally { scopedDb.close(); }
+  const snapshot = await request("/api/manager/forecast-snapshots", "POST", { period: "month" }, managerCookie);
+  assert.equal(snapshot.status, 201);
+  dashboard = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+  assert.equal(dashboard.snapshots.length, 1);
+  assert.equal(dashboard.snapshots[0].weighted_value, 60);
+  assert.equal((await request("/api/manager/forecast-snapshots", "POST", { period: "year" }, managerCookie)).status, 400);
+  assert.equal((await request("/api/manager/forecast-snapshots", "POST", { period: "month" }, salesCookie)).status, 403);
+  const rollbackDb = new Database(dbPath);
+  try {
+    rollbackDb.exec("CREATE TRIGGER test_followup_tracking_failure BEFORE INSERT ON followup_completions BEGIN SELECT RAISE(ABORT, 'completion failure'); END");
+    assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 500);
+    assert.equal(rollbackDb.prepare("SELECT next_followup FROM leads WHERE id = ?").get(lead.id).next_followup, yesterday);
+  } finally {
+    rollbackDb.exec("DROP TRIGGER IF EXISTS test_followup_tracking_failure");
+    rollbackDb.close();
+  }
+  assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 200);
+  assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 409);
+  dashboard = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+  assert.equal(dashboard.totals.overdue, 0);
+  assert.equal(dashboard.activity.completed, 1);
+  assert.equal((await json(await request("/api/leads/" + lead.id, "GET", undefined, salesCookie))).next_followup, null);
+  const superCookie = sessionFor("superadmin@example.test");
+  const featuresUrl = "/api/superadmin/tenants/1/features";
+  try {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "FORECASTING", enabled: false }] }, superCookie)).status, 200);
+    dashboard = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+    assert.equal(dashboard.totals.weighted_pipeline, null);
+    assert.deepEqual(dashboard.snapshots, []);
+    assert.equal((await request("/api/manager/forecast-snapshots", "POST", { period: "month" }, managerCookie)).status, 403);
+  } finally {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "FORECASTING", enabled: null }] }, superCookie)).status, 200);
   }
 });
 

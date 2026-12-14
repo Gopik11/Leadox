@@ -257,6 +257,30 @@ db.exec([
   "  note TEXT NOT NULL,",
   "  created_at TEXT NOT NULL",
   ");",
+  "CREATE INDEX IF NOT EXISTS idx_activities_lead_type_created ON activities(lead_id, type, created_at);",
+  "CREATE TABLE IF NOT EXISTS lead_stage_history (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  from_stage TEXT, to_stage TEXT NOT NULL, actor_id INTEGER REFERENCES users(id),",
+  "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_lead_stage_history_lead ON lead_stage_history(lead_id, id);",
+  "CREATE INDEX IF NOT EXISTS idx_lead_stage_history_stage ON lead_stage_history(lead_id, to_stage, id);",
+  "CREATE TABLE IF NOT EXISTS followup_completions (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  due_date TEXT NOT NULL, completed_at TEXT NOT NULL,",
+  "  completed_by INTEGER REFERENCES users(id)",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_followup_completions_lead ON followup_completions(lead_id, completed_at);",
+  "CREATE TABLE IF NOT EXISTS manager_forecast_snapshots (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  manager_id INTEGER NOT NULL REFERENCES users(id), period TEXT NOT NULL CHECK (period IN ('month','quarter')),",
+  "  period_from TEXT NOT NULL, period_to TEXT NOT NULL, captured_at TEXT NOT NULL,",
+  "  won_value REAL NOT NULL, weighted_value REAL NOT NULL, pipeline_value REAL NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_manager_forecast_snapshots ON manager_forecast_snapshots(tenant_id, manager_id, captured_at DESC);",
+  "CREATE TABLE IF NOT EXISTS dashboard_tracking (id INTEGER PRIMARY KEY CHECK (id = 1), started_at TEXT NOT NULL);",
   "CREATE TABLE IF NOT EXISTS annual_targets (",
   "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
   "  year INTEGER NOT NULL,",
@@ -272,6 +296,7 @@ db.exec([
 db.prepare(
   "INSERT OR IGNORE INTO tenants (id, slug, name, status, created_at) VALUES (1, 'default', 'Default Workspace', 'active', ?)"
 ).run(new Date().toISOString());
+db.prepare("INSERT OR IGNORE INTO dashboard_tracking (id, started_at) VALUES (1, ?)").run(new Date().toISOString());
 
 function tableColumns(table) {
   return db.pragma("table_info(" + table + ")").map(function (column) { return column.name; });
@@ -1757,8 +1782,160 @@ function revenueForecast(user, period) {
   };
 }
 
+function managerDashboard(user) {
+  const visibility = userScope(user, "l");
+  const params = visibility.params;
+  const today = now().slice(0, 10);
+  const monthStart = today.slice(0, 7) + "-01";
+  const weekEnd = new Date(Date.parse(today + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
+  const base = "WITH scoped AS (SELECT l.*, " +
+    "COALESCE((SELECT SUM(ll.qty * ll.unit_price) FROM lead_lines ll WHERE ll.lead_id = l.id), 0) AS value, " +
+    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type IN ('call','email','meeting')) AS last_contact, " +
+    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id) AS last_activity " +
+    "FROM leads l WHERE " + visibility.sql + ") ";
+  const open = "stage IN (" + OPEN_STAGE_SQL + ")";
+  const totals = db.prepare(base +
+    "SELECT COUNT(*) AS leads, COALESCE(SUM(CASE WHEN " + open + " THEN value ELSE 0 END),0) AS open_value, " +
+    "COALESCE(SUM(CASE WHEN stage = 'Won' AND substr(closed_at,1,10) >= ? AND substr(closed_at,1,10) <= ? THEN value ELSE 0 END),0) AS won_month, " +
+    "COALESCE(SUM(CASE WHEN stage = 'Lost' AND substr(closed_at,1,10) >= ? AND substr(closed_at,1,10) <= ? THEN value ELSE 0 END),0) AS lost_month, " +
+    "SUM(CASE WHEN " + open + " AND next_followup < ? THEN 1 ELSE 0 END) AS overdue, " +
+    "SUM(CASE WHEN " + open + " AND next_followup = ? THEN 1 ELSE 0 END) AS due_today, " +
+    "SUM(CASE WHEN " + open + " AND julianday('now') - julianday(MAX(updated_at, COALESCE(last_activity, updated_at))) >= 14 THEN 1 ELSE 0 END) AS stalled, " +
+    "SUM(CASE WHEN " + open + " AND expected_close_date IS NULL THEN 1 ELSE 0 END) AS undated, " +
+    "SUM(CASE WHEN " + open + " AND expected_close_date >= ? AND expected_close_date <= ? THEN 1 ELSE 0 END) AS closing_week " +
+    "FROM scoped"
+  ).get(...params, monthStart, today, monthStart, today, today, today, today, weekEnd);
+  ["overdue", "due_today", "stalled", "undated", "closing_week"].forEach(function (key) { totals[key] = totals[key] || 0; });
+  const health = db.prepare(base +
+    "SELECT CASE WHEN julianday('now') - julianday(MAX(updated_at, COALESCE(last_activity, updated_at))) < 7 THEN 'Healthy' " +
+    "WHEN julianday('now') - julianday(MAX(updated_at, COALESCE(last_activity, updated_at))) < 14 THEN 'At risk' ELSE 'Critical' END AS category, " +
+    "COUNT(*) AS count, COALESCE(SUM(value),0) AS value FROM scoped WHERE " + open + " GROUP BY category"
+  ).all(...params);
+  const age = db.prepare(base +
+    "SELECT CASE WHEN julianday('now') - julianday(created_at) < 8 THEN '0–7 days' " +
+    "WHEN julianday('now') - julianday(created_at) < 16 THEN '8–15 days' " +
+    "WHEN julianday('now') - julianday(created_at) < 31 THEN '16–30 days' ELSE '31+ days' END AS category, " +
+    "COUNT(*) AS count, COALESCE(SUM(value),0) AS value FROM scoped WHERE " + open + " GROUP BY category"
+  ).all(...params);
+  const oldLeads = db.prepare(base +
+    "SELECT id, company, value FROM scoped WHERE " + open + " AND julianday('now') - julianday(created_at) >= 31 ORDER BY value DESC, id LIMIT 5"
+  ).all(...params);
+  const dueIds = db.prepare(base +
+    "SELECT id FROM scoped WHERE " + open + " AND next_followup IS NOT NULL AND next_followup <= ? " +
+    "ORDER BY next_followup, value DESC, id LIMIT 10"
+  ).all(...params, today);
+  const due = dueIds.map(function (row) { return fetchLeads(user, row.id)[0]; });
+  const team = db.prepare(base +
+    "SELECT u.id, u.name, u.active, COUNT(s.id) AS opportunities, " +
+    "COALESCE(SUM(CASE WHEN s.stage = 'Won' THEN s.value ELSE 0 END),0) AS won_value, " +
+    "SUM(CASE WHEN s.stage = 'Won' THEN 1 ELSE 0 END) AS won_count, SUM(CASE WHEN s.stage = 'Lost' THEN 1 ELSE 0 END) AS lost_count, " +
+    "SUM(CASE WHEN s.stage IN (" + OPEN_STAGE_SQL + ") AND s.next_followup < ? THEN 1 ELSE 0 END) AS overdue, " +
+    "(SELECT COUNT(*) FROM followup_completions fc JOIN scoped x ON x.id = fc.lead_id WHERE fc.completed_by = u.id AND substr(fc.completed_at,1,10) >= ?) AS completed_month " +
+    "FROM users u LEFT JOIN scoped s ON s.owner_id = u.id WHERE u.tenant_id = ? AND u.manager_id = ? AND u.role = 'sales' " +
+    "GROUP BY u.id ORDER BY won_value DESC, u.name"
+  ).all(...params, today, monthStart, user.tenant_id, user.id).map(function (row) {
+    row.win_rate = row.won_count + row.lost_count ? Math.round(row.won_count * 100 / (row.won_count + row.lost_count)) : null;
+    return row;
+  });
+  const territories = TERRITORY_MANAGEMENT_ENABLED ? db.prepare(base +
+    "SELECT COALESCE(t.name, 'Unassigned') AS name, COALESCE(SUM(CASE WHEN s.stage IN (" + OPEN_STAGE_SQL + ") THEN s.value ELSE 0 END),0) AS pipeline, " +
+    "COALESCE(SUM(CASE WHEN s.stage = 'Won' THEN s.value ELSE 0 END),0) AS won, " +
+    "SUM(CASE WHEN s.stage = 'Won' THEN 1 ELSE 0 END) AS won_count, SUM(CASE WHEN s.stage = 'Lost' THEN 1 ELSE 0 END) AS lost_count " +
+    "FROM scoped s LEFT JOIN territories t ON t.id = s.territory_id AND t.tenant_id = s.tenant_id GROUP BY s.territory_id ORDER BY won DESC, name"
+  ).all(...params).map(function (row) {
+    row.win_rate = row.won_count + row.lost_count ? Math.round(row.won_count * 100 / (row.won_count + row.lost_count)) : null;
+    return row;
+  }) : null;
+  const activity = db.prepare(base +
+    "SELECT SUM(CASE WHEN a.type = 'call' THEN 1 ELSE 0 END) AS calls, SUM(CASE WHEN a.type = 'email' THEN 1 ELSE 0 END) AS emails, " +
+    "SUM(CASE WHEN a.type = 'meeting' THEN 1 ELSE 0 END) AS meetings, SUM(CASE WHEN a.type = 'lead_update' THEN 1 ELSE 0 END) AS updates, " +
+    "COUNT(DISTINCT CASE WHEN a.type IN ('call','email','meeting') THEN s.id END) AS contacted " +
+    "FROM scoped s JOIN activities a ON a.lead_id = s.id WHERE substr(a.created_at,1,10) >= ? AND substr(a.created_at,1,10) <= ?"
+  ).get(...params, monthStart, today);
+  ["calls", "emails", "meetings", "updates", "contacted"].forEach(function (key) { activity[key] = activity[key] || 0; });
+  activity.completed = db.prepare(base +
+    "SELECT COUNT(*) AS count FROM followup_completions fc JOIN scoped s ON s.id = fc.lead_id " +
+    "WHERE substr(fc.completed_at,1,10) >= ? AND substr(fc.completed_at,1,10) <= ?"
+  ).get(...params, monthStart, today).count;
+  function trend(format, modifier) {
+    return db.prepare(base +
+      "SELECT strftime(?, a.created_at) AS period, a.type, COUNT(*) AS count FROM activities a JOIN scoped s ON s.id = a.lead_id " +
+      "WHERE a.type IN ('call','email','meeting','task','lead_update') AND julianday(a.created_at) >= julianday('now', ?) GROUP BY period, a.type ORDER BY period DESC, a.type"
+    ).all(...params, format, modifier);
+  }
+  const recent = db.prepare(base +
+    "SELECT a.type, a.created_at, s.company, COALESCE(u.name, 'Unknown') AS actor FROM activities a " +
+    "JOIN scoped s ON s.id = a.lead_id LEFT JOIN users u ON u.id = a.user_id AND u.tenant_id = s.tenant_id " +
+    "ORDER BY a.created_at DESC, a.id DESC LIMIT 10"
+  ).all(...params);
+  const customers = db.prepare(base +
+    "SELECT SUM(CASE WHEN record_type = 'Suspect' AND substr(created_at,1,10) >= ? THEN 1 ELSE 0 END) AS prospects, " +
+    "SUM(CASE WHEN record_type = 'Customer' AND substr(created_at,1,10) >= ? THEN 1 ELSE 0 END) AS customers, " +
+    "SUM(CASE WHEN record_type = 'Customer' AND NOT EXISTS (SELECT 1 FROM scoped s WHERE s.customer_record_id = cr.id AND s.last_contact IS NOT NULL) THEN 1 ELSE 0 END) AS without_contact, " +
+    "SUM(CASE WHEN record_type = 'Customer' AND EXISTS (SELECT 1 FROM scoped s WHERE s.customer_record_id = cr.id AND s.last_contact IS NOT NULL) " +
+    "AND NOT EXISTS (SELECT 1 FROM scoped s WHERE s.customer_record_id = cr.id AND julianday(s.last_contact) >= julianday('now','-90 days')) THEN 1 ELSE 0 END) AS dormant, " +
+    "SUM(CASE WHEN (SELECT COUNT(*) FROM scoped s WHERE s.customer_record_id = cr.id) >= 2 THEN 1 ELSE 0 END) AS repeat_customers " +
+    "FROM customer_records cr WHERE cr.tenant_id = ? AND cr.manager_id = ? AND cr.active = 1"
+  ).get(...params, monthStart, monthStart, user.tenant_id, user.id);
+  ["prospects", "customers", "without_contact", "dormant", "repeat_customers"].forEach(function (key) { customers[key] = customers[key] || 0; });
+  const tracking = db.prepare("SELECT started_at FROM dashboard_tracking WHERE id = 1").get().started_at;
+  const tracked = db.prepare(base +
+    "SELECT COUNT(DISTINCT h.lead_id) AS count FROM lead_stage_history h JOIN scoped s ON s.id = h.lead_id WHERE h.from_stage IS NULL"
+  ).get(...params).count;
+  const stages = STAGES.filter(function (stage) { return stage !== "Lost"; }).map(function (stage) {
+    const current = db.prepare(base + "SELECT COUNT(*) AS count, COALESCE(SUM(value),0) AS value FROM scoped WHERE stage = ?").get(...params, stage);
+    const reached = db.prepare(base +
+      "SELECT COUNT(DISTINCT h.lead_id) AS count FROM lead_stage_history h JOIN scoped s ON s.id = h.lead_id " +
+      "WHERE h.to_stage = ? AND EXISTS (SELECT 1 FROM lead_stage_history start WHERE start.lead_id = h.lead_id AND start.from_stage IS NULL)"
+    ).get(...params, stage).count;
+    return { stage: stage, count: current.count, value: current.value, tracked_reached: reached };
+  });
+  function conversion(source, target) {
+    const result = db.prepare(base +
+      "SELECT COUNT(*) AS denominator, SUM(CASE WHEN EXISTS (SELECT 1 FROM lead_stage_history target " +
+      "WHERE target.lead_id = s.id AND target.to_stage = ? " +
+      (source ? "AND target.id > (SELECT MIN(origin.id) FROM lead_stage_history origin WHERE origin.lead_id = s.id AND origin.to_stage = ?) " : "") +
+      ") THEN 1 ELSE 0 END) AS numerator " +
+      "FROM scoped s WHERE EXISTS (SELECT 1 FROM lead_stage_history start WHERE start.lead_id = s.id AND start.from_stage IS NULL) " +
+      (source ? "AND EXISTS (SELECT 1 FROM lead_stage_history origin WHERE origin.lead_id = s.id AND origin.to_stage = ?) " : "")
+    ).get(...params, target, ...(source ? [source, source] : []));
+    return { numerator: result.numerator || 0, denominator: result.denominator,
+      percent: result.denominator ? Math.round((result.numerator || 0) * 100 / result.denominator) : null };
+  }
+  const snapshots = featureEnabled(user.tenant_id, "FORECASTING") ? db.prepare(
+    "SELECT id, period, period_from, period_to, captured_at, won_value, weighted_value, pipeline_value " +
+    "FROM manager_forecast_snapshots WHERE tenant_id = ? AND manager_id = ? ORDER BY captured_at DESC, id DESC LIMIT 10"
+  ).all(user.tenant_id, user.id) : [];
+  if (featureEnabled(user.tenant_id, "FORECASTING")) {
+    const weightedCases = OPEN_STAGES.map(function (stage) {
+      return "WHEN '" + stage + "' THEN value * " + (STAGE_PROBABILITIES[stage] / 100);
+    }).join(" ");
+    totals.weighted_pipeline = db.prepare(base +
+      "SELECT COALESCE(SUM(CASE stage " + weightedCases + " ELSE 0 END), 0) AS value FROM scoped"
+    ).get(...params).value;
+  } else totals.weighted_pipeline = null;
+  stages.forEach(function (item, index) {
+    item.conversion = index ? conversion(stages[index - 1].stage, item.stage) : null;
+  });
+  return { today: today, tracking_started_at: tracking, tracked_leads: tracked, totals: totals, health: health, age: age,
+    old_leads: oldLeads, followups: due, team: team, territories: territories, activity: activity,
+    trends: { daily: trend("%Y-%m-%d", "-7 days"), weekly: trend("%Y-W%W", "-56 days"), monthly: trend("%Y-%m", "-6 months") },
+    recent: recent, customers: customers, funnel: stages, whatsapp_enabled: featureEnabled(user.tenant_id, "WHATSAPP"),
+    conversions: { lead_to_opportunity: conversion(null, "Qualified"), opportunity_to_proposal: conversion("Qualified", "Proposal"),
+      proposal_to_won: conversion("Proposal", "Won") }, snapshots: snapshots };
+}
+
 function logActivity(leadId, userId, type, note) {
   db.prepare("INSERT INTO activities (lead_id, user_id, type, note, created_at) VALUES (?, ?, ?, ?, ?)").run(leadId, userId, type, note, now());
+}
+
+function recordStageTransition(leadId, fromStage, toStage, actorId, timestamp) {
+  try {
+    db.prepare("INSERT INTO lead_stage_history (lead_id, from_stage, to_stage, actor_id, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(leadId, fromStage, toStage, actorId, timestamp);
+  } catch (error) {
+    throw new Error("Unable to record lead stage history", { cause: error });
+  }
 }
 
 function logManagerDiscountApprovals(leadId, userId, lines) {
@@ -2500,12 +2677,33 @@ app.put("/api/targets/:year", auth, adminOnly, h(function (req, res) {
 app.get("/api/leads", auth, h(function (req, res) { res.json(listLeads(req.user, req.query)); }));
 
 app.get("/api/overview", auth, h(function (req, res) { res.json(overview(req.user)); }));
+app.get("/api/manager/dashboard", auth, h(function (req, res) {
+  if (req.user.role !== "manager") throw new HttpError(403, "Sales managers only");
+  res.json(managerDashboard(req.user));
+}));
 app.get("/api/forecast", auth, h(function (req, res) {
   if (!featureEnabled(req.user.tenant_id, "FORECASTING")) {
     throw new HttpError(403, "Forecasting is not enabled for this workspace", { code: "FEATURE_DISABLED", feature: "FORECASTING" });
   }
   const period = req.query.period === undefined ? "month" : req.query.period;
   res.json(revenueForecast(req.user, period));
+}));
+
+app.post("/api/manager/forecast-snapshots", auth, h(function (req, res) {
+  if (req.user.role !== "manager") throw new HttpError(403, "Sales managers only");
+  if (!featureEnabled(req.user.tenant_id, "FORECASTING")) {
+    throw new HttpError(403, "Forecasting is not enabled for this workspace", { code: "FEATURE_DISABLED", feature: "FORECASTING" });
+  }
+  const period = bodyObject(req).period;
+  const range = forecastRange(period);
+  const forecast = revenueForecast(req.user, period);
+  const timestamp = now();
+  const result = db.prepare(
+    "INSERT INTO manager_forecast_snapshots (tenant_id, manager_id, period, period_from, period_to, captured_at, won_value, weighted_value, pipeline_value) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(req.user.tenant_id, req.user.id, period, range.closed_from.slice(0, 10), range.to, timestamp,
+    forecast.totals.won_revenue, forecast.totals.weighted_forecast, forecast.totals.open_pipeline_value);
+  res.status(201).json({ id: Number(result.lastInsertRowid), captured_at: timestamp });
 }));
 
 app.get("/api/leads/:id", auth, h(function (req, res) {
@@ -2543,6 +2741,7 @@ app.post("/api/leads", auth, h(function (req, res) {
       territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
     insertLines(info.lastInsertRowid, lines);
     logActivity(info.lastInsertRowid, req.user.id, "note", "Lead created");
+    recordStageTransition(info.lastInsertRowid, null, f.stage, req.user.id, stamp);
     logManagerDiscountApprovals(info.lastInsertRowid, req.user.id, lines);
     return info.lastInsertRowid;
   })();
@@ -2562,8 +2761,12 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const territoryId = TERRITORY_MANAGEMENT_ENABLED
     ? (territoryMatch.territory ? territoryMatch.territory.id : null)
     : cur.territory_id;
-  const existing = db.prepare("SELECT product_id, qty, unit_price FROM lead_lines WHERE lead_id = ?").all(id);
+  const existing = db.prepare("SELECT product_id, qty, unit_price FROM lead_lines WHERE lead_id = ? ORDER BY id").all(id);
   const lines = b.lines !== undefined ? cleanLines(b, req.user, existing) : null;
+  const changed = Object.keys(f).some(function (key) { return f[key] !== cur[key]; }) ||
+    ownerId !== cur.owner_id || territoryId !== cur.territory_id || customerRecordId !== cur.customer_record_id ||
+    (lines && JSON.stringify(lines.map(function (line) { return [line.product_id, line.qty, line.unit_price]; })) !==
+      JSON.stringify(existing.map(function (line) { return [line.product_id, line.qty, line.unit_price]; })));
   const stamp = now();
   const closing = f.stage === "Won" || f.stage === "Lost";
   const closedAt = closing ? (cur.closed_at && cur.stage === f.stage ? cur.closed_at : stamp) : null;
@@ -2577,7 +2780,11 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
       insertLines(id, lines);
       logManagerDiscountApprovals(id, req.user.id, lines);
     }
-    if (f.stage !== cur.stage) logActivity(id, req.user.id, "note", "Stage changed from " + cur.stage + " to " + f.stage);
+    if (f.stage !== cur.stage) {
+      logActivity(id, req.user.id, "note", "Stage changed from " + cur.stage + " to " + f.stage);
+      recordStageTransition(id, cur.stage, f.stage, req.user.id, stamp);
+    }
+    if (changed) logActivity(id, req.user.id, "lead_update", "Lead updated");
     if (ownerId !== cur.owner_id) {
       const o = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, req.user.tenant_id);
       logActivity(id, req.user.id, "note", "Lead reassigned to " + o.name);
@@ -2602,6 +2809,26 @@ app.post("/api/leads/:id/activities", auth, h(function (req, res) {
   if (!note) throw new HttpError(400, "Write what happened");
   logActivity(id, req.user.id, type, note);
   res.status(201).json({ ok: true });
+}));
+
+app.post("/api/leads/:id/followup-completions", auth, h(function (req, res) {
+  const id = idParam(req);
+  db.transaction(function () {
+    const lead = db.prepare("SELECT id, owner_id, stage, next_followup FROM leads WHERE id = ? AND tenant_id = ?")
+      .get(id, req.user.tenant_id);
+    if (!lead || !canAccessLead(req.user, lead.owner_id)) throw new HttpError(404, "Lead not found");
+    if (OPEN_STAGES.indexOf(lead.stage) < 0 || !lead.next_followup) throw new HttpError(409, "This lead has no open follow-up to complete");
+    const timestamp = now();
+    try {
+      db.prepare("INSERT INTO followup_completions (lead_id, due_date, completed_at, completed_by) VALUES (?, ?, ?, ?)")
+        .run(id, lead.next_followup, timestamp, req.user.id);
+    } catch (error) {
+      throw new Error("Unable to record follow-up completion", { cause: error });
+    }
+    db.prepare("UPDATE leads SET next_followup = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?").run(timestamp, id, req.user.tenant_id);
+    logActivity(id, req.user.id, "task", "Follow-up completed");
+  })();
+  res.json({ ok: true });
 }));
 
 // ---------- Export ----------

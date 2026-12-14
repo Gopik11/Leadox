@@ -172,6 +172,32 @@ The database is created at `data/leads.db` by default. Keep `.env`, `data/`, and
 
 Run the integration tests with `npm test`.
 
+## Sales manager command center
+
+Sales Managers see team-scoped operational alerts, revenue and conversion measures, funnel and pipeline health, team and territory performance, follow-ups, aging, customer insights, activity trends and forecast scenarios. Admin and Sales Executive dashboards retain their existing views. The dashboard includes the manager's own leads and those currently owned by their direct team; team rankings include direct Sales Executives only. Data remains scoped to the signed-in tenant and current team. The territory section is hidden when territory management is disabled.
+
+All reporting dates use UTC. Open pipeline includes the existing open stages. Won and lost monthly revenue uses current lead values and the current `closed_at` date; edits, reassignments, reopening or deletion can change these reports. Calls, emails and meetings count logged lead activities; contacted leads are distinct leads with a logged call, email or meeting this month. Lead updates count actual changes made through the lead edit API after this feature is installed. Active/inactive means the user account's active flag, not recent activity.
+
+Pipeline health uses the latest lead update or logged activity: under 7 days is healthy, 7 to under 14 days at risk, and 14 days or more critical. Aging is based on elapsed whole days since creation: 0–7, 8–15, 16–30, and 31+. The dashboard lists the five highest-value open leads aged 31+ days. The closing-soon alert means a close date in the next seven UTC dates, **not** a prediction. Team win rate is current won divided by current won plus lost; rankings can be sorted by won value, lead count, win rate, or completed-follow-up count. "Needs attention" means at least one currently overdue follow-up, not a personnel evaluation.
+
+The follow-up section shows up to ten open leads due today or overdue, oldest date first and higher value first within a date. **Complete** explicitly records the due date and actor, clears the current follow-up date, and logs a task in the same transaction. The user can set a new date on the lead afterward. Historical completed or missed follow-ups cannot be reconstructed; overdue means an open lead's current follow-up date is before today. Call and email links open external applications and do not automatically record an activity. The WhatsApp link is shown only when the tenant's `WHATSAPP` flag is enabled and opens an external service with the phone number; it is not an integration. Schedule/edit opens the existing lead editor and does not send a meeting invitation.
+
+Conversions use only leads created after stage tracking was installed and still visible to the manager. The denominator is the tracked cohort that reached the source stage, and the numerator reached the destination afterward; lead-to-qualified uses all tracked leads as the denominator. Skipped, reversed and unrecorded stages do not imply a conversion. Results are observed-to-date, not finalized cohort conversion rates. Older leads do not enter these denominators, and ownership changes or deletion affect results. `n/a` means there is no denominator.
+
+Forecast scenarios are available only when `FORECASTING` is enabled. For the selected month or quarter, worst is period-to-date won revenue; likely adds the existing stage-weighted dated open pipeline; best adds the full dated open pipeline. These are transparent scenarios, not predicted outcomes. Managers can explicitly record a snapshot; snapshots are private to the manager and tenant and are not automatically captured. **Forecast accuracy and historical actuals remain unavailable** because the application does not yet retain reliable immutable period-end outcomes. A productivity score is intentionally deferred pending an agreed formula. There is no AI prediction, automatic call/email logging, meeting invitation, notification system or retrospective reconstruction.
+
+Customer insights use active registry records assigned to the manager. "Added this month" refers to creation date and current classification, not a historical status transition. Customers without contact have no linked team lead with a logged call/email/meeting; dormant customers have a recorded contact but none in the last 90 days. Repeat records have at least two currently visible linked leads. Activity trends use logged events on leads currently visible to the team; logged tasks are not necessarily completed follow-ups. Weekly buckets use SQLite's UTC `%Y-W%W` convention.
+
+### Migration and APIs
+
+Startup adds `lead_stage_history`, `followup_completions`, `manager_forecast_snapshots`, `dashboard_tracking` and lookup indexes without backfilling past events. Stage changes and lead creation record their stage history atomically; deleting a lead removes its stage and completion history. Snapshots persist separately and are included in database backups. Take and verify a SQLite-aware backup before upgrading and do not run old and new application versions against the database simultaneously.
+
+- `GET /api/manager/dashboard` is Sales Manager-only and returns current team-scoped aggregates, conversion coverage, follow-ups and up to ten manager-owned snapshots.
+- `POST /api/leads/:id/followup-completions` requires a visible open lead with a current follow-up; it returns 409 if none exists and 404 when the lead is unavailable to the caller.
+- `POST /api/manager/forecast-snapshots` accepts `{ "period": "month" }` or `{ "period": "quarter" }`, requires a Sales Manager and the tenant's enabled `FORECASTING` flag, and records the current scenario inputs.
+
+Mutations require the existing `X-Requested-With: fetch` header. The dashboard does not expose a tenant-wide lead viewer to managers, and a disabled forecasting flag prevents retrieval of weighted pipeline and saved snapshots. Scores, AI, period-end accuracy and a complete scheduling workflow require separate designs and reliable data capture.
+
 ## Production deployment
 
 The application binds to `127.0.0.1`; expose it through a trusted reverse proxy configured for HTTPS. Set `NODE_ENV=production` and `COOKIE_SECURE=true` in the deployment environment. Startup fails closed if production is configured without secure cookies.

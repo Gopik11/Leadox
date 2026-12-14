@@ -323,6 +323,58 @@ test("subscription drawer displays history and saves workspace subscription chan
   assert.match(root.textContent, /Startertrial2026-12-31/);
 });
 
+test("manager dashboard presents team alerts and completes a follow-up", async function () {
+  const root = new Element("root");
+  let completed = false;
+  const conversion = { percent: 50, numerator: 1, denominator: 2 };
+  const dashboard = {
+    today: "2026-03-01", tracking_started_at: "2026-02-01T00:00:00.000Z",
+    totals: { open_value: 100, weighted_pipeline: 60, won_month: 20, lost_month: 0,
+      overdue: 1, due_today: 0, stalled: 1, undated: 0, closing_week: 1 },
+    conversions: { lead_to_opportunity: conversion, opportunity_to_proposal: conversion, proposal_to_won: conversion },
+    activity: { calls: 1, emails: 0, meetings: 0, updates: 1, completed: 0, contacted: 1 },
+    team: [{ name: "Team member", active: 1, won_value: 20, opportunities: 1, win_rate: 50, completed_month: 0, overdue: 1 }],
+    funnel: [{ stage: "New", count: 1, value: 100, conversion: null }],
+    health: [{ category: "Critical", count: 1, value: 100 }], age: [], old_leads: [],
+    customers: { prospects: 0, customers: 0, dormant: 0, without_contact: 0, repeat_customers: 0 },
+    territories: [], trends: { daily: [], weekly: [], monthly: [] }, recent: [], snapshots: [], whatsapp_enabled: false,
+    followups: [{ id: 7, company: "Follow-up lead", owner_name: "Team member", stage: "New",
+      next_followup: "2026-02-28", value: 100, phone: "+123456789", email: "lead@example.test", lines: [] }]
+  };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      if (url === "/api/leads/7/followup-completions" && options.method === "POST") {
+        completed = true; dashboard.followups = []; dashboard.totals.overdue = 0; dashboard.activity.completed = 1;
+      } else if (url !== "/api/manager/dashboard" && url !== "/api/overview") throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return url === "/api/manager/dashboard" ? dashboard : {}; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Manager", role: "manager" };
+  context.S.config = { currency: "$", features: { FORECASTING: true } };
+  context.S.managerDashboard = dashboard;
+  context.S.forecast = { totals: { won_revenue: 20, weighted_forecast: 60, open_pipeline_value: 100 } };
+  context.render();
+  assert.match(root.textContent, /Rule-based alerts, not AI predictions/);
+  assert.match(root.textContent, /Worst case/);
+  assert.match(root.textContent, /50% \(1\/2\)/);
+  assert.match(root.textContent, /Forecast accuracy and historical actuals are unavailable/);
+  const followup = findAll(root, function (node) { return node.attributes["aria-label"] === "Follow-up command center"; })[0];
+  assert.equal(findAll(followup, function (node) { return node.tag === "a" && node.attributes.href === "tel:+123456789"; }).length, 1);
+  assert.equal(findAll(followup, function (node) { return node.textContent === "WhatsApp"; }).length, 0);
+  await findAll(followup, function (node) { return node.tag === "button" && node.textContent === "Complete"; })[0].events.click();
+  assert.equal(completed, true);
+  assert.match(root.textContent, /Follow-up completed/);
+  assert.match(root.textContent, /No follow-ups due today or overdue/);
+});
+
 test("forecasting is removed from tenant views when the server disables it", async function () {
   const root = new Element("root");
   const context = vm.createContext({

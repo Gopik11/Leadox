@@ -18,6 +18,8 @@ var S = {
   me: null, config: { currency: "$", max_discount: 0.15, territory_management_enabled: false },
   products: [], leads: [], leadsTotal: 0, leadsPage: 1, leadsPageSize: 25,
   followups: [], followupsTotal: 0, followupsPage: 1, overview: null, forecast: null, forecastPeriod: "month", users: [], teamUsers: [],
+  managerDashboard: null, managerDashboardError: "", managerDashboardLoading: false, managerFollowupSaving: null, managerSnapshotSaving: false,
+  managerTeamSort: "revenue",
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
   customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
   registryFile: null, registryImportResult: null,
@@ -50,6 +52,7 @@ var featureSaveVersion = 0;
 var subscriptionOverviewVersion = 0;
 var subscriptionWorkspaceVersion = 0;
 var subscriptionSaveVersion = 0;
+var managerDashboardVersion = 0;
 var PLATFORM_ACTIVITY_EVENTS = [
   ["WORKSPACE_CREATED", "Workspace created"],
   ["WORKSPACE_SUSPENDED", "Workspace suspended"],
@@ -234,10 +237,48 @@ async function loadAll() {
   if (S.config.territory_management_enabled) S.territories = await api("GET", "/api/territories");
   var customerData = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100");
   S.customerRecords = customerData.items;
+  if (S.me.role === "manager") await loadManagerDashboard();
   if (S.me.role === "admin") {
     var firstManager = S.users.filter(function (user) { return user.role === "manager" && user.active; })[0];
     S.registryManagerId = firstManager ? firstManager.id : null;
   }
+}
+
+async function loadManagerDashboard() {
+  var version = ++managerDashboardVersion;
+  S.managerDashboardLoading = true; S.managerDashboardError = "";
+  try {
+    var data = await api("GET", "/api/manager/dashboard");
+    if (version !== managerDashboardVersion) return;
+    S.managerDashboard = data;
+  } catch (error) {
+    if (version !== managerDashboardVersion) return;
+    S.managerDashboard = null; S.managerDashboardError = error.message;
+  }
+  S.managerDashboardLoading = false;
+  render();
+}
+
+async function completeManagerFollowup(id) {
+  if (S.managerFollowupSaving !== null) return;
+  S.managerFollowupSaving = id; S.err = ""; render();
+  try {
+    await api("POST", "/api/leads/" + id + "/followup-completions", {});
+    await Promise.all([loadManagerDashboard(), api("GET", "/api/overview").then(function (data) { S.overview = data; })]);
+    S.msg = "Follow-up completed. Set a new follow-up date on the lead if needed.";
+  } catch (error) { S.err = error.message; }
+  S.managerFollowupSaving = null; render();
+}
+
+async function captureManagerForecast() {
+  if (S.managerSnapshotSaving) return;
+  S.managerSnapshotSaving = true; S.err = ""; render();
+  try {
+    await api("POST", "/api/manager/forecast-snapshots", { period: S.forecastPeriod });
+    await loadManagerDashboard();
+    S.msg = "Forecast snapshot recorded.";
+  } catch (error) { S.err = error.message; }
+  S.managerSnapshotSaving = false; render();
 }
 
 async function boot() {
@@ -459,6 +500,7 @@ function go(view) {
   S.registryImportResult = null; S.registryFile = null;
   render();
   if (view === "reports") loadReport();
+  if (view === "dashboard" && S.me.role === "manager") loadManagerDashboard();
   if (view === "followups") {
     loadFollowupPage(1).then(render).catch(function (e) { S.err = e.message; render(); });
   }
@@ -470,6 +512,7 @@ async function logout() {
     await api("POST", "/api/logout");
     auditLogVersion++; platformActivityVersion++; featureCatalogVersion++; featureWorkspaceVersion++; featureSaveVersion++;
     subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
+    managerDashboardVersion++;
     S.me = null; S.err = ""; S.auditLogOpen = false; S.auditLog = null;
     S.auditLogError = ""; S.tenantCreated = null; S.platformActivity = null;
     S.platformActivityError = ""; S.platformActivityFilters = { from: "", to: "", workspace_id: "", event_type: "" };
@@ -477,6 +520,7 @@ async function logout() {
     S.featureFilters = { search: "", category: "", sort: "name" }; S.featureMessage = "";
     S.subscriptionOverview = null; S.subscriptionPlans = []; S.subscriptionWorkspace = null; S.subscriptionWorkspaceId = null;
     S.subscriptionDraft = null; S.subscriptionSaving = false; S.subscriptionMessage = "";
+    S.managerDashboard = null; S.managerDashboardError = ""; S.managerFollowupSaving = null; S.managerSnapshotSaving = false;
     render();
   } catch (e) {
     S.err = "Could not sign out: " + e.message;
@@ -1014,6 +1058,7 @@ function targetSummaryView() {
 }
 
 function dashboardView() {
+  if (S.me.role === "manager") return managerDashboardView();
   var d = S.overview;
   if (!d) return el("p", {}, "Loading dashboard...");
   var t = d.totals;
@@ -1067,6 +1112,166 @@ function dashboardView() {
       d.next_followups.length ? table(["Date", "Company", "Stage", "Value"],
         d.next_followups.map(function (l) { return [dueTag(l), l.company, l.stage, money(l.value)]; }), [3],
         function (i) { openForm(d.next_followups[i]); }) : el("p", {}, "No open follow-ups.")));
+}
+
+function managerDashboardView() {
+  var d = S.managerDashboard;
+  if (!d) return el("div", {},
+    el("h2", {}, "Sales command center"),
+    S.managerDashboardLoading ? el("p", {}, "Loading team dashboard...") : null,
+    S.managerDashboardError ? el("div", {}, el("p", { class: "error" }, "Team dashboard could not be loaded: " + S.managerDashboardError),
+      el("button", { onClick: loadManagerDashboard }, "Retry dashboard")) : null);
+  var metric = function (value, title, detail) {
+    return el("div", { class: "card metric" }, el("strong", {}, value), el("span", {}, title),
+      detail ? el("small", { class: "manager-metric-detail" }, detail) : null);
+  };
+  var totals = d.totals;
+  var forecast = forecastingEnabled() ? S.forecast : null;
+  var conv = d.conversions;
+  var active = d.team.filter(function (member) { return member.active; }).length;
+  var team = d.team.slice().sort(function (a, b) {
+    var key = S.managerTeamSort === "opportunities" ? "opportunities" :
+      S.managerTeamSort === "win_rate" ? "win_rate" : S.managerTeamSort === "completed" ? "completed_month" : "won_value";
+    if (a[key] === null) return b[key] === null ? a.name.localeCompare(b.name) : 1;
+    if (b[key] === null) return -1;
+    return b[key] - a[key] || a.name.localeCompare(b.name);
+  });
+  var followupRows = d.followups.map(function (lead) {
+    var phone = String(lead.phone || "").replace(/[^\d+]/g, "");
+    var whatsapp = String(lead.phone || "").replace(/\D/g, "");
+    var actions = el("div", { class: "manager-quick-actions" },
+      phone && /^\+?\d+$/.test(phone) ? el("a", { class: "btn", href: "tel:" + phone }, "Call") : null,
+      lead.email ? el("a", { class: "btn", href: "mailto:" + encodeURIComponent(lead.email) }, "Email") : null,
+      d.whatsapp_enabled && /^\d{8,15}$/.test(whatsapp) ? el("a", { class: "btn", href: "https://wa.me/" + whatsapp,
+        target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
+      el("button", { type: "button", onClick: function () { return openForm(lead); } }, "Schedule / edit"),
+      el("button", { type: "button", disabled: S.managerFollowupSaving !== null,
+        onClick: function () { return completeManagerFollowup(lead.id); } },
+        S.managerFollowupSaving === lead.id ? "Saving..." : "Complete"));
+    var due = lead.next_followup < d.today ? el("span", {}, lead.next_followup + " ", el("span", { class: "tag late" }, "overdue")) :
+      el("span", {}, lead.next_followup + " ", el("span", { class: "tag today" }, "today"));
+    return [due, lead.company, lead.owner_name, money(lead.value), actions];
+  });
+  function categoryRows(categories, names) {
+    return names.map(function (name) {
+      var row = categories.filter(function (item) { return item.category === name; })[0] || { count: 0, value: 0 };
+      return [name, String(row.count), money(row.value)];
+    });
+  }
+  function conversionText(value) { return pct(value.percent) + " (" + value.numerator + "/" + value.denominator + ")"; }
+  function trendRows(rows) {
+    return rows.length ? table(["Period (UTC)", "Activity", "Recorded"], rows.map(function (row) {
+      return [row.period, row.type, String(row.count)];
+    }), [2]) : el("p", {}, "No recorded activities in this period.");
+  }
+  return el("div", { class: "manager-dashboard" },
+    el("h2", {}, "Sales command center: my team"),
+    el("p", { class: "muted" }, "Team-scoped operational data. Dates and reporting periods use UTC."),
+    el("section", { class: "card manager-alerts", "aria-label": "Action required" },
+      el("h3", {}, "Action required"),
+      el("p", {}, "Rule-based alerts, not AI predictions."),
+      el("div", { class: "grid" },
+        metric(String(totals.overdue), "Overdue follow-ups"),
+        metric(String(totals.stalled), "Stalled 14+ days", "No lead update or logged activity"),
+        metric(String(totals.undated), "Open leads without close dates"),
+        metric(String(totals.closing_week), "Scheduled to close in 7 days", "Not a likelihood prediction")),
+      el("button", { onClick: function () { go("followups"); } }, "Review follow-ups")),
+    el("h3", {}, "Executive sales overview"),
+    el("div", { class: "grid" },
+      metric(money(totals.open_value), "Open pipeline"),
+      forecastingEnabled() ? metric(money(totals.weighted_pipeline), "Weighted open pipeline") : null,
+      forecast ? metric(money(forecast.totals.won_revenue + forecast.totals.weighted_forecast), "Likely forecast", S.forecastPeriod) : null,
+      metric(money(totals.won_month), "Won revenue this month"),
+      metric(money(totals.lost_month), "Lost revenue this month")),
+    el("div", { class: "grid" },
+      metric(conversionText(conv.lead_to_opportunity), "Lead to qualified"),
+      metric(conversionText(conv.opportunity_to_proposal), "Qualified to proposal"),
+      metric(conversionText(conv.proposal_to_won), "Proposal to won"),
+      metric(String(d.activity.calls), "Calls logged this month"),
+      metric(String(d.activity.emails), "Emails logged this month"),
+      metric(String(d.activity.meetings), "Meetings logged this month"),
+      metric(String(d.activity.updates), "Lead updates logged this month"),
+      metric(String(d.activity.completed), "Follow-ups completed this month"),
+      metric(String(d.activity.contacted), "Leads contacted this month"),
+      metric(String(active), "Active sales users"),
+      metric(String(d.team.length - active), "Inactive sales users"),
+      metric(String(totals.overdue), "Overdue follow-ups")),
+    el("p", { class: "muted" }, "Conversion cohorts include only leads created since tracking began " + d.tracking_started_at.slice(0, 10) + "; " +
+      "stages must be recorded in order. Cohorts use current team ownership and exclude deleted leads."),
+    forecast ? el("section", { class: "card", "aria-label": "Forecast scenarios" },
+      el("h3", {}, "Revenue forecast scenarios"),
+      el("p", {}, "For this " + S.forecastPeriod + ": booked wins plus open leads with expected close dates in the remaining period. Estimates, not predictions."),
+      el("div", { class: "grid" },
+        metric(money(forecast.totals.won_revenue), "Worst case", "Won revenue only"),
+        metric(money(forecast.totals.won_revenue + forecast.totals.weighted_forecast), "Likely", "Won plus weighted pipeline"),
+        metric(money(forecast.totals.won_revenue + forecast.totals.open_pipeline_value), "Best case", "Won plus dated pipeline")),
+      label("Forecast period", el("select", { value: S.forecastPeriod, onChange: function (event) { return changeForecastPeriod(event.target.value); } },
+        options([{ value: "month", label: "This month" }, { value: "quarter", label: "This quarter" }]))),
+      el("button", { disabled: S.managerSnapshotSaving, onClick: captureManagerForecast },
+        S.managerSnapshotSaving ? "Recording..." : "Record forecast snapshot"),
+      el("p", {}, "Forecast accuracy and historical actuals are unavailable until reliable period-end outcomes can be recorded."),
+      d.snapshots.length ? table(["Captured (UTC)", "Period", "Worst", "Likely", "Best"], d.snapshots.map(function (snapshot) {
+        return [snapshot.captured_at, snapshot.period_from + " to " + snapshot.period_to, money(snapshot.won_value),
+          money(snapshot.won_value + snapshot.weighted_value), money(snapshot.won_value + snapshot.pipeline_value)];
+      }), [2, 3, 4]) : el("p", {}, "No forecast snapshots recorded.")) : null,
+    el("div", { class: "grid" },
+      el("section", { class: "card", "aria-label": "Sales funnel" }, el("h3", {}, "Sales funnel"),
+        el("p", {}, "Current stage counts and value; conversion uses tracked lead histories."),
+        table(["Stage", "Current", "Value", "Tracked conversion"], d.funnel.map(function (row) {
+          return [row.stage, String(row.count), money(row.value), row.conversion ? conversionText(row.conversion) : "n/a"];
+        }), [1, 2, 3])),
+      el("section", { class: "card", "aria-label": "Pipeline health" }, el("h3", {}, "Pipeline health"),
+        el("p", {}, "Healthy: under 7 days; at risk: 7–under 14; critical: 14+ days since the latest update or logged activity."),
+        table(["Health", "Leads", "Value", "Share"], categoryRows(d.health, ["Healthy", "At risk", "Critical"]).map(function (row) {
+          var total = d.health.reduce(function (sum, item) { return sum + item.count; }, 0);
+          return row.concat(total ? Math.round(Number(row[1]) * 100 / total) + "%" : "n/a");
+        }), [1, 2, 3])),
+      d.territories ? el("section", { class: "card", "aria-label": "Territory performance" },
+        el("h3", {}, "Territory performance"), el("p", {}, "Team leads only; ranked by won revenue."),
+        d.territories.length ? table(["Territory", "Pipeline", "Won", "Win rate"], d.territories.map(function (row) {
+          return [row.name, money(row.pipeline), money(row.won), pct(row.win_rate)];
+        }), [1, 2, 3]) : el("p", {}, "No team territories yet.")) : null),
+    el("section", { class: "card", "aria-label": "Team performance" },
+      el("h3", {}, "Team performance"),
+      el("p", {}, "Won revenue and lead counts are all-time. Completed follow-ups are this month. Needs attention means at least one overdue follow-up."),
+      label("Rank team by", el("select", { value: S.managerTeamSort, onChange: function (event) { S.managerTeamSort = event.target.value; render(); } },
+        options([{ value: "revenue", label: "Won revenue" }, { value: "opportunities", label: "Lead count" },
+          { value: "win_rate", label: "Win rate" }, { value: "completed", label: "Follow-ups completed" }]))),
+      team.length ? table(["Team member", "Status", "Won", "Leads", "Win rate", "Completed this month", "Overdue"], team.map(function (member) {
+        return [member.name, member.active ? "Active" : "Inactive", money(member.won_value), String(member.opportunities),
+          pct(member.win_rate), String(member.completed_month), member.overdue ? String(member.overdue) + " · Needs attention" : "0"];
+      }), [2, 3, 4, 5, 6]) : el("p", {}, "No sales users assigned to your team."),
+      el("p", { class: "muted" }, "Productivity scores are deferred until a scoring methodology is agreed.")),
+    el("section", { class: "card", "aria-label": "Follow-up command center" },
+      el("h3", {}, "Follow-up command center"),
+      el("p", {}, totals.due_today + " due today · " + totals.overdue + " overdue. Showing up to 10 due or overdue leads, oldest first; higher value first on the same date."),
+      followupRows.length ? table(["Due", "Lead", "Owner", "Value", "Quick actions"], followupRows, [3]) :
+        el("p", {}, "No follow-ups due today or overdue."),
+      el("p", { class: "muted" }, "Call, email and WhatsApp open external apps and do not record activity automatically. Schedule / edit opens the lead; no meeting invitation is sent.")),
+    el("div", { class: "grid" },
+      el("section", { class: "card", "aria-label": "Lead aging" }, el("h3", {}, "Lead aging"),
+        table(["Age", "Open leads", "Value"], categoryRows(d.age, ["0–7 days", "8–15 days", "16–30 days", "31+ days"]), [1, 2]),
+        el("h4", {}, "Highest-value leads aged 31+ days"),
+        d.old_leads.length ? table(["Lead", "Value"], d.old_leads.map(function (lead) { return [lead.company, money(lead.value)]; }), [1]) :
+          el("p", {}, "No open leads aged 31+ days.")),
+      el("section", { class: "card", "aria-label": "Customer and prospect insights" }, el("h3", {}, "Customer and prospect insights"),
+        el("p", {}, "Current active registry classifications, owned by your team."),
+        el("ul", {},
+          el("li", {}, d.customers.prospects + " current suspects added this month"),
+          el("li", {}, d.customers.customers + " current customers added this month"),
+          el("li", {}, d.customers.dormant + " customers without logged contact in 90+ days"),
+          el("li", {}, d.customers.without_contact + " customers without logged contact"),
+          el("li", {}, d.customers.repeat_customers + " registry records linked to 2+ team leads")))),
+    el("details", { class: "card" }, el("summary", {}, "Activity trends and recent activity"),
+      el("p", {}, "Counts are logged activities for leads currently in your team; task entries are not necessarily completed follow-ups."),
+      el("h4", {}, "Daily · last 7 days"), trendRows(d.trends.daily),
+      el("h4", {}, "Weekly · last 56 days"), trendRows(d.trends.weekly),
+      el("h4", {}, "Monthly · last 6 months"), trendRows(d.trends.monthly),
+      el("h4", {}, "Recent activity"),
+      d.recent.length ? table(["Time (UTC)", "Activity", "Lead", "Actor"], d.recent.map(function (row) {
+        return [row.created_at, row.type, row.company, row.actor];
+      })) : el("p", {}, "No team activity recorded.")),
+    targetSummaryView());
 }
 
 // ---------- leads list ----------
