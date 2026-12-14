@@ -415,6 +415,8 @@ For rollback, stop the application and take a separate SQLite-aware backup of th
 
 The application binds to `127.0.0.1`; expose it through a trusted reverse proxy configured for HTTPS. Set `NODE_ENV=production` and `COOKIE_SECURE=true` in the deployment environment. Startup fails closed if production is configured without secure cookies.
 
+For voice notes, allow at least 7 MiB request bodies at the reverse proxy for `POST /api/collaboration/threads/:id/voice`; the application independently limits decoded audio to 5 MiB. Keep other route limits unchanged.
+
 Bootstrap passwords are used only when their initial accounts are created. Changing `ADMIN_PASSWORD` or `SUPERADMIN_PASSWORD` in `.env` does not update an existing password hash. Production startup also refuses the sample `replace-with-*` password values.
 
 To reset the default tenant Admin and Superadmin from the current `.env`, first verify that the running service's `EnvironmentFile`, `WorkingDirectory`, and resolved `DB_PATH` point to the intended installation. Stop the service and take a SQLite-aware backup. Run `npm run reset:bootstrap-passwords` for a dry run, then `npm run reset:bootstrap-passwords -- --apply` to update only mismatching hashes and revoke those accounts' active sessions. The command checks account roles, active state, configured emails, database path, and placeholder values; it does not reset tenant Admins.
