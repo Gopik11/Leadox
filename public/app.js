@@ -24,6 +24,9 @@ var S = {
   calendar: null, calendarError: "", calendarLoading: false, calendarView: "month",
   calendarDate: new Date().toISOString().slice(0, 10),
   notifications: null, notificationsError: "", notificationsLoading: false, notificationsSaving: false,
+  collaboration: { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false },
+  collaborationNotifications: null, collaborationNotificationsError: "", collaborationLead: null,
+  threads: null,
   managerTeamSort: "revenue",
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
   customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
@@ -77,6 +80,9 @@ var coachingVersion = 0;
 var marketVersion = 0;
 var marketSaveVersion = 0;
 var notificationsBadge = null;
+var collaborationBadge = null;
+var collaborationVersion = 0;
+var collaborationNotificationsVersion = 0;
 var PLATFORM_ACTIVITY_EVENTS = [
   ["WORKSPACE_CREATED", "Workspace created"],
   ["WORKSPACE_SUSPENDED", "Workspace suspended"],
@@ -138,7 +144,7 @@ function todayStr() {
 }
 function daysUntil(s) { return Math.round((Date.parse(s) - Date.parse(todayStr())) / 86400000); }
 function dueTag(l) {
-  if (!l.next_followup) return "No date";
+  if (!l.next_followup) return isOpen(l) ? (l.followup_defer_reason ? "Deferred: " + l.followup_defer_reason : "Needs next action") : "No date";
   if (isOpen(l)) {
     var d = daysUntil(l.next_followup);
     if (d < 0) return el("span", {}, l.next_followup + " ", el("span", { class: "tag late" }, "overdue"));
@@ -203,6 +209,17 @@ async function api(method, url, body) {
       S.assistant = null; S.copilot = null;
       if (S.view === "copilot") S.view = "dashboard";
     }
+    var collaboration = res.headers && res.headers.get("X-LeadOx-Collaboration");
+    if (S.me && (collaboration === "enabled" || collaboration === "disabled")) {
+      if (!S.config.features) S.config.features = {};
+      var collaborationChanged = S.config.features.COLLABORATION !== (collaboration === "enabled");
+      S.config.features.COLLABORATION = collaboration === "enabled";
+      if (collaboration === "disabled") {
+        S.collaborationLead = null; S.collaborationNotifications = null;
+        if (S.view === "collaboration") S.view = "dashboard";
+      }
+      if (collaborationChanged) render();
+    }
     if (changed) render();
   }
   var data = await res.json().catch(function () { return {}; });
@@ -213,6 +230,8 @@ async function api(method, url, body) {
     S.marketDraft = { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" };
     S.me = null; S.assistant = null; S.copilot = null; S.invitationResult = null; S.inviteForm = null;
     S.company = null; S.companyLogoChange = undefined; S.guidedImport = null; S.productImportFile = null;
+    collaborationVersion++; collaborationNotificationsVersion++; S.collaborationLead = null; S.collaborationNotifications = null;
+    S.collaboration = { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false };
     S.onboarding = null; S.err = "Please sign in again"; render();
   }
   if (!res.ok) {
@@ -282,6 +301,7 @@ async function loadAll() {
   if (S.me.role === "manager") await loadManagerDashboard();
   if (S.me.role === "sales") await loadMyDay();
   if (S.me.role !== "viewer") await loadNotifications();
+  if (S.config.features && S.config.features.COLLABORATION) await loadCollaborationNotifications();
   if (S.me.role === "admin") {
     var firstManager = S.users.filter(function (user) { return user.role === "manager" && user.active; })[0];
     S.registryManagerId = firstManager ? firstManager.id : null;
@@ -303,11 +323,12 @@ async function loadMyDay() {
   render();
 }
 
-async function myDayAction(task, action, due) {
+async function myDayAction(task, action, due, nextDate, reason) {
   if (S.myDaySaving) return;
   S.myDaySaving = true; S.err = ""; render();
   try {
-    await api("POST", "/api/my-day/actions", { key: task.key, action: action, due_at: due });
+    await api("POST", "/api/my-day/actions", { key: task.key, action: action, due_at: due,
+      next_followup: nextDate, followup_defer_reason: reason });
     S.overview = await api("GET", "/api/overview");
     await loadMyDay();
     S.msg = action === "complete" ? "Task completed." : "Task rescheduled.";
@@ -407,13 +428,15 @@ async function loadManagerDashboard() {
   render();
 }
 
-async function completeManagerFollowup(id) {
+async function completeManagerFollowup(lead, nextDate, reason) {
   if (S.managerFollowupSaving !== null) return;
-  S.managerFollowupSaving = id; S.err = ""; render();
+  S.managerFollowupSaving = lead.id; S.err = ""; render();
   try {
-    await api("POST", "/api/leads/" + id + "/followup-completions", {});
+    await api("POST", "/api/leads/" + lead.id + "/followup-completions", {
+      expected_followup: lead.next_followup, next_followup: nextDate, followup_defer_reason: reason
+    });
     await Promise.all([loadManagerDashboard(), api("GET", "/api/overview").then(function (data) { S.overview = data; })]);
-    S.msg = "Follow-up completed. Set a new follow-up date on the lead if needed.";
+    S.msg = "Follow-up completed and next action recorded.";
   } catch (error) { S.err = error.message; }
   S.managerFollowupSaving = null; render();
 }
@@ -432,6 +455,7 @@ async function captureManagerForecast() {
 async function boot() {
   setInterval(function () {
     if (S.me && S.me.role !== "superadmin" && S.me.role !== "viewer" && !S.me.must_change_password) loadNotifications();
+    if (S.me && S.me.role !== "superadmin" && !S.me.must_change_password && S.config.features && S.config.features.COLLABORATION) loadCollaborationNotifications();
   }, 60000);
   var inviteMatch = /^#invite=([a-f0-9]{64})$/.exec(window.location.hash);
   if (inviteMatch) {
@@ -847,7 +871,8 @@ async function confirmCopilotFollowup() {
   var saved = false;
   try {
     await api("PATCH", "/api/leads/" + pending.lead.id, { copilot: true, next_followup: pending.due,
-      expected_next_followup: pending.lead.next_followup || null, require_open: true });
+      expected_next_followup: pending.lead.next_followup || null,
+      expected_defer_reason: pending.lead.followup_defer_reason || "", require_open: true });
     saved = true;
     if (S.copilot !== c) return;
     c.pending = null; c.result = { message: "Follow-up saved for " + pending.lead.company + " on " + pending.due + " UTC. No message was sent." };
@@ -884,6 +909,7 @@ function go(view) {
   if (view === "dashboard" && S.me.role === "sales") loadMyDay();
   if (view === "calendar") loadCalendar();
   if (view === "notifications") loadNotifications();
+  if (view === "collaboration") { loadCollaboration(1); loadThreads(1); }
   if (view === "coaching") loadCoaching();
   if (view === "market") loadMarket(1);
   if (view === "copilot") loadCopilotHistory();
@@ -901,6 +927,10 @@ async function logout() {
     auditLogVersion++; platformActivityVersion++; featureCatalogVersion++; featureWorkspaceVersion++; featureSaveVersion++;
     subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
     managerDashboardVersion++; myDayVersion++; calendarVersion++; notificationsVersion++; coachingVersion++; marketVersion++; marketSaveVersion++;
+    collaborationVersion++; collaborationNotificationsVersion++;
+    S.collaborationLead = null; S.collaborationNotifications = null;
+    S.threads = null;
+    S.collaboration = { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false };
     S.me = null; S.company = null; S.companyLogoChange = undefined; S.inviteForm = null; S.invitationResult = null;
     S.productImportFile = null; S.productImportResult = null; S.onboarding = null; S.onboardingStep = 0;
     S.guidedImport = null;
@@ -1404,6 +1434,7 @@ function appView() {
   var items = [["dashboard", "Dashboard"], ["leads", "Leads"], ["followups", "Follow-ups"], ["products", "Product master"]];
   if (S.me.role !== "viewer") items.push(["calendar", "Calendar"], ["notifications", "Reminders"], ["coaching", "Coaching"], ["market", "Market Intelligence"]);
   if (S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT) items.push(["copilot", "Sales Copilot"]);
+  if (S.config.features && S.config.features.COLLABORATION) items.push(["collaboration", "Collaboration"]);
   if (S.me.role === "admin") {
     items.push(["reports", "Reports"], ["targets", "Targets"], ["users", "Users"], ["company", "Company profile"], ["onboarding", "Setup"]);
     if (S.config.territory_management_enabled) items.push(["territories", "Territories"]);
@@ -1414,6 +1445,7 @@ function appView() {
   var nav = el("nav", {}, items.map(function (it) {
     var button = el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
     if (it[0] === "notifications") { notificationsBadge = button; updateNotificationsBadge(); }
+    if (it[0] === "collaboration") { collaborationBadge = button; updateCollaborationBadge(); }
     return button;
   }));
   var head = el("header", {},
@@ -1539,6 +1571,7 @@ function viewBody() {
     case "followups": return followupsView();
     case "calendar": return calendarView();
     case "notifications": return notificationsView();
+    case "collaboration": return collaborationView();
     case "coaching": return coachingView();
     case "market": return marketView();
     case "copilot": return copilotView();
@@ -1762,12 +1795,358 @@ function calendarView() {
     el("div", { class: "card" }, controls, modes, el("p", {}, range.from + " to " + range.to),
       S.calendarLoading ? el("p", {}, "Loading calendar...") : null,
       S.calendarError ? el("div", {}, el("p", { class: "error" }, "Calendar could not be loaded: " + S.calendarError),
-        el("button", { onClick: loadCalendar }, "Retry calendar")) : null, content));
+        el("button", { onClick: loadCalendar }, "Retry calendar")) : null, content),
+    S.calendar && S.calendar.undated_actions ? el("section", { class: "card" }, el("h3", {}, "Undated next actions to review"),
+      el("p", {}, S.calendar.undated_total + " open leads without a dated follow-up; showing up to 100. No dates have been assumed."),
+      S.calendar.undated_actions.length ? el("ul", {}, S.calendar.undated_actions.map(function (lead) {
+        return el("li", {}, el("button", { onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
+          " · " + lead.owner_name + " · " + (lead.followup_defer_reason ? "Deferred: " + lead.followup_defer_reason : "Needs next action"));
+      })) : el("p", {}, "No undated next actions.")) : null);
+}
+
+function updateCollaborationBadge() {
+  if (!collaborationBadge) return;
+  var count = S.collaborationNotifications && S.collaborationNotifications.unread_count;
+  collaborationBadge.textContent = "Collaboration" + (S.collaborationNotificationsError ? " (!)" : count ? " (" + count + ")" : "");
+}
+
+async function loadCollaborationNotifications() {
+  var version = ++collaborationNotificationsVersion;
+  var user = S.me;
+  try {
+    var data = await api("GET", "/api/collaboration/notifications");
+    if (version !== collaborationNotificationsVersion || S.me !== user) return;
+    S.collaborationNotifications = data; S.collaborationNotificationsError = "";
+  } catch (error) {
+    if (version !== collaborationNotificationsVersion || S.me !== user) return;
+    S.collaborationNotifications = null; S.collaborationNotificationsError = error.message;
+  }
+  if (S.view === "collaboration") render(); else updateCollaborationBadge();
+}
+
+async function loadCollaboration(page) {
+  var state = S.collaboration, version = ++collaborationVersion, user = S.me;
+  state.loading = true; state.error = ""; render();
+  try {
+    var params = new URLSearchParams({ q: state.query, page: String(page || 1) });
+    var data = await api("GET", "/api/collaboration/comments?" + params.toString());
+    if (version !== collaborationVersion || S.me !== user || S.collaboration !== state) return;
+    state.items = data.items; state.total = data.total; state.page = data.page; state.pages = data.pages;
+  } catch (error) {
+    if (version !== collaborationVersion || S.me !== user || S.collaboration !== state) return;
+    state.error = error.message; state.items = [];
+  }
+  state.loading = false;
+  if (S.view === "collaboration") render();
+}
+
+async function loadCollaborationLead(id, page) {
+  var state = S.collaborationLead;
+  if (!state || state.id !== id) {
+    state = { id: id, items: [], people: [], page: 1, pages: 0, draft: "", kind: "comment", mentions: [], error: "", loading: false, saving: false, version: 0 };
+    S.collaborationLead = state;
+  }
+  var version = ++state.version;
+  state.loading = true; state.error = "";
+  try {
+    var results = await Promise.all([
+      api("GET", "/api/collaboration/comments?lead_id=" + id + "&page=" + (page || 1)),
+      S.me.role === "viewer" ? Promise.resolve([]) : api("GET", "/api/leads/" + id + "/collaboration/people")
+    ]);
+    if (S.collaborationLead !== state || state.version !== version) return;
+    state.items = results[0].items; state.page = results[0].page; state.pages = results[0].pages; state.people = results[1];
+  } catch (error) {
+    if (S.collaborationLead !== state || state.version !== version) return;
+    state.error = error.message; state.items = [];
+  }
+  state.loading = false;
+  if ((S.form && S.form.id === id && S.view === "form") || (S.readonlyLead && S.readonlyLead.id === id && S.view === "lead-readonly")) render();
+}
+
+function collaborationItems(items) {
+  return items.length ? el("ul", { class: "collaboration-list" }, items.map(function (item) {
+    return el("li", {}, el("div", { class: "collaboration-meta" },
+      el("strong", {}, item.kind === "instruction" ? "Manager instruction" : "Comment"),
+      " · " + item.author_name + " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC"),
+    item.deleted_lead ? el("span", {}, item.company + " (deleted lead)") :
+      el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+    el("p", { class: "collaboration-text" }, item.body),
+    item.mentioned_names ? el("small", {}, "Mentions: " + item.mentioned_names) : null);
+  })) : el("p", {}, "No comments found.");
+}
+
+function threadState() {
+  if (!S.threads) S.threads = { items: [], page: 1, pages: 0, total: 0, selected: null, messages: [],
+    messagePage: 1, messagePages: 0, query: "", leadQuery: "", leads: [], people: [], recipients: [],
+    lead: null, kind: "direct", title: "", draft: "", transcript: "", file: null, summary: null,
+    notifications: [], error: "", busy: false, version: 0 };
+  return S.threads;
+}
+
+async function loadThreads(page) {
+  var t = threadState(), user = S.me;
+  try {
+    var results = await Promise.all([
+      api("GET", "/api/collaboration/threads?page=" + (page || 1)),
+      api("GET", "/api/collaboration/thread-notifications")
+    ]);
+    if (S.threads !== t || S.me !== user) return;
+    t.items = results[0].items; t.page = results[0].page; t.pages = results[0].pages; t.total = results[0].total;
+    t.notifications = results[1].items; t.error = "";
+  } catch (error) { if (S.threads === t && S.me === user) t.error = error.message; }
+  if (S.threads === t && S.view === "collaboration") render();
+}
+
+async function openThread(id, page) {
+  var t = threadState(), version = ++t.version, user = S.me;
+  try {
+    var results = await Promise.all([
+      api("GET", "/api/collaboration/threads/" + id),
+      api("GET", "/api/collaboration/threads/" + id + "/messages?" + new URLSearchParams({ q: t.query, page: String(page || 1) }).toString())
+    ]);
+    if (S.threads !== t || S.me !== user || version !== t.version) return;
+    if (!t.selected || t.selected.id !== id) {
+      t.people = []; t.recipients = []; t.lead = null; t.draft = ""; t.file = null; t.transcript = "";
+    }
+    t.selected = results[0]; t.messages = results[1].items; t.messagePage = results[1].page;
+    t.messagePages = results[1].pages; t.summary = null; t.error = "";
+  } catch (error) { if (S.threads === t && S.me === user && version === t.version) { t.selected = null; t.error = error.message; } }
+  if (S.threads === t && S.view === "collaboration") render();
+}
+
+async function findThreadLead() {
+  var t = threadState();
+  try {
+    var result = await api("GET", "/api/leads?" + new URLSearchParams({ q: t.leadQuery, page: "1", page_size: "20" }).toString());
+    if (S.threads !== t) return;
+    t.leads = result.items; t.error = "";
+  } catch (error) { if (S.threads === t) t.error = error.message; }
+  if (S.threads === t) render();
+}
+
+async function selectThreadLead(lead) {
+  var t = threadState();
+  t.lead = lead; t.people = []; t.recipients = []; t.selected = null; t.error = ""; render();
+  try {
+    var people = await api("GET", "/api/leads/" + lead.id + "/collaboration/people");
+    if (S.threads !== t || t.lead !== lead) return;
+    t.people = people;
+  } catch (error) { if (S.threads === t && t.lead === lead) t.error = error.message; }
+  if (S.threads === t && t.lead === lead) render();
+}
+
+function threadPeople(t) {
+  return t.people.length ? el("fieldset", { class: "collaboration-mentions" }, el("legend", {}, "Participants with lead access"),
+    t.people.map(function (person) {
+      return label(person.name + " (" + person.role + ")", el("input", { type: "checkbox", checked: t.recipients.includes(person.id),
+        onChange: function (event) {
+          t.recipients = event.target.checked ? t.recipients.concat([person.id]) : t.recipients.filter(function (id) { return id !== person.id; });
+        } }));
+    })) : el("p", { class: "muted" }, "No eligible participants loaded.");
+}
+
+async function threadAction(t, action) {
+  if (t.busy) return;
+  t.busy = true; t.error = ""; render();
+  try { await action(); }
+  catch (error) { if (S.threads === t) t.error = error.message; }
+  finally { if (S.threads === t) { t.busy = false; if (S.view === "collaboration") render(); } }
+}
+
+function collaborationThreadsView() {
+  var t = threadState(), selected = t.selected;
+  var create = S.me.role === "viewer" ? null : el("div", {},
+    el("h4", {}, "Start a private conversation"),
+    el("form", { class: "row", onSubmit: function (event) { event.preventDefault(); return findThreadLead(); } },
+      label("Find lead or opportunity", el("input", { type: "search", value: t.leadQuery, onInput: function (e) { t.leadQuery = e.target.value; } })),
+      el("button", { type: "submit" }, "Find")),
+    t.leads.length ? el("div", { class: "row" }, t.leads.map(function (lead) {
+      return el("button", { onClick: function () { return selectThreadLead(lead); } }, lead.company);
+    })) : null,
+    t.lead ? el("form", { onSubmit: function (event) {
+      event.preventDefault();
+      return threadAction(t, async function () {
+        var result = await api("POST", "/api/collaboration/threads", { lead_id: t.lead.id, kind: t.kind,
+          title: t.title, body: t.draft, recipients: t.recipients });
+        t.lead = null; t.recipients = []; t.draft = ""; t.title = ""; t.query = "";
+        await loadThreads(1); await openThread(result.id, 1);
+      });
+    } },
+    el("p", {}, "Linked to: " + t.lead.company),
+    label("Type", el("select", { value: t.kind, onChange: function (e) { t.kind = e.target.value; } },
+      options([{ value: "direct", label: "Direct message (one recipient)" }, { value: "channel", label: "Team channel" },
+        { value: "war_room", label: "Opportunity war room" }].concat(["admin", "manager"].includes(S.me.role) ?
+        [{ value: "broadcast", label: "Broadcast (no replies)" }] : [])))),
+    label("Title", el("input", { value: t.title, maxlength: "120", required: true, onInput: function (e) { t.title = e.target.value; } })),
+    label("First message", el("textarea", { value: t.draft, maxlength: "2000", required: true, onInput: function (e) { t.draft = e.target.value; } })),
+    threadPeople(t), el("p", { class: "muted" }, "Managers may broadcast only to eligible direct reports. Members see messages sent during their membership."),
+    el("button", { type: "submit", disabled: t.busy }, "Create")) : null);
+  var conversation = !selected ? null : el("div", {},
+    el("h4", {}, selected.title + " · " + selected.company),
+    el("p", { class: "muted" }, selected.kind.replace("_", " ") + " · Members: " + selected.members.map(function (member) { return member.name; }).join(", ")),
+    el("form", { class: "row", onSubmit: function (event) { event.preventDefault(); return openThread(selected.id, 1); } },
+      label("Search this conversation", el("input", { type: "search", value: t.query, onInput: function (e) { t.query = e.target.value; } })),
+      el("button", { type: "submit" }, "Search messages")),
+    t.messages.length ? el("ul", { class: "collaboration-list" }, t.messages.map(function (message) {
+      return el("li", {}, el("strong", {}, message.author_name), " · " + message.created_at.slice(0, 16).replace("T", " ") + " UTC",
+        message.kind === "voice" ? el("p", {}, "Sender-provided transcript:") : null,
+        el("p", { class: "collaboration-text" }, message.body),
+        message.kind === "voice" ? (message.audio_expires_at > new Date().toISOString() ?
+          el("audio", { controls: true, preload: "none", src: "/api/collaboration/threads/" + selected.id + "/voice/" + message.id }) :
+          el("small", {}, "Audio expired; transcript and audit metadata retained.")) : null);
+    })) : el("p", {}, "No visible messages."),
+    el("div", { class: "row" },
+      el("button", { disabled: t.messagePage <= 1, onClick: function () { return openThread(selected.id, t.messagePage - 1); } }, "Previous messages"),
+      el("span", {}, "Page " + t.messagePage + " of " + Math.max(1, t.messagePages)),
+      el("button", { disabled: t.messagePage >= t.messagePages, onClick: function () { return openThread(selected.id, t.messagePage + 1); } }, "Next messages")),
+    el("button", { onClick: function () { return threadAction(t, async function () {
+      t.summary = await api("GET", "/api/collaboration/threads/" + selected.id + "/summary");
+    }); } }, "Show local extractive summary"),
+    t.summary ? el("div", {}, el("p", { class: "muted" }, "Recent excerpts only; not AI-generated or a transcription."),
+      el("ul", {}, t.summary.excerpts.map(function (item) { return el("li", {}, item.author_name + ": " + item.body); }))) : null,
+    S.me.role !== "viewer" && selected.kind !== "broadcast" ? el("div", {},
+      el("form", { onSubmit: function (event) { event.preventDefault(); return threadAction(t, async function () {
+        await api("POST", "/api/collaboration/threads/" + selected.id + "/messages", { body: t.draft });
+        t.draft = ""; await openThread(selected.id, 1); await loadThreads(t.page);
+      }); } },
+      label("Message", el("textarea", { value: t.draft, maxlength: "2000", required: true, onInput: function (e) { t.draft = e.target.value; } })),
+      el("button", { type: "submit", disabled: t.busy }, "Send")),
+      el("form", { onSubmit: function (event) { event.preventDefault(); return threadAction(t, async function () {
+        if (!t.file || t.file.size > 5 * 1024 * 1024) throw new Error("Choose a recording up to 5 MB.");
+        var data = await new Promise(function (resolve, reject) {
+          var reader = new FileReader();
+          reader.onload = function () { resolve(String(reader.result).split(",")[1]); };
+          reader.onerror = function () { reject(new Error("Could not read the recording.")); };
+          reader.readAsDataURL(t.file);
+        });
+        await api("POST", "/api/collaboration/threads/" + selected.id + "/voice",
+          { type: t.file.type.split(";")[0], data: data, transcript: t.transcript });
+        t.file = null; t.transcript = ""; await openThread(selected.id, 1); await loadThreads(t.page);
+      }); } },
+      label("Choose voice recording (up to 5 MB)", el("input", { type: "file", accept: "audio/webm,audio/ogg,audio/mp4", capture: "user",
+        onChange: function (e) { t.file = e.target.files[0] || null; } })),
+      label("Searchable transcript (required)", el("textarea", { value: t.transcript, maxlength: "2000", required: true,
+        onInput: function (e) { t.transcript = e.target.value; } })),
+      el("p", { class: "muted" }, "Audio is retained for 90 days. The supplied transcript is not automatically verified."),
+      el("button", { type: "submit", disabled: t.busy }, "Send voice note"))) : null,
+    selected.created_by === S.me.id && ["channel", "war_room"].includes(selected.kind) ? el("div", {},
+      el("h5", {}, "Manage members"),
+      el("button", { onClick: function () { return threadAction(t, async function () {
+        t.people = await api("GET", "/api/leads/" + selected.lead_id + "/collaboration/people");
+        t.recipients = [];
+      }); } }, "Load eligible people"),
+      threadPeople(t),
+      el("button", { disabled: t.busy, onClick: function () { return threadAction(t, async function () {
+        await api("POST", "/api/collaboration/threads/" + selected.id + "/members", { recipients: t.recipients });
+        t.recipients = []; await openThread(selected.id, 1);
+      }); } }, "Add selected members"),
+      selected.members.filter(function (member) { return member.id !== S.me.id; }).map(function (member) {
+        return el("button", { disabled: t.busy, onClick: function () { return threadAction(t, async function () {
+          await api("POST", "/api/collaboration/threads/" + selected.id + "/remove-member", { user_id: member.id });
+          await openThread(selected.id, 1);
+        }); } }, "Remove " + member.name);
+      })) : null,
+    el("button", { disabled: t.busy, onClick: function () { return threadAction(t, async function () {
+      await api("POST", "/api/collaboration/threads/" + selected.id + "/leave", {});
+      t.selected = null; t.messages = []; await loadThreads(1);
+    }); } }, "Leave conversation"));
+  return el("section", { class: "card" }, el("h3", {}, "Private collaboration"),
+    t.error ? el("p", { class: "error" }, t.error) : null,
+    el("button", { onClick: function () { return loadThreads(t.page); } }, "Refresh private conversations"),
+    t.notifications.filter(function (n) { return !n.read_at; }).map(function (n) {
+      return el("p", {}, "New message · " + n.title + " · " + n.company + " ",
+        el("button", { onClick: function () { return threadAction(t, async function () {
+          await api("PATCH", "/api/collaboration/thread-notifications/" + n.id + "/read", {});
+          t.query = ""; await openThread(n.thread_id, 1); await loadThreads(t.page);
+        }); } }, "Open and mark read"));
+    }),
+    t.items.map(function (item) { return el("p", {},
+      el("button", { onClick: function () { t.query = ""; return openThread(item.id, 1); } }, item.title),
+      " · " + item.company + " · " + item.kind.replace("_", " ")); }),
+    el("div", { class: "row" }, el("button", { disabled: t.page <= 1, onClick: function () { return loadThreads(t.page - 1); } }, "Previous"),
+      el("span", {}, t.total + " conversations · page " + t.page + " of " + Math.max(1, t.pages)),
+      el("button", { disabled: t.page >= t.pages, onClick: function () { return loadThreads(t.page + 1); } }, "Next")),
+    conversation, create);
+}
+
+function collaborationView() {
+  var state = S.collaboration, notifications = S.collaborationNotifications;
+  var search = el("input", { type: "search", value: state.query, placeholder: "Comment or company",
+    onInput: function (event) { state.query = event.target.value; } });
+  return el("div", { class: "collaboration-hub" }, el("h2", {}, "Collaboration Hub"),
+    el("p", { class: "muted" }, "Lead and opportunity conversations follow your current record permissions."),
+    collaborationThreadsView(),
+    el("section", { class: "card" }, el("h3", {}, "Notifications"),
+      S.collaborationNotificationsError ? el("p", { class: "error" }, "Notifications could not be loaded: " + S.collaborationNotificationsError) : null,
+      el("button", { onClick: loadCollaborationNotifications }, "Refresh notifications"),
+      notifications && notifications.items.length ? el("ul", { class: "collaboration-list" }, notifications.items.map(function (item) {
+        return el("li", {}, (item.kind === "instruction" ? "Manager instruction" : "Mention") + " · ",
+          el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+          " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC ",
+          item.read_at ? "Read" : el("button", { onClick: async function () {
+            try { await api("PATCH", "/api/collaboration/notifications/" + item.id + "/read", {}); await loadCollaborationNotifications(); }
+            catch (error) { S.collaborationNotificationsError = error.message; render(); }
+          } }, "Mark read"));
+      })) : notifications ? el("p", {}, "No notifications.") : null,
+      notifications ? el("small", {}, "Showing up to " + notifications.limit + " notifications.") : null),
+    el("section", { class: "card" }, el("h3", {}, "Search conversations"),
+      el("form", { class: "row", onSubmit: function (event) { event.preventDefault(); return loadCollaboration(1); } },
+        label("Search comments", search), el("button", { type: "submit" }, "Search")),
+      state.loading ? el("p", {}, "Loading conversations...") : null,
+      state.error ? el("p", { class: "error" }, state.error) : collaborationItems(state.items),
+      el("div", { class: "row" }, el("button", { disabled: state.page <= 1, onClick: function () { return loadCollaboration(state.page - 1); } }, "Previous"),
+        el("span", {}, state.total + " comments · page " + state.page + " of " + Math.max(1, state.pages)),
+        el("button", { disabled: state.page >= state.pages, onClick: function () { return loadCollaboration(state.page + 1); } }, "Next"))));
+}
+
+function collaborationLeadView(id) {
+  var state = S.collaborationLead;
+  if (!state || state.id !== id) return el("section", { class: "card" }, el("h3", {}, "Collaboration"), el("p", {}, "Loading..."));
+  var canInstruct = S.me.role === "admin" || S.me.role === "manager";
+  var composer = S.me.role === "viewer" ? null : el("form", { onSubmit: async function (event) {
+    event.preventDefault();
+    if (state.saving) return;
+    state.saving = true; state.error = ""; render();
+    try {
+      await api("POST", "/api/leads/" + id + "/collaboration/comments", { kind: state.kind, body: state.draft, mentions: state.mentions });
+      if (S.collaborationLead !== state) return;
+      state.draft = ""; state.mentions = []; state.kind = "comment";
+      await loadCollaborationLead(id, 1);
+      loadCollaborationNotifications();
+    } catch (error) { if (S.collaborationLead === state) state.error = error.message; }
+    finally { state.saving = false; if (S.collaborationLead === state) render(); }
+  } },
+  canInstruct ? label("Message type", el("select", { value: state.kind, onChange: function (event) { state.kind = event.target.value; } },
+    options([{ value: "comment", label: "Comment" }, { value: "instruction", label: "Manager instruction" }]))) : null,
+  label("Comment", el("textarea", { rows: "3", maxlength: "2000", value: state.draft, onInput: function (event) { state.draft = event.target.value; } })),
+  state.people.length ? el("fieldset", { class: "collaboration-mentions" }, el("legend", {}, "Mention users"),
+    state.people.map(function (person) {
+      return label("@" + person.name, el("input", { type: "checkbox", checked: state.mentions.includes(person.id), onChange: function (event) {
+        state.mentions = event.target.checked ? state.mentions.concat([person.id]) : state.mentions.filter(function (id) { return id !== person.id; });
+      } }));
+    })) : null,
+  el("button", { type: "submit", disabled: state.saving }, state.saving ? "Posting..." : "Post"));
+  return el("section", { class: "card" }, el("h3", {}, "Collaboration"),
+    el("p", { class: "muted" }, "Visible to everyone who can access this lead. Comments are retained as audit history."),
+    el("button", { onClick: async function () {
+      go("collaboration");
+      if (S.me.role === "viewer") return;
+      try {
+        var lead = await api("GET", "/api/leads/" + id);
+        if (S.view === "collaboration") await selectThreadLead(lead);
+      } catch (error) { threadState().error = error.message; if (S.view === "collaboration") render(); }
+    } }, "Open private collaboration"),
+    composer, state.error ? el("p", { class: "error" }, state.error) : null,
+    state.loading ? el("p", {}, "Loading...") : collaborationItems(state.items),
+    el("div", { class: "row" }, el("button", { disabled: state.page <= 1, onClick: function () { return loadCollaborationLead(id, state.page - 1); } }, "Previous"),
+      el("span", {}, "Page " + state.page + " of " + Math.max(1, state.pages)),
+      el("button", { disabled: state.page >= state.pages, onClick: function () { return loadCollaborationLead(id, state.page + 1); } }, "Next")));
 }
 
 function notificationsView() {
   var labels = { not_contacted: "Customer not contacted", proposal: "Proposal pending", missed_followup: "Follow-up missed",
-    closing: "Expected close approaching", inactive: "Deal inactive" };
+    closing: "Expected close approaching", inactive: "Deal inactive", deferred_followup: "Follow-up deferred",
+    missing_next_action: "Next action needed" };
   var data = S.notifications;
   return el("div", {}, el("h2", {}, "Reminder Center"),
     el("p", { class: "muted" }, "Alerts are generated for your own open leads. Emails contain no customer details."),
@@ -1786,6 +2165,7 @@ function notificationsView() {
       data.items.length ? el("ul", { class: "reminder-list" }, data.items.map(function (item) {
         return el("li", {}, el("div", {}, el("strong", {}, labels[item.kind] || item.kind),
           " · ", el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+          el("div", {}, "Next action: ", dueTag(item)),
           el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC · Email: " + item.email_status)),
         item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
           onClick: function () { return markReminderRead(item.id); } }, "Mark read"));
@@ -1826,6 +2206,7 @@ function copilotView() {
     pending.lead ? el("div", { class: "copilot-confirm" }, el("h4", {}, "Review change"),
       el("p", {}, "Lead: " + pending.lead.company),
       el("p", {}, "Existing follow-up: " + (pending.lead.next_followup || "none") + ". New follow-up: " + pending.due + " UTC."),
+      pending.lead.followup_defer_reason ? el("p", {}, "This will replace the deferral: " + pending.lead.followup_defer_reason) : null,
       pending.lead.next_followup ? el("p", {}, "This will replace the existing follow-up date.") : null,
       el("button", { class: "primary", disabled: c.busy, onClick: confirmCopilotFollowup }, "Confirm follow-up")) : null,
     el("button", { disabled: c.busy, onClick: function () { c.pending = null; render(); } }, "Cancel")) : null;
@@ -2058,6 +2439,9 @@ function myDayView() {
   function taskRow(task) {
     var timed = task.kind === "call" || task.kind === "meeting" || task.kind === "demo";
     var due = el("input", { type: timed ? "datetime-local" : "date", "aria-label": "Reschedule " + labels[task.kind] + " for " + task.company });
+    var nextDate = el("input", { type: "date", "aria-label": "Next follow-up date for " + task.company });
+    var reason = el("input", { type: "text", maxlength: "1000", placeholder: "Reason to defer",
+      "aria-label": "Deferral reason for " + task.company });
     var phone = (task.phone || "").replace(/[^0-9+]/g, "");
     var whatsapp = (task.phone || "").replace(/\D/g, "");
     var actions = el("div", { class: "my-day-actions" },
@@ -2065,7 +2449,11 @@ function myDayView() {
       phone ? el("a", { href: "tel:" + encodeURIComponent(phone) }, "Call") : null,
       d.whatsapp_enabled && whatsapp ? el("a", { href: "https://wa.me/" + whatsapp, target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
       task.email ? el("a", { href: "mailto:" + encodeURIComponent(task.email) }, "Email") : null,
-      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "complete"); } }, "Complete"),
+      task.kind === "followup" ? el("span", {}, "After completion, enter either a next date or a deferral reason: ", nextDate, reason) : null,
+      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () {
+        return myDayAction(task, "complete", undefined, task.kind === "followup" ? nextDate.value : undefined,
+          task.kind === "followup" ? reason.value : undefined);
+      } }, "Complete"),
       due,
       el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "reschedule", due.value); } }, "Reschedule"));
     return [task.priority, task.company, dateText(task.due_at), labels[task.kind], actions];
@@ -2144,14 +2532,18 @@ function managerDashboardView() {
   var followupRows = d.followups.map(function (lead) {
     var phone = String(lead.phone || "").replace(/[^\d+]/g, "");
     var whatsapp = String(lead.phone || "").replace(/\D/g, "");
+    var nextDate = el("input", { type: "date", "aria-label": "Next follow-up date for " + lead.company });
+    var reason = el("input", { type: "text", maxlength: "1000", placeholder: "Reason to defer",
+      "aria-label": "Deferral reason for " + lead.company });
     var actions = el("div", { class: "manager-quick-actions" },
       phone && /^\+?\d+$/.test(phone) ? el("a", { class: "btn", href: "tel:" + phone }, "Call") : null,
       lead.email ? el("a", { class: "btn", href: "mailto:" + encodeURIComponent(lead.email) }, "Email") : null,
       d.whatsapp_enabled && /^\d{8,15}$/.test(whatsapp) ? el("a", { class: "btn", href: "https://wa.me/" + whatsapp,
         target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
       el("button", { type: "button", onClick: function () { return openForm(lead); } }, "Schedule / edit"),
+      el("span", {}, "After completion, enter either a next date or a deferral reason: ", nextDate, reason),
       el("button", { type: "button", disabled: S.managerFollowupSaving !== null,
-        onClick: function () { return completeManagerFollowup(lead.id); } },
+        onClick: function () { return completeManagerFollowup(lead, nextDate.value, reason.value); } },
         S.managerFollowupSaving === lead.id ? "Saving..." : "Complete"));
     var due = lead.next_followup < d.today ? el("span", {}, lead.next_followup + " ", el("span", { class: "tag late" }, "overdue")) :
       el("span", {}, lead.next_followup + " ", el("span", { class: "tag today" }, "today"));
@@ -2379,12 +2771,14 @@ async function openForm(lead) {
     try { S.readonlyLead = await api("GET", "/api/leads/" + lead.id); S.view = "lead-readonly"; }
     catch (error) { S.err = error.message; }
     render();
+    if (S.view === "lead-readonly" && S.config.features && S.config.features.COLLABORATION) loadCollaborationLead(lead.id, 1);
     return;
   }
   if (lead) {
     S.form = {
       id: lead.id, company: lead.company, contact: lead.contact, email: lead.email, phone: lead.phone, industry: lead.industry || "", website: lead.website || "",
       source: lead.source, stage: lead.stage, owner_id: lead.owner_id, next_followup: lead.next_followup || "",
+      followup_defer_reason: lead.followup_defer_reason || "",
       expected_close_date: lead.expected_close_date || "",
       country: lead.country || "", region: lead.region || "", city: lead.city || "", postal_code: lead.postal_code || "",
       customer_record_id: lead.customer_record_id || "", customer_record_company: lead.customer_record_company || "",
@@ -2392,14 +2786,16 @@ async function openForm(lead) {
       lines: lead.lines.map(function (x) { return { product_id: x.product_id, qty: x.qty, unit_price: x.unit_price }; }),
       activities: []
     };
+    S.collaborationLead = null;
     S.view = "form"; render();
+    if (S.config.features && S.config.features.COLLABORATION) loadCollaborationLead(lead.id, 1);
     try {
       var d = await api("GET", "/api/leads/" + lead.id);
       S.form.activities = d.activities;
       if (actWrap) actWrap.replaceChildren(activitiesNode());
     } catch (e) {}
   } else {
-    S.form = { id: null, company: "", contact: "", email: "", phone: "", industry: "", website: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [], recommendations: null, history: null, duplicates: null };
+    S.form = { id: null, company: "", contact: "", email: "", phone: "", industry: "", website: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", followup_defer_reason: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [], recommendations: null, history: null, duplicates: null };
     addLine();
     S.view = "form"; render();
     await loadProspectRecommendations(S.form);
@@ -2413,8 +2809,9 @@ function readonlyLeadView() {
     el("p", {}, "Read-only lead details"),
     el("p", {}, "Contact: " + (lead.contact || "-") + " | Email: " + (lead.email || "-") + " | Phone: " + (lead.phone || "-")),
     el("p", {}, "Stage: " + lead.stage + " | Owner: " + lead.owner_name + " | Value: " + money(lead.value)),
-    el("p", {}, "Next follow-up: " + (lead.next_followup || "Not set") + " | Expected close: " + (lead.expected_close_date || "Not set")),
+    el("p", {}, "Next action: ", dueTag(lead), " | Expected close: " + (lead.expected_close_date || "Not set")),
     el("p", {}, lead.note || ""),
+    S.config.features && S.config.features.COLLABORATION ? collaborationLeadView(lead.id) : null,
     el("h3", {}, "Activity"),
     lead.activities.length ? table(["When", "Type", "User", "Note"], lead.activities.map(function (activity) {
       return [activity.created_at, activity.type, activity.user_name, activity.note];
@@ -2445,7 +2842,7 @@ function saveLead() {
   var f = S.form;
   var body = {
     company: f.company, contact: f.contact, email: f.email, phone: f.phone, industry: f.industry, website: f.website, source: f.source,
-    stage: f.stage, next_followup: f.next_followup, expected_close_date: f.expected_close_date, note: f.note, lost_reason: f.lost_reason,
+    stage: f.stage, next_followup: f.next_followup, followup_defer_reason: f.followup_defer_reason || "", expected_close_date: f.expected_close_date, note: f.note, lost_reason: f.lost_reason,
     lines: f.lines.map(function (l) { return { product_id: Number(l.product_id), qty: Number(l.qty), unit_price: Number(l.unit_price) }; })
   };
   if (S.config.territory_management_enabled || f.customer_record_id) {
@@ -2755,8 +3152,12 @@ function formView() {
         pick("Source", "source", SOURCES), pick("Stage", "stage", STAGES, true),
         canAssign ? pick("Owner", "owner_id", owners, true) : null,
         customerRegistryFields,
-        text("Next follow-up", "next_followup", "date"), text("Expected close date", "expected_close_date", "date"),
+        text("Next follow-up", "next_followup", "date"), text("Deferral reason (if no date)", "followup_defer_reason"),
+        text("Expected close date", "expected_close_date", "date"),
         locationFields),
+      el("p", { class: "muted" }, "Open leads require either a follow-up date or a deferral reason, not both. Clear the other field when changing your choice."),
+      f.id && isOpen(f) && !f.next_followup && !f.followup_defer_reason
+        ? el("p", { class: "error" }, "Needs next action: add a follow-up date or document why it is deferred before saving.") : null,
       territoryHelp,
       el("div", { class: "stage-guidance", "aria-live": "polite" },
         el("strong", {}, f.stage),
@@ -2776,6 +3177,7 @@ function formView() {
       el("button", { onClick: function () { go("leads"); } }, "Cancel"),
       f.id && admin ? el("button", { class: "danger", onClick: deleteLead }, "Delete lead") : null),
     f.id && isOpen(f) ? myDayScheduleForm(f) : null,
+    f.id && S.config.features && S.config.features.COLLABORATION ? collaborationLeadView(f.id) : null,
     f.id ? el("div", { class: "card" }, actWrap) : null);
   refresh();
   return node;

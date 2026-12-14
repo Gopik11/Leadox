@@ -164,6 +164,7 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
 
   const invalidExpectedCloseDate = await request("/api/leads", "POST", {
     company: "Invalid expected close",
+    followup_defer_reason: "Awaiting planning",
     expected_close_date: "2026-02-31",
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
   }, cookie);
@@ -171,12 +172,13 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
 
   const invalidPrice = await request("/api/leads", "POST", {
     company: "Invalid price",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: product.id, qty: 1, unit_price: "Infinity" }]
   }, cookie);
   assert.equal(invalidPrice.status, 400);
 
   for (const lead of [
-    { company: "Alpha", phone: "  =1+1", source: "Referral", stage: "New", lines: [
+    { company: "Alpha", phone: "  =1+1", source: "Referral", stage: "New", followup_defer_reason: "Awaiting planning", lines: [
       { product_id: product.id, qty: 1, unit_price: 100 },
       { product_id: product.id, qty: 2, unit_price: 50 }
     ] },
@@ -264,12 +266,14 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
 
   const rejectedDiscount = await request("/api/leads", "POST", {
     company: "Discounted",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: product.id, qty: 1, unit_price: 70 }]
   }, salesCookie);
   assert.equal(rejectedDiscount.status, 400);
 
   const salesLead = await request("/api/leads", "POST", {
     company: "Sales-owned",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: product.id, qty: 1, unit_price: 90 }]
   }, salesCookie);
   assert.equal(salesLead.status, 201);
@@ -343,12 +347,14 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   assert.equal((await request("/api/leads/" + salesList.items[0].id, "PATCH", { owner_id: outsider.id }, managerCookie)).status, 403);
   assert.equal((await request("/api/leads", "POST", {
     company: "Outside team",
+    followup_defer_reason: "Awaiting planning",
     owner_id: outsider.id,
     lines: [{ product_id: product.id, qty: 1, unit_price: 90 }]
   }, managerCookie)).status, 403);
 
   const managerLeadResponse = await request("/api/leads", "POST", {
     company: "Manager-assigned",
+    followup_defer_reason: "Awaiting planning",
     owner_id: salesUser.id,
     lines: [{ product_id: product.id, qty: 1, unit_price: 50 }]
   }, managerCookie);
@@ -358,6 +364,7 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   assert.ok(managerLeadDetail.activities.some(function (activity) { return activity.note.indexOf("Manager-approved price") >= 0; }));
   const privateManagerLeadResponse = await request("/api/leads", "POST", {
     company: "Manager-owned",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: product.id, qty: 1, unit_price: 90 }]
   }, managerCookie);
   assert.equal(privateManagerLeadResponse.status, 201);
@@ -385,6 +392,7 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   const forecastCloseDate = new Date(Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
   const negotiationResponse = await request("/api/leads", "POST", {
     company: "Negotiation-stage lead",
+    followup_defer_reason: "Awaiting planning",
     stage: "Negotiation",
     expected_close_date: forecastCloseDate,
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
@@ -473,6 +481,7 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
 
   const locatedLeadResponse = await request("/api/leads", "POST", {
     company: "Located opportunity",
+    followup_defer_reason: "Awaiting planning",
     owner_id: salesUser.id,
     country: "US",
     region: "Washington",
@@ -816,7 +825,7 @@ test("migrates an existing single-tenant database without orphaning business dat
     const admin = migratedDb.prepare("SELECT role, email, tenant_id FROM users WHERE id = 1").get();
     const session = migratedDb.prepare("SELECT user_id FROM sessions WHERE token_hash = ?").get("legacy-session-hash");
     const leads = migratedDb.pragma("table_info(leads)");
-    const lead = migratedDb.prepare("SELECT company, expected_close_date, tenant_id, territory_id, customer_record_id FROM leads WHERE id = 1").get();
+    const lead = migratedDb.prepare("SELECT company, next_followup, followup_defer_reason, expected_close_date, tenant_id, territory_id, customer_record_id FROM leads WHERE id = 1").get();
     const product = migratedDb.prepare("SELECT code, tenant_id FROM products WHERE id = 1").get();
     const customer = migratedDb.prepare("SELECT company, tenant_id FROM customer_records WHERE id = 1").get();
     const target = migratedDb.prepare("SELECT amount, tenant_id FROM annual_targets WHERE year = ?").get(new Date().getFullYear());
@@ -827,11 +836,14 @@ test("migrates an existing single-tenant database without orphaning business dat
     assert.ok(columns.some(function (column) { return column.name === "tenant_id"; }));
     assert.ok(columns.some(function (column) { return column.name === "must_change_password"; }));
     assert.ok(leads.some(function (column) { return column.name === "expected_close_date"; }));
+    assert.ok(leads.some(function (column) { return column.name === "followup_defer_reason"; }));
     assert.equal(admin.role, "admin");
     assert.equal(admin.email, "legacy@example.test");
     assert.equal(admin.tenant_id, 1);
     assert.equal(session.user_id, 1);
     assert.equal(lead.company, "Legacy opportunity");
+    assert.equal(lead.next_followup, null);
+    assert.equal(lead.followup_defer_reason, "");
     assert.equal(lead.expected_close_date, null);
     assert.equal(lead.tenant_id, 1);
     assert.equal(lead.territory_id, 1);
@@ -1068,6 +1080,7 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const product = await json(productResponse);
   const leadResponse = await request("/api/leads", "POST", {
     company: linkedRecord.company,
+    followup_defer_reason: "Awaiting planning",
     contact: linkedRecord.contact,
     email: linkedRecord.email,
     phone: linkedRecord.phone,
@@ -1087,6 +1100,7 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const similar = await json(await request("/api/leads/duplicates?company=Registry%20Prospect%20Update", "GET", undefined, salesCookie));
   assert.ok(similar.matches.some(function (item) { return item.id === linkedLead.id && item.reasons.includes("similar company"); }));
   assert.equal((await request("/api/leads", "POST", { company: "Different Company", phone: linkedRecord.phone,
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] }, salesCookie)).status, 409);
   assert.equal((await request("/api/leads/" + linkedLead.id + "/activities", "POST", { type: "call", note: "Conversation" }, salesCookie)).status, 201);
   const history = await json(await request("/api/customer-records/" + linkedRecord.id + "/history", "GET", undefined, salesCookie));
@@ -1095,6 +1109,7 @@ test("imports manager-owned customer workbooks and links records to team leads",
   assert.ok((await json(await request("/api/customer-records?recommendation=recent", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
   const managerLeadResponse = await request("/api/leads", "POST", {
     company: "Manager-Owned Linked Lead",
+    followup_defer_reason: "Awaiting planning",
     customer_record_id: linkedRecord.id,
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
   }, managerCookie);
@@ -1113,6 +1128,7 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const otherRecord = otherRecords.items[0];
   const crossManagerLead = await request("/api/leads", "POST", {
     company: "Cross Manager Lead",
+    followup_defer_reason: "Awaiting planning",
     customer_record_id: otherRecord.id,
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
   }, salesCookie);
@@ -1228,6 +1244,7 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   const marketCalendar = await json(await request("/api/calendar?from=2026-03-01&to=2026-03-31", "GET", undefined, defaultCookie));
   assert.ok(marketCalendar.events.some(function (event) { return event.type === "market_followup" && event.id === "market:" + marketFollowupId; }));
   const linkedLead = await request("/api/leads", "POST", { company: "Market Event Prospect", market_item_id: marketId,
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: defaultProduct.id, qty: 1, unit_price: 100 }] }, defaultCookie);
   assert.equal(linkedLead.status, 201);
   const linkedLeadId = (await json(linkedLead)).id;
@@ -1251,6 +1268,7 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
 
   const defaultLeadResponse = await request("/api/leads", "POST", {
     company: "Default Tenant Opportunity",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: defaultProduct.id, qty: 2, unit_price: 100 }]
   }, defaultCookie);
   assert.equal(defaultLeadResponse.status, 201);
@@ -1258,11 +1276,13 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
 
   const crossTenantProductLead = await request("/api/leads", "POST", {
     company: "Invalid Cross-Tenant Product",
+    followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: defaultProduct.id, qty: 1, unit_price: 100 }]
   }, tenantCookie);
   assert.equal(crossTenantProductLead.status, 400);
   const crossTenantOwnerLead = await request("/api/leads", "POST", {
     company: "Invalid Cross-Tenant Owner",
+    followup_defer_reason: "Awaiting planning",
     owner_id: 1,
     lines: [{ product_id: tenantProduct.id, qty: 1, unit_price: 100 }]
   }, tenantCookie);
@@ -1270,6 +1290,7 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
 
   const tenantLeadResponse = await request("/api/leads", "POST", {
     company: "Northwind Tenant Opportunity",
+    followup_defer_reason: "Awaiting planning",
     expected_close_date: new Date().toISOString().slice(0, 10),
     lines: [{ product_id: tenantProduct.id, qty: 1, unit_price: 175 }]
   }, tenantCookie);
@@ -1560,14 +1581,23 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal((await request("/api/manager/forecast-snapshots", "POST", { period: "month" }, salesCookie)).status, 403);
   const rollbackDb = new Database(dbPath);
   try {
+    assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", { expected_followup: yesterday }, managerCookie)).status, 400);
+    assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {
+      expected_followup: "2000-01-01", followup_defer_reason: "Waiting"
+    }, managerCookie)).status, 409);
+    assert.equal(rollbackDb.prepare("SELECT COUNT(*) AS n FROM followup_completions WHERE lead_id = ?").get(lead.id).n, 0);
     rollbackDb.exec("CREATE TRIGGER test_followup_tracking_failure BEFORE INSERT ON followup_completions BEGIN SELECT RAISE(ABORT, 'completion failure'); END");
-    assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 500);
+    assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {
+      expected_followup: yesterday, followup_defer_reason: "Awaiting response"
+    }, managerCookie)).status, 500);
     assert.equal(rollbackDb.prepare("SELECT next_followup FROM leads WHERE id = ?").get(lead.id).next_followup, yesterday);
   } finally {
     rollbackDb.exec("DROP TRIGGER IF EXISTS test_followup_tracking_failure");
     rollbackDb.close();
   }
-  assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 200);
+  assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {
+    expected_followup: yesterday, followup_defer_reason: "Awaiting response"
+  }, managerCookie)).status, 200);
   assert.equal((await request("/api/leads/" + lead.id + "/followup-completions", "POST", {}, managerCookie)).status, 409);
   dashboard = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
   assert.equal(dashboard.totals.overdue, 0);
@@ -1657,14 +1687,16 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   const followup = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "followup"; });
   const myDayRollbackDb = new Database(dbPath);
   try {
+    assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete" }, salesCookie)).status, 400);
+    assert.equal(myDayRollbackDb.prepare("SELECT COUNT(*) AS n FROM followup_completions WHERE lead_id = ?").get(assigned.id).n, 0);
     myDayRollbackDb.exec("CREATE TRIGGER test_my_day_completion_failure BEFORE INSERT ON followup_completions BEGIN SELECT RAISE(ABORT, 'completion failure'); END");
-    assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete" }, salesCookie)).status, 500);
+    assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete", followup_defer_reason: "Awaiting response" }, salesCookie)).status, 500);
     assert.equal(myDayRollbackDb.prepare("SELECT next_followup FROM leads WHERE id = ?").get(assigned.id).next_followup, yesterday);
   } finally {
     myDayRollbackDb.exec("DROP TRIGGER IF EXISTS test_my_day_completion_failure");
     myDayRollbackDb.close();
   }
-  assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete" }, salesCookie)).status, 200);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete", followup_defer_reason: "Awaiting response" }, salesCookie)).status, 200);
   assert.equal((await json(await request("/api/leads/" + assigned.id, "GET", undefined, salesCookie))).next_followup, null);
   assert.equal((await request("/api/leads/" + assigned.id, "PATCH", { owner_id: otherSales.id }, adminCookie)).status, 200);
   assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id; }));
@@ -1672,6 +1704,164 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.ok(!(await json(await request(calendarUrl, "GET", undefined, salesCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
   assert.equal((await request("/api/leads/" + assigned.id, "PATCH", { owner_id: sales.id }, adminCookie)).status, 200);
   assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id && task.kind === "meeting"; }));
+
+  const actionBody = { company: "Next action validation fixture", lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] };
+  assert.equal((await request("/api/leads", "POST", actionBody, salesCookie)).status, 400);
+  assert.equal((await request("/api/leads", "POST", Object.assign({}, actionBody, { followup_defer_reason: "   " }), salesCookie)).status, 400);
+  assert.equal((await request("/api/leads", "POST", Object.assign({}, actionBody, {
+    next_followup: today, followup_defer_reason: "Waiting"
+  }), salesCookie)).status, 400);
+  const deferredResponse = await request("/api/leads", "POST", Object.assign({}, actionBody, { followup_defer_reason: "Waiting for customer" }), salesCookie);
+  assert.equal(deferredResponse.status, 201);
+  const deferred = await json(deferredResponse);
+  let review = await json(await request(calendarUrl, "GET", undefined, salesCookie));
+  assert.ok(review.undated_actions.some(function (row) { return row.id === deferred.id && row.followup_defer_reason === "Waiting for customer"; }));
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, otherCookie))).undated_actions.some(function (row) { return row.id === deferred.id; }));
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, tenantSalesCookie))).undated_actions.some(function (row) { return row.id === deferred.id; }));
+  assert.ok((await json(await request("/api/notifications", "GET", undefined, salesCookie))).items.some(function (row) {
+    return row.lead_id === deferred.id && row.kind === "deferred_followup" && row.followup_defer_reason === "Waiting for customer";
+  }));
+  const legacyDb = new Database(dbPath);
+  legacyDb.prepare("UPDATE leads SET followup_defer_reason = '' WHERE id = ?").run(deferred.id);
+  legacyDb.close();
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { company: "Still missing action" }, salesCookie)).status, 400);
+  review = await json(await request(calendarUrl, "GET", undefined, salesCookie));
+  assert.ok(review.undated_actions.some(function (row) { return row.id === deferred.id && row.followup_defer_reason === ""; }));
+  assert.ok((await json(await request("/api/notifications", "GET", undefined, salesCookie))).items.some(function (row) {
+    return row.lead_id === deferred.id && row.kind === "missing_next_action";
+  }));
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { next_followup: yesterday }, salesCookie)).status, 200);
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, salesCookie))).undated_actions.some(function (row) { return row.id === deferred.id; }));
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items.some(function (row) {
+    return row.lead_id === deferred.id && ["missing_next_action", "deferred_followup"].includes(row.kind);
+  }));
+  const nextTask = (await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.find(function (row) {
+    return row.lead_id === deferred.id && row.kind === "followup";
+  });
+  assert.equal((await request("/api/my-day/actions", "POST", { key: nextTask.key, action: "complete", next_followup: today }, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/leads/" + deferred.id, "GET", undefined, salesCookie))).next_followup, today);
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { stage: "Won", next_followup: "" }, salesCookie)).status, 200);
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { stage: "New" }, salesCookie)).status, 400);
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { stage: "New", followup_defer_reason: "Reopening review" }, salesCookie)).status, 200);
+  assert.equal((await request("/api/leads/" + deferred.id, "PATCH", { next_followup: today }, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/leads/" + deferred.id, "GET", undefined, salesCookie))).followup_defer_reason, "");
+  assert.equal((await request("/api/leads/" + deferred.id, "DELETE", undefined, adminCookie)).status, 200);
+
+  const collaborationLeadResponse = await request("/api/leads", "POST", {
+    company: "Collaboration Fixture", followup_defer_reason: "Reviewing", lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
+  }, salesCookie);
+  assert.equal(collaborationLeadResponse.status, 201);
+  const collaborationLead = await json(collaborationLeadResponse);
+  const commentsUrl = "/api/leads/" + collaborationLead.id + "/collaboration/comments";
+  const people = await json(await request("/api/leads/" + collaborationLead.id + "/collaboration/people", "GET", undefined, salesCookie));
+  assert.ok(people.some(function (person) { return person.id === manager.id; }));
+  assert.ok(!people.some(function (person) { return person.id === otherSales.id || person.id === tenantManager.id; }));
+  assert.equal((await request(commentsUrl, "POST", { kind: "instruction", body: "Forbidden", mentions: [] }, salesCookie)).status, 403);
+  assert.equal((await request(commentsUrl, "POST", { kind: "comment", body: "Hidden recipient", mentions: [otherSales.id] }, salesCookie)).status, 400);
+  assert.equal((await request(commentsUrl, "POST", { kind: "comment", body: "   ", mentions: [] }, salesCookie)).status, 400);
+  assert.equal((await request(commentsUrl, "POST", { kind: "comment", body: "Cross tenant", mentions: [] }, tenantSalesCookie)).status, 404);
+  const comment = await request(commentsUrl, "POST", { kind: "comment", body: "Please review the renewal", mentions: [manager.id] }, salesCookie);
+  assert.equal(comment.status, 201);
+  const commentId = (await json(comment)).id;
+  const guardDb = new Database(dbPath);
+  try {
+    assert.throws(function () { guardDb.prepare("INSERT INTO collaboration_mentions (comment_id, user_id) VALUES (?, ?)").run(commentId, tenantManager.id); }, /tenant boundary/);
+    guardDb.exec("CREATE TRIGGER test_collaboration_notification_failure BEFORE INSERT ON collaboration_notifications BEGIN SELECT RAISE(ABORT, 'notification failure'); END");
+    assert.equal((await request(commentsUrl, "POST", { kind: "comment", body: "Must roll back", mentions: [manager.id] }, salesCookie)).status, 500);
+    assert.equal(guardDb.prepare("SELECT COUNT(*) AS n FROM collaboration_comments WHERE body = 'Must roll back'").get().n, 0);
+  } finally { guardDb.exec("DROP TRIGGER IF EXISTS test_collaboration_notification_failure"); guardDb.close(); }
+  assert.equal((await request(commentsUrl, "POST", { kind: "instruction", body: "Prepare a proposal", mentions: [sales.id] }, managerCookie)).status, 201);
+  const managerNotifications = await json(await request("/api/collaboration/notifications", "GET", undefined, managerCookie));
+  assert.ok(managerNotifications.items.some(function (item) { return item.lead_id === collaborationLead.id && item.kind === "mention"; }));
+  const salesNotifications = await json(await request("/api/collaboration/notifications", "GET", undefined, salesCookie));
+  const instruction = salesNotifications.items.find(function (item) { return item.lead_id === collaborationLead.id && item.kind === "instruction"; });
+  assert.ok(instruction);
+  assert.equal((await request("/api/collaboration/notifications/" + instruction.id + "/read", "PATCH", {}, otherCookie)).status, 404);
+  assert.equal((await request("/api/collaboration/notifications/" + instruction.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  const search = await json(await request("/api/collaboration/comments?q=renewal", "GET", undefined, managerCookie));
+  assert.ok(search.items.some(function (item) { return item.lead_id === collaborationLead.id && item.mentioned_names === manager.name; }));
+  assert.ok((await json(await request("/api/collaboration/comments?q=Dashboard%20Manager", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === commentId; }));
+  assert.ok(!(await json(await request("/api/collaboration/comments?q=renewal", "GET", undefined, otherCookie))).items.some(function (item) { return item.lead_id === collaborationLead.id; }));
+  assert.ok(!(await json(await request("/api/collaboration/comments?q=renewal", "GET", undefined, tenantManagerCookie))).items.some(function (item) { return item.lead_id === collaborationLead.id; }));
+  const threadResponse = await request("/api/collaboration/threads", "POST", {
+    lead_id: collaborationLead.id, kind: "war_room", title: "Renewal room", body: "First discussion", recipients: [sales.id]
+  }, managerCookie);
+  assert.equal(threadResponse.status, 201);
+  const threadId = (await json(threadResponse)).id;
+  const threadUrl = "/api/collaboration/threads/" + threadId;
+  assert.equal((await request(threadUrl, "GET", undefined, adminCookie)).status, 404);
+  assert.equal((await request(threadUrl, "GET", undefined, tenantManagerCookie)).status, 404);
+  assert.equal((await request(threadUrl + "/remove-member", "POST", { user_id: sales.id }, managerCookie)).status, 200);
+  assert.equal((await request(threadUrl + "/messages", "GET", undefined, salesCookie)).status, 404);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "While absent" }, managerCookie)).status, 201);
+  assert.equal((await request(threadUrl + "/members", "POST", { recipients: [sales.id] }, managerCookie)).status, 201);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "After rejoining" }, managerCookie)).status, 201);
+  const visibleMessages = await json(await request(threadUrl + "/messages", "GET", undefined, salesCookie));
+  assert.deepEqual(visibleMessages.items.map(function (item) { return item.body; }), ["After rejoining", "First discussion"]);
+  const privateSearch = await json(await request(threadUrl + "/messages?q=absent", "GET", undefined, salesCookie));
+  assert.equal(privateSearch.total, 0);
+  const summary = await json(await request(threadUrl + "/summary", "GET", undefined, salesCookie));
+  assert.ok(!summary.excerpts.some(function (item) { return item.body === "While absent"; }));
+  const voice = await request(threadUrl + "/voice", "POST", { type: "audio/webm",
+    data: Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]).toString("base64"), transcript: "Discuss pricing" }, salesCookie);
+  assert.equal(voice.status, 201);
+  const voiceId = (await json(voice)).id;
+  assert.equal((await request(threadUrl + "/voice/" + voiceId, "GET", undefined, managerCookie)).status, 200);
+  assert.equal((await request(threadUrl + "/voice/" + voiceId, "GET", undefined, adminCookie)).status, 404);
+  assert.equal((await json(await request(threadUrl + "/messages?q=pricing", "GET", undefined, managerCookie))).total, 1);
+  const voiceDb = new Database(dbPath);
+  try {
+    const metadata = voiceDb.prepare("SELECT created_at,audio_expires_at FROM collaboration_thread_messages WHERE id=?").get(voiceId);
+    assert.equal(Date.parse(metadata.audio_expires_at) - Date.parse(metadata.created_at), 90 * 86400000);
+    assert.throws(function () { voiceDb.prepare("UPDATE collaboration_thread_messages SET body='changed' WHERE id=?").run(voiceId); }, /append-only/);
+    assert.throws(function () { voiceDb.prepare("DELETE FROM collaboration_thread_members WHERE thread_id=?").run(threadId); }, /append-only/);
+    assert.throws(function () {
+      voiceDb.prepare("INSERT INTO collaboration_thread_members(thread_id,user_id,added_by,joined_at,joined_after) VALUES (?,?,?,?,0)")
+        .run(threadId, tenantManager.id, manager.id, new Date().toISOString());
+    }, /tenant boundary/);
+    voiceDb.prepare("UPDATE collaboration_voice_blobs SET expires_at=? WHERE message_id=?").run("2000-01-01T00:00:00.000Z", voiceId);
+  } finally { voiceDb.close(); }
+  assert.equal((await request(threadUrl + "/voice/" + voiceId, "GET", undefined, managerCookie)).status, 404);
+  assert.equal((await json(await request(threadUrl + "/messages?q=pricing", "GET", undefined, managerCookie))).total, 1);
+  assert.equal((await request(threadUrl + "/voice", "POST", { type: "audio/webm", data: "not-base64", transcript: "Invalid" }, salesCookie)).status, 400);
+  const maxVoice = Buffer.alloc(5 * 1024 * 1024);
+  Buffer.from([0x1a, 0x45, 0xdf, 0xa3]).copy(maxVoice);
+  assert.equal((await request(threadUrl + "/voice", "POST", { type: "audio/webm", data: maxVoice.toString("base64"), transcript: "Maximum size" }, salesCookie)).status, 201);
+  assert.equal((await request(threadUrl + "/voice", "POST", { type: "audio/webm",
+    data: Buffer.concat([maxVoice, Buffer.from([0])]).toString("base64"), transcript: "Too large" }, salesCookie)).status, 400);
+  const threadNotifications = await json(await request("/api/collaboration/thread-notifications", "GET", undefined, salesCookie));
+  const threadNotification = threadNotifications.items.find(function (item) { return item.thread_id === threadId; });
+  assert.ok(threadNotification);
+  assert.equal((await request("/api/collaboration/thread-notifications/" + threadNotification.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  const broadcastResponse = await request("/api/collaboration/threads", "POST", {
+    lead_id: collaborationLead.id, kind: "broadcast", title: "Team update", body: "Update", recipients: [sales.id]
+  }, managerCookie);
+  assert.equal(broadcastResponse.status, 201);
+  const broadcastId = (await json(broadcastResponse)).id;
+  assert.equal((await request("/api/collaboration/threads/" + broadcastId + "/messages", "POST", { body: "Reply" }, salesCookie)).status, 403);
+  assert.equal((await request("/api/collaboration/threads", "POST", {
+    lead_id: collaborationLead.id, kind: "broadcast", title: "Outside team", body: "Update", recipients: [otherSales.id]
+  }, managerCookie)).status, 400);
+  assert.equal((await request("/api/leads/" + collaborationLead.id, "PATCH", { owner_id: otherSales.id }, adminCookie)).status, 200);
+  assert.equal((await request(threadUrl, "GET", undefined, salesCookie)).status, 404);
+  assert.equal((await request(threadUrl + "/voice/" + voiceId, "GET", undefined, managerCookie)).status, 404);
+  assert.ok(!(await json(await request("/api/collaboration/notifications", "GET", undefined, managerCookie))).items.some(function (item) { return item.lead_id === collaborationLead.id; }));
+  assert.equal((await request("/api/collaboration/comments?lead_id=" + collaborationLead.id, "GET", undefined, salesCookie)).status, 404);
+  assert.equal((await request("/api/collaboration/notifications/" + instruction.id + "/read", "PATCH", {}, salesCookie)).status, 404);
+  assert.equal((await request("/api/leads/" + collaborationLead.id, "DELETE", undefined, adminCookie)).status, 200);
+  const audit = await json(await request("/api/collaboration/comments?q=renewal", "GET", undefined, adminCookie));
+  assert.ok(audit.items.some(function (item) { return item.lead_id === collaborationLead.id && item.deleted_lead === 1; }));
+  const auditDb = new Database(dbPath);
+  try {
+    assert.throws(function () { auditDb.prepare("DELETE FROM collaboration_comments WHERE id = ?").run((search.items.find(function (item) { return item.lead_id === collaborationLead.id; })).id); }, /append-only/);
+  } finally { auditDb.close(); }
+  try {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "COLLABORATION", enabled: false }] }, superCookie)).status, 200);
+    assert.equal((await request("/api/collaboration/comments", "GET", undefined, salesCookie)).status, 403);
+    assert.equal((await request("/api/collaboration/threads", "GET", undefined, salesCookie)).status, 403);
+  } finally {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "COLLABORATION", enabled: null }] }, superCookie)).status, 200);
+  }
 });
 
 test("manages subscriptions with validation, isolated access and transactional history", async function () {
@@ -1815,7 +2005,7 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   assert.equal((await request("/api/superadmin/tenants/" + beta.tenant.id + "/features", "GET", undefined, alphaCookie)).status, 403);
   assert.equal((await request("/api/superadmin/tenants/999999/features", "GET", undefined, superCookie)).status, 404);
   const initial = await json(await request(url, "GET", undefined, superCookie));
-  assert.equal(initial.features.length, 8);
+  assert.equal(initial.features.length, 9);
   assert.equal(initial.history.total, 0);
   assert.equal(initial.features.find(function (item) { return item.code === "FORECASTING"; }).enabled, true);
   assert.equal(initial.features.find(function (item) { return item.code === "AI_COPILOT"; }).source, "default");
@@ -1857,11 +2047,11 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
     code: "ASSISTANT", name: "Sample service", price: 100, active: true
   }, alphaCookie));
   const alphaLead = await json(await request("/api/leads", "POST", {
-    company: "Assistant Example", industry: "Retail", country: "UAE",
+    company: "Assistant Example", industry: "Retail", country: "UAE", followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: alphaProduct.id, qty: 1, unit_price: 100 }]
   }, alphaCookie));
   const betaProduct = await json(await request("/api/products", "POST", { code: "BETA-ASSISTANT", name: "Beta service", price: 100 }, betaCookie));
-  const betaLead = await json(await request("/api/leads", "POST", { company: "Beta Assistant Lead",
+  const betaLead = await json(await request("/api/leads", "POST", { company: "Beta Assistant Lead", followup_defer_reason: "Awaiting planning",
     lines: [{ product_id: betaProduct.id, qty: 1, unit_price: 100 }] }, betaCookie));
   const salesCreate = await request("/api/users", "POST", {
     name: "Assistant Sales", email: "assistant-sales@example.test", role: "sales", password: "assistant-test-password"
@@ -1891,7 +2081,7 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   assert.equal(commandHistory.items[0].outcome, "completed");
   assert.equal((await request("/api/copilot/history/" + commandId, "PATCH", { outcome: "completed" }, alphaCookie)).status, 400);
   const lowerValueLead = await json(await request("/api/leads", "POST", {
-    company: "Lower Value Prospect", lines: [{ product_id: alphaProduct.id, qty: 1, unit_price: 50 }]
+    company: "Lower Value Prospect", followup_defer_reason: "Awaiting planning", lines: [{ product_id: alphaProduct.id, qty: 1, unit_price: 50 }]
   }, alphaCookie));
   const today = new Date();
   const yesterday = new Date(today.getTime() - 86400000).toISOString().slice(0, 10);
@@ -1909,15 +2099,22 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   }
   const valueRanking = await json(await request("/api/leads?insight=high_value", "GET", undefined, alphaCookie));
   assert.deepEqual(valueRanking.items.map(function (lead) { return lead.id; }), [alphaLead.id, lowerValueLead.id]);
+  assert.equal((await request("/api/leads/" + lowerValueLead.id, "PATCH", {
+    copilot: true, next_followup: tomorrow, expected_next_followup: null, expected_defer_reason: "stale", require_open: true
+  }, alphaCookie)).status, 409);
+  assert.equal((await request("/api/leads/" + lowerValueLead.id, "PATCH", {
+    copilot: true, next_followup: tomorrow, expected_next_followup: null, expected_defer_reason: "Awaiting planning", require_open: true
+  }, alphaCookie)).status, 200);
+  assert.equal((await json(await request("/api/leads/" + lowerValueLead.id, "GET", undefined, alphaCookie))).followup_defer_reason, "");
   assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
-    copilot: true, next_followup: tomorrow, expected_next_followup: null, require_open: true
+    copilot: true, next_followup: tomorrow, expected_next_followup: null, expected_defer_reason: "", require_open: true
   }, alphaCookie)).status, 409);
   assert.equal((await json(await request("/api/leads/" + alphaLead.id, "GET", undefined, alphaCookie))).next_followup, yesterday);
   assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
-    copilot: true, next_followup: monthStart, expected_next_followup: yesterday, require_open: true
+    copilot: true, next_followup: monthStart, expected_next_followup: yesterday, expected_defer_reason: "", require_open: true
   }, alphaCookie)).status, 409);
   assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
-    copilot: true, next_followup: tomorrow, expected_next_followup: yesterday, require_open: true
+    copilot: true, next_followup: tomorrow, expected_next_followup: yesterday, expected_defer_reason: "", require_open: true
   }, alphaCookie)).status, 200);
   const draftUrl = "/api/leads/" + alphaLead.id + "/sales-assistant";
   const draftInput = { kind: "elevator_pitch", product: "Sample service", pain_points: "manual reporting" };
@@ -1988,7 +2185,7 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   ] }, superCookie)), { updated: 2 });
   assert.equal((await request("/api/copilot/history", "GET", undefined, alphaCookie)).status, 403);
   assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
-    copilot: true, next_followup: tomorrow, expected_next_followup: tomorrow, require_open: true
+    copilot: true, next_followup: tomorrow, expected_next_followup: tomorrow, expected_defer_reason: "", require_open: true
   }, alphaCookie)).status, 403);
   const reset = await json(await request(url, "GET", undefined, superCookie));
   assert.equal(reset.features.find(function (item) { return item.code === "AI_COPILOT"; }).enabled, false);
@@ -2175,7 +2372,7 @@ test("keeps company profiles and product benefits tenant-scoped", async function
     assert.equal(stored.token_hash, crypto.createHash("sha256").update(token).digest("hex"));
     assert.notEqual(stored.token_hash, token);
   } finally { invitationDb.close(); }
-  const leadBody = { company: "Profile Prospect", lines: [{ product_id: savedProduct.id, qty: 1, unit_price: 0 }] };
+  const leadBody = { company: "Profile Prospect", followup_defer_reason: "Awaiting planning", lines: [{ product_id: savedProduct.id, qty: 1, unit_price: 0 }] };
   assert.equal((await request("/api/leads", "POST", Object.assign({}, leadBody, { owner_id: viewer.id }), cookie)).status, 400);
   assert.equal((await request("/api/leads", "POST", leadBody, cookie)).status, 201);
   const viewerLogin = await request("/api/login", "POST", {
@@ -2185,6 +2382,13 @@ test("keeps company profiles and product benefits tenant-scoped", async function
   const visible = await json(await request("/api/leads", "GET", undefined, viewerCookie));
   assert.equal(visible.items.length, 1);
   assert.equal(visible.items[0].company, "Profile Prospect");
+  const viewerCommentUrl = "/api/leads/" + visible.items[0].id + "/collaboration/comments";
+  assert.equal((await request(viewerCommentUrl, "POST", { kind: "comment", body: "Viewer mention", mentions: [viewer.id] }, cookie)).status, 201);
+  assert.equal((await request(viewerCommentUrl, "POST", { kind: "comment", body: "Not allowed", mentions: [] }, viewerCookie)).status, 403);
+  assert.equal((await json(await request("/api/collaboration/comments?q=Viewer%20mention", "GET", undefined, viewerCookie))).total, 1);
+  const viewerAlert = (await json(await request("/api/collaboration/notifications", "GET", undefined, viewerCookie))).items[0];
+  assert.equal(viewerAlert.kind, "mention");
+  assert.equal((await request("/api/collaboration/notifications/" + viewerAlert.id + "/read", "PATCH", {}, viewerCookie)).status, 200);
   assert.equal((await request("/api/products", "POST", { code: "NOT-ALLOWED", name: "No" }, viewerCookie)).status, 403);
   assert.equal((await request("/api/company", "PATCH", { country: "Changed" }, viewerCookie)).status, 403);
   assert.equal((await request("/api/superadmin/tenants", "GET", undefined, viewerCookie)).status, 403);

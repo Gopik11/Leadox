@@ -41,6 +41,15 @@ tr.click:hover { background: #f1f5ff; }
 .tag.late { background: #fde8e6; color: #b42318; }
 .tag.today { background: #fff3d6; color: #8a5a00; }
 .muted { color: #5b6572; margin: -6px 0 0; font-size: 13px; }
+.collaboration-list { list-style: none; padding: 0; margin: 12px 0; }
+.collaboration-list li { border-top: 1px solid #e6e9ee; padding: 12px 0; overflow-wrap: anywhere; }
+.collaboration-meta, .collaboration-list small { color: #5b6572; font-size: 13px; }
+.collaboration-text { white-space: pre-wrap; margin: 6px 0; }
+.collaboration-mentions { border: 1px solid #dde1e6; border-radius: 6px; margin: 10px 0; padding: 8px; }
+.collaboration-mentions label { display: inline-flex; gap: 6px; align-items: center; margin: 4px 12px 4px 0; }
+.collaboration-mentions input { width: auto; }
+.collaboration-hub audio { max-width: 100%; }
+.collaboration-hub h4, .collaboration-hub button { overflow-wrap: anywhere; }
 .superadmin-heading { margin: 4px 0 20px; }
 .superadmin-credential { overflow-wrap: anywhere; }
 .superadmin-heading h1 { margin-bottom: 4px; font-size: 26px; }

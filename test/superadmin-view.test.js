@@ -589,6 +589,7 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
     },
     fetch: async function (url, options) {
       if (url === "/api/leads/7/followup-completions" && options.method === "POST") {
+        assert.deepEqual(JSON.parse(options.body), { expected_followup: "2026-02-28", next_followup: "2026-03-03", followup_defer_reason: "" });
         completed = true; dashboard.followups = []; dashboard.totals.overdue = 0; dashboard.activity.completed = 1;
       } else if (url !== "/api/manager/dashboard" && url !== "/api/overview") throw new Error("Unexpected request " + url);
       return { ok: true, status: 200, json: async function () { return url === "/api/manager/dashboard" ? dashboard : {}; } };
@@ -608,6 +609,8 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
   const followup = findAll(root, function (node) { return node.attributes["aria-label"] === "Follow-up command center"; })[0];
   assert.equal(findAll(followup, function (node) { return node.tag === "a" && node.attributes.href === "tel:+123456789"; }).length, 1);
   assert.equal(findAll(followup, function (node) { return node.textContent === "WhatsApp"; }).length, 0);
+  findAll(followup, function (node) { return node.attributes["aria-label"] === "Next follow-up date for Follow-up lead"; })[0].value = "2026-03-03";
+  findAll(followup, function (node) { return node.attributes["aria-label"] === "Deferral reason for Follow-up lead"; })[0].value = "";
   await findAll(followup, function (node) { return node.tag === "button" && node.textContent === "Complete"; })[0].events.click();
   assert.equal(completed, true);
   assert.match(root.textContent, /Follow-up completed/);
@@ -639,6 +642,7 @@ test("sales My Day retains performance metrics and completes a scoped task", asy
     fetch: async function (url, options) {
       if (url === "/api/my-day/actions") {
         assert.equal(JSON.parse(options.body).key, "followup:7:2026-02-28");
+        assert.equal(JSON.parse(options.body).followup_defer_reason, "Waiting for customer");
         completed = true;
         data.tasks = data.tasks.filter(function (task) { return task.kind !== "followup"; });
       } else if (url !== "/api/my-day" && url !== "/api/overview") throw new Error("Unexpected request " + url);
@@ -657,6 +661,8 @@ test("sales My Day retains performance metrics and completes a scoped task", asy
   assert.match(root.textContent, /Open pipeline/);
   assert.match(root.textContent, /2026-03-01 09:00 UTC.*Scheduled call/);
   const overdue = findAll(root, function (node) { return node.tag === "details" && node.textContent.includes("Overdue Follow-Ups"); })[0];
+  findAll(overdue, function (node) { return node.attributes["aria-label"] === "Next follow-up date for Example"; })[0].value = "";
+  findAll(overdue, function (node) { return node.attributes["aria-label"] === "Deferral reason for Example"; })[0].value = "Waiting for customer";
   await findAll(overdue, function (node) { return node.tag === "button" && node.textContent === "Complete"; })[0].events.click();
   assert.equal(completed, true);
   assert.match(root.textContent, /Task completed/);
@@ -680,9 +686,13 @@ test("calendar modes and reminder controls use their scoped APIs", async functio
       if (url === "/api/notifications/preferences") enabled = JSON.parse(options.body).email_enabled;
       if (url === "/api/notifications/4/read") read = true;
       const body = url.startsWith("/api/calendar?") ? {
-        events: [{ lead_id: 7, type: "demo", due_at: "2026-03-31T09:00:00.000Z", all_day: false, company: "Example", owner: "Sales" }]
+        events: [{ lead_id: 7, type: "demo", due_at: "2026-03-31T09:00:00.000Z", all_day: false, company: "Example", owner: "Sales" }],
+        undated_total: 2, undated_actions: [
+          { id: 8, company: "Deferred", owner_name: "Sales", followup_defer_reason: "Waiting for customer" },
+          { id: 9, company: "Legacy", owner_name: "Sales", followup_defer_reason: "" }
+        ]
       } : {
-        items: [{ id: 4, lead_id: 7, kind: "proposal", company: "Example", created_at: "2026-03-31T08:00:00Z",
+        items: [{ id: 4, lead_id: 7, kind: "deferred_followup", company: "Example", stage: "New", followup_defer_reason: "Waiting for customer", created_at: "2026-03-31T08:00:00Z",
           read_at: read ? "2026-03-31T09:00:00Z" : null, email_status: "off" }],
         unread_count: read ? 0 : 1, email_enabled: enabled, smtp_configured: true, limit: 100
       };
@@ -698,6 +708,8 @@ test("calendar modes and reminder controls use their scoped APIs", async functio
   await context.loadCalendar();
   assert.match(requests.at(-1), /from=2026-02-23&to=2026-04-05/);
   assert.match(root.textContent, /09:00 UTC.*Demonstration.*Example/);
+  assert.match(root.textContent, /Deferred: Waiting for customer/);
+  assert.match(root.textContent, /Legacy.*Needs next action/);
   for (const [mode, range] of [
     ["Week", "from=2026-03-30&to=2026-04-05"],
     ["Day", "from=2026-03-31&to=2026-03-31"],
@@ -711,11 +723,88 @@ test("calendar modes and reminder controls use their scoped APIs", async functio
   context.S.view = "notifications";
   await context.loadNotifications();
   assert.match(root.textContent, /Reminders \(1\)/);
+  assert.match(root.textContent, /Next action: Deferred: Waiting for customer/);
   await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Mark read"; })[0].events.click();
   assert.equal(read, true);
   await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Enable email reminders"; })[0].events.click();
   assert.equal(enabled, true);
   assert.match(root.textContent, /Enabled for future alerts/);
+});
+
+test("collaboration hub searches comments and marks mentions read", async function () {
+  const root = new Element("root");
+  const requests = [];
+  let read = false;
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method });
+      if (options.method === "PATCH") read = true;
+      const data = url.startsWith("/api/collaboration/comments") ?
+        { items: [{ id: 1, lead_id: 7, company: "Example", body: "Review renewal", author_name: "Manager",
+          kind: "instruction", created_at: "2026-03-01T10:00:00Z", mentioned_names: "Sales" }], total: 1, page: 1, pages: 1 } :
+        { items: [{ id: 4, lead_id: 7, company: "Example", kind: "instruction", read_at: read ? "2026-03-01" : null,
+          created_at: "2026-03-01T10:00:00Z" }], unread_count: read ? 0 : 1, limit: 100 };
+      return { ok: true, status: 200, json: async function () { return data; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.view = "collaboration";
+  await context.loadCollaborationNotifications();
+  await context.loadCollaboration(1);
+  assert.match(root.textContent, /Collaboration \(1\)/);
+  assert.match(root.textContent, /Manager instruction.*Review renewal/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Mark read"; })[0].events.click();
+  assert.equal(read, true);
+  assert.ok(requests.some(function (item) { return item.url === "/api/collaboration/notifications/4/read" && item.method === "PATCH"; }));
+  const search = findAll(root, function (node) { return node.tag === "input" && node.attributes.placeholder === "Comment or company"; })[0];
+  search.events.input({ target: { value: "renewal" } });
+  await findAll(root, function (node) { return node.tag === "form" && findAll(node, function (child) { return child === search; }).length; })[0]
+    .events.submit({ preventDefault: function () {} });
+  assert.ok(requests.some(function (item) { return item.url.includes("q=renewal"); }));
+});
+
+test("private collaboration opens a conversation and searches its messages", async function () {
+  const root = new Element("root"), requests = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method });
+      let data;
+      if (url.startsWith("/api/collaboration/threads?page=")) data = {
+        items: [{ id: 8, title: "Deal room", company: "Example", kind: "war_room" }], page: 1, pages: 1, total: 1
+      };
+      else if (url === "/api/collaboration/thread-notifications") data = { items: [], unread_count: 0 };
+      else if (url === "/api/collaboration/threads/8") data = {
+        id: 8, title: "Deal room", company: "Example", kind: "war_room", created_by: 3, lead_id: 7, members: [{ id: 2, name: "Sales" }]
+      };
+      else if (url.startsWith("/api/collaboration/threads/8/messages?")) data = {
+        items: [{ id: 9, author_name: "Manager", kind: "text", body: "Review pricing", created_at: "2026-03-01T10:00:00Z" }], page: 1, pages: 1
+      };
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return data; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.view = "collaboration";
+  await context.loadThreads(1);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Deal room"; })[0].events.click();
+  assert.match(root.textContent, /Review pricing/);
+  const searchForm = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Search this conversation"); })[0];
+  const search = findAll(searchForm, function (node) { return node.tag === "input"; })[0];
+  search.events.input({ target: { value: "pricing" } });
+  await searchForm.events.submit({ preventDefault: function () {} });
+  assert.ok(requests.some(function (item) { return item.url.includes("/messages?q=pricing"); }));
 });
 
 test("sales can select a recommended prospect and review duplicate warnings", async function () {

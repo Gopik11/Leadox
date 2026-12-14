@@ -85,6 +85,7 @@ fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new Database(DB_PATH);
 db.function("phone_digits", { deterministic: true }, function (value) { return String(value || "").replace(/\D/g, ""); });
 db.pragma("journal_mode = WAL");
+db.pragma("secure_delete = ON");
 db.pragma("foreign_keys = OFF");
 
 db.exec([
@@ -322,6 +323,62 @@ db.exec([
   ");",
   "CREATE INDEX IF NOT EXISTS idx_activities_lead_type_created ON activities(lead_id, type, created_at);",
   "CREATE INDEX IF NOT EXISTS idx_activities_actor_created ON activities(user_id, created_at, lead_id);",
+  "CREATE TABLE IF NOT EXISTS collaboration_comments (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  lead_id INTEGER NOT NULL, company_snapshot TEXT NOT NULL, author_id INTEGER NOT NULL REFERENCES users(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('comment','instruction')), body TEXT NOT NULL, created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_collaboration_comments_tenant_lead ON collaboration_comments(tenant_id, lead_id, id DESC);",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_comments_no_update BEFORE UPDATE ON collaboration_comments BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_comments_no_delete BEFORE DELETE ON collaboration_comments BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TABLE IF NOT EXISTS collaboration_mentions (",
+  "  comment_id INTEGER NOT NULL REFERENCES collaboration_comments(id), user_id INTEGER NOT NULL REFERENCES users(id),",
+  "  PRIMARY KEY (comment_id, user_id)",
+  ");",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_mentions_no_update BEFORE UPDATE ON collaboration_mentions BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_mentions_no_delete BEFORE DELETE ON collaboration_mentions BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TABLE IF NOT EXISTS collaboration_notifications (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  user_id INTEGER NOT NULL REFERENCES users(id), comment_id INTEGER NOT NULL REFERENCES collaboration_comments(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('mention','instruction')), created_at TEXT NOT NULL, read_at TEXT,",
+  "  UNIQUE (user_id, comment_id)",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_collaboration_notifications_user ON collaboration_notifications(tenant_id, user_id, read_at, id DESC);",
+  "CREATE TABLE IF NOT EXISTS collaboration_threads (",
+  " id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id), lead_id INTEGER NOT NULL,",
+  " kind TEXT NOT NULL CHECK(kind IN ('direct','channel','broadcast','war_room')), title TEXT NOT NULL,",
+  " created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS collaboration_thread_members (",
+  " id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL REFERENCES collaboration_threads(id),",
+  " user_id INTEGER NOT NULL REFERENCES users(id), added_by INTEGER NOT NULL REFERENCES users(id), joined_at TEXT NOT NULL,",
+  " joined_after INTEGER NOT NULL, left_at TEXT, left_after INTEGER, removed_by INTEGER REFERENCES users(id)",
+  ");",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_active_member ON collaboration_thread_members(thread_id,user_id) WHERE left_at IS NULL;",
+  "CREATE INDEX IF NOT EXISTS idx_collab_member_user ON collaboration_thread_members(user_id,thread_id,left_at);",
+  "CREATE TABLE IF NOT EXISTS collaboration_thread_messages (",
+  " id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL REFERENCES collaboration_threads(id),",
+  " author_id INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK(kind IN ('text','voice')),",
+  " body TEXT NOT NULL, created_at TEXT NOT NULL, audio_type TEXT, audio_size INTEGER, audio_sha256 TEXT, audio_expires_at TEXT",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_collab_thread_messages ON collaboration_thread_messages(thread_id,id DESC);",
+  "CREATE TRIGGER IF NOT EXISTS collab_thread_message_no_update BEFORE UPDATE ON collaboration_thread_messages BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_thread_message_no_delete BEFORE DELETE ON collaboration_thread_messages BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TABLE IF NOT EXISTS collaboration_voice_blobs (message_id INTEGER PRIMARY KEY REFERENCES collaboration_thread_messages(id), data BLOB NOT NULL, expires_at TEXT NOT NULL);",
+  "CREATE INDEX IF NOT EXISTS idx_collab_voice_expiry ON collaboration_voice_blobs(expires_at);",
+  "CREATE TABLE IF NOT EXISTS collaboration_thread_notifications (",
+  " id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id),",
+  " message_id INTEGER NOT NULL REFERENCES collaboration_thread_messages(id), created_at TEXT NOT NULL, read_at TEXT, UNIQUE(user_id,message_id)",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_collab_thread_notifications ON collaboration_thread_notifications(user_id,read_at,id DESC);",
+  "CREATE TRIGGER IF NOT EXISTS collab_thread_no_update BEFORE UPDATE ON collaboration_threads BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_thread_no_delete BEFORE DELETE ON collaboration_threads BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_member_no_delete BEFORE DELETE ON collaboration_thread_members BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_member_guard BEFORE UPDATE ON collaboration_thread_members WHEN",
+  " OLD.left_at IS NOT NULL OR NEW.left_at IS NULL OR NEW.left_after IS NULL OR NEW.removed_by IS NULL OR",
+  " NEW.thread_id IS NOT OLD.thread_id OR NEW.user_id IS NOT OLD.user_id OR NEW.added_by IS NOT OLD.added_by OR",
+  " NEW.joined_at IS NOT OLD.joined_at OR NEW.joined_after IS NOT OLD.joined_after",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
   "CREATE TABLE IF NOT EXISTS market_items (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
   "  kind TEXT NOT NULL CHECK (kind IN ('news','event','conference','exhibition','tender','procurement')),",
@@ -506,6 +563,7 @@ const migration = db.transaction(function () {
   addColumn("leads", leadColumns, "industry", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "website", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "expected_close_date", "TEXT");
+  addColumn("leads", leadColumns, "followup_defer_reason", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
 
   let userColumns = tableColumns("users");
@@ -625,6 +683,22 @@ db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_feature ON platform_audit
 db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_subscription ON platform_audit_log(subscription_id, id DESC)");
 db.exec([
   "CREATE INDEX IF NOT EXISTS idx_users_manager ON users(manager_id);",
+  "CREATE TRIGGER IF NOT EXISTS collab_thread_tenant_insert BEFORE INSERT ON collaboration_threads WHEN",
+  " NOT EXISTS (SELECT 1 FROM leads l WHERE l.id=NEW.lead_id AND l.tenant_id=NEW.tenant_id) OR",
+  " NOT EXISTS (SELECT 1 FROM users u WHERE u.id=NEW.created_by AND u.tenant_id=NEW.tenant_id)",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_member_tenant_insert BEFORE INSERT ON collaboration_thread_members WHEN",
+  " NOT EXISTS (SELECT 1 FROM collaboration_threads t JOIN users u ON u.tenant_id=t.tenant_id",
+  " JOIN users a ON a.tenant_id=t.tenant_id WHERE t.id=NEW.thread_id AND u.id=NEW.user_id AND a.id=NEW.added_by)",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_message_tenant_insert BEFORE INSERT ON collaboration_thread_messages WHEN",
+  " NOT EXISTS (SELECT 1 FROM collaboration_threads t JOIN users u ON u.tenant_id=t.tenant_id",
+  " WHERE t.id=NEW.thread_id AND u.id=NEW.author_id)",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_notification_tenant_insert BEFORE INSERT ON collaboration_thread_notifications WHEN",
+  " NOT EXISTS (SELECT 1 FROM collaboration_thread_messages x JOIN collaboration_threads t ON t.id=x.thread_id",
+  " JOIN users u ON u.tenant_id=t.tenant_id WHERE x.id=NEW.message_id AND u.id=NEW.user_id)",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
   "CREATE INDEX IF NOT EXISTS idx_users_territory ON users(territory_id);",
   "CREATE INDEX IF NOT EXISTS idx_users_tenant_role ON users(tenant_id, role, active);",
   "CREATE INDEX IF NOT EXISTS idx_leads_territory ON leads(territory_id);",
@@ -640,6 +714,15 @@ db.exec([
   "CREATE INDEX IF NOT EXISTS idx_leads_tenant_email_lookup ON leads(tenant_id, email COLLATE NOCASE);"
 ].join("\n"));
 db.exec([
+  "CREATE TRIGGER IF NOT EXISTS collaboration_comments_tenant_insert BEFORE INSERT ON collaboration_comments",
+  "WHEN NOT EXISTS (SELECT 1 FROM leads l JOIN users u ON u.id = NEW.author_id AND u.tenant_id = l.tenant_id WHERE l.id = NEW.lead_id AND l.tenant_id = NEW.tenant_id)",
+  "BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_mentions_tenant_insert BEFORE INSERT ON collaboration_mentions",
+  "WHEN NOT EXISTS (SELECT 1 FROM collaboration_comments c JOIN users u ON u.id = NEW.user_id AND u.tenant_id = c.tenant_id WHERE c.id = NEW.comment_id)",
+  "BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary violation'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collaboration_notifications_tenant_insert BEFORE INSERT ON collaboration_notifications",
+  "WHEN NOT EXISTS (SELECT 1 FROM collaboration_comments c JOIN users u ON u.id = NEW.user_id AND u.tenant_id = c.tenant_id WHERE c.id = NEW.comment_id AND c.tenant_id = NEW.tenant_id)",
+  "BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary violation'); END;",
   "CREATE TRIGGER IF NOT EXISTS tenant_users_boundary_insert BEFORE INSERT ON users",
   "WHEN (NEW.role = 'superadmin' AND NEW.tenant_id IS NOT NULL) OR",
   "  (NEW.role <> 'superadmin' AND (NEW.tenant_id IS NULL OR NOT EXISTS (SELECT 1 FROM tenants WHERE id = NEW.tenant_id))) OR",
@@ -697,6 +780,7 @@ const reminders = createReminderService(db, { openStages: OPEN_STAGES, transport
 const coaching = createCoachingService(db, userScope);
 
 const FEATURE_CATALOG = Object.freeze([
+  { code: "COLLABORATION", name: "Collaboration Hub", description: "Record-linked comments, mentions and instructions.", category: "Sales", defaultEnabled: 1 },
   { code: "AI_COPILOT", name: "AI Copilot", description: "Future AI assistant capabilities.", category: "AI", defaultEnabled: 0 },
   { code: "AI_INSIGHTS", name: "AI Insights", description: "Future AI-generated insights.", category: "AI", defaultEnabled: 0 },
   { code: "FORECASTING", name: "Forecasting", description: "Revenue forecasting and weighted target projections.", category: "Sales", defaultEnabled: 1 },
@@ -897,7 +981,11 @@ app.use(function (req, res, next) {
   }
   next();
 });
-app.use(express.json({ limit: "200kb" }));
+const defaultJson = express.json({ limit: "200kb" });
+app.use(function (req, res, next) {
+  if (req.method === "POST" && /^\/api\/collaboration\/threads\/\d+\/voice$/.test(req.path)) return next();
+  return defaultJson(req, res, next);
+});
 app.use("/api", function (req, res, next) {
   if (req.method !== "GET" && req.method !== "HEAD" && req.headers["x-requested-with"] !== "fetch") {
     return res.status(403).json({ error: "Blocked request" });
@@ -958,6 +1046,9 @@ function auth(req, res, next) {
     return res.status(403).json({ error: "Change your temporary password before continuing" });
   }
   if (user.role === "viewer" && req.method !== "GET" && req.method !== "HEAD" &&
+      !(req.method === "PATCH" && /^\/api\/collaboration\/notifications\/\d+\/read$/.test(req.path)) &&
+      !(req.method === "PATCH" && /^\/api\/collaboration\/thread-notifications\/\d+\/read$/.test(req.path)) &&
+      !(req.method === "POST" && /^\/api\/collaboration\/threads\/\d+\/leave$/.test(req.path)) &&
       req.path !== "/api/logout" && req.path !== "/api/password") {
     return res.status(403).json({ error: "This account has read-only access" });
   }
@@ -966,6 +1057,7 @@ function auth(req, res, next) {
   if (user.role !== "superadmin") {
     res.setHeader("X-LeadOx-Forecasting", featureEnabled(user.tenant_id, "FORECASTING") ? "enabled" : "disabled");
     res.setHeader("X-LeadOx-AI-Copilot", featureEnabled(user.tenant_id, "AI_COPILOT") ? "enabled" : "disabled");
+    res.setHeader("X-LeadOx-Collaboration", featureEnabled(user.tenant_id, "COLLABORATION") ? "enabled" : "disabled");
   }
   next();
 }
@@ -996,7 +1088,7 @@ function sessionInfo(u) {
       currency: tenant && tenant.currency ? tenant.currency + " " : CURRENCY,
       max_discount: MAX_DISCOUNT,
       territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
-      features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING"), AI_COPILOT: featureEnabled(u.tenant_id, "AI_COPILOT") }
+      features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING"), AI_COPILOT: featureEnabled(u.tenant_id, "AI_COPILOT"), COLLABORATION: featureEnabled(u.tenant_id, "COLLABORATION") }
     }
   };
 }
@@ -2726,6 +2818,10 @@ function readLeadFields(b, cur) {
   f.stage = b.stage !== undefined ? b.stage : (cur ? cur.stage : "New");
   if (STAGES.indexOf(f.stage) < 0) throw new HttpError(400, "Unknown stage");
   f.next_followup = b.next_followup !== undefined ? dateOrNull(b.next_followup) : (cur ? cur.next_followup : null);
+  f.followup_defer_reason = b.followup_defer_reason !== undefined
+    ? deferReason(b.followup_defer_reason) : (cur ? cur.followup_defer_reason : "");
+  if (f.next_followup && b.followup_defer_reason === undefined && b.next_followup !== undefined) f.followup_defer_reason = "";
+  if (OPEN_STAGES.includes(f.stage)) validateNextAction(f.next_followup, f.followup_defer_reason);
   f.expected_close_date = b.expected_close_date !== undefined
     ? dateOrNull(b.expected_close_date)
     : (cur ? cur.expected_close_date : null);
@@ -2734,6 +2830,22 @@ function readLeadFields(b, cur) {
   if (f.stage === "Lost" && !f.lost_reason) throw new HttpError(400, "Say why the lead was lost");
   if (f.stage !== "Lost") f.lost_reason = "";
   return f;
+}
+
+function deferReason(value) {
+  if (typeof value !== "string" || value.trim().length > 1000) throw new HttpError(400, "Deferral reason must be text of at most 1,000 characters");
+  return value.trim();
+}
+
+function validateNextAction(date, reason) {
+  if (Boolean(date) === Boolean(reason)) throw new HttpError(400, "Provide either a follow-up date or a deferral reason");
+}
+
+function completionNextAction(body) {
+  const date = body.next_followup === undefined ? null : dateOrNull(body.next_followup);
+  const reason = body.followup_defer_reason === undefined ? "" : deferReason(body.followup_defer_reason);
+  validateNextAction(date, reason);
+  return { date: date, reason: reason };
 }
 
 function cleanLines(b, user, existing) {
@@ -3448,6 +3560,375 @@ app.get("/api/leads", auth, h(function (req, res) { res.json(listLeads(req.user,
 
 app.get("/api/overview", auth, h(function (req, res) { res.json(overview(req.user)); }));
 
+function requireCollaboration(user) {
+  if (!featureEnabled(user.tenant_id, "COLLABORATION")) throw new HttpError(403, "Collaboration is disabled for this workspace", { code: "FEATURE_DISABLED" });
+}
+
+function collaborationLead(user, id) {
+  const lead = db.prepare("SELECT id, company, owner_id FROM leads WHERE id = ? AND tenant_id = ?").get(id, user.tenant_id);
+  if (!lead || !canAccessLead(user, lead.owner_id)) throw new HttpError(404, "Lead not found");
+  return lead;
+}
+
+function collaborationPeople(user, lead) {
+  return db.prepare(
+    "SELECT id, name, role FROM users WHERE tenant_id = ? AND active = 1 AND must_change_password = 0 AND id <> ? AND " +
+    "(role IN ('admin','viewer') OR id = ? OR (role = 'manager' AND id = " +
+    "(SELECT manager_id FROM users WHERE id = ? AND tenant_id = ?))) ORDER BY name, id"
+  ).all(user.tenant_id, user.id, lead.owner_id, lead.owner_id, user.tenant_id);
+}
+
+app.get("/api/leads/:id/collaboration/people", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  res.json(collaborationPeople(req.user, collaborationLead(req.user, idParam(req))));
+}));
+
+app.post("/api/leads/:id/collaboration/comments", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const id = idParam(req);
+  const body = bodyObject(req);
+  if (!["comment", "instruction"].includes(body.kind)) throw new HttpError(400, "Choose comment or instruction");
+  if (body.kind === "instruction" && !["admin", "manager"].includes(req.user.role)) throw new HttpError(403, "Only managers and admins can give instructions");
+  if (typeof body.body !== "string" || !body.body.trim() || body.body.trim().length > 2000) throw new HttpError(400, "Enter a comment of 1 to 2,000 characters");
+  if (!Array.isArray(body.mentions) || body.mentions.length > 50 ||
+      body.mentions.some(function (value) { return !Number.isSafeInteger(value) || value <= 0; }) ||
+      new Set(body.mentions).size !== body.mentions.length) throw new HttpError(400, "Select up to 50 distinct users to mention");
+  const result = db.transaction(function () {
+    const lead = collaborationLead(req.user, id);
+    const eligible = new Set(collaborationPeople(req.user, lead).map(function (person) { return person.id; }));
+    if (body.mentions.some(function (value) { return !eligible.has(value); })) throw new HttpError(400, "A mentioned user cannot access this lead");
+    const stamp = now();
+    const comment = db.prepare("INSERT INTO collaboration_comments (tenant_id, lead_id, company_snapshot, author_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(req.user.tenant_id, id, lead.company, req.user.id, body.kind, body.body.trim(), stamp);
+    const commentId = Number(comment.lastInsertRowid);
+    const mention = db.prepare("INSERT INTO collaboration_mentions (comment_id, user_id) VALUES (?, ?)");
+    const notify = db.prepare("INSERT INTO collaboration_notifications (tenant_id, user_id, comment_id, kind, created_at) VALUES (?, ?, ?, ?, ?)");
+    function notifyUser(userId, kind) {
+      try { notify.run(req.user.tenant_id, userId, commentId, kind, stamp); }
+      catch (error) { throw new Error("Unable to record collaboration notification", { cause: error }); }
+    }
+    body.mentions.forEach(function (userId) {
+      mention.run(commentId, userId);
+      notifyUser(userId, body.kind === "instruction" && userId === lead.owner_id ? "instruction" : "mention");
+    });
+    if (body.kind === "instruction" && eligible.has(lead.owner_id) && !body.mentions.includes(lead.owner_id)) {
+      notifyUser(lead.owner_id, "instruction");
+    }
+    return commentId;
+  })();
+  res.status(201).json({ id: result });
+}));
+
+app.get("/api/collaboration/comments", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const scope = userScope(req.user, "l");
+  const page = positiveInt(req.query.page, 1, "Page", 1000000);
+  const pageSize = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const q = str(req.query.q, 200);
+  const params = [req.user.tenant_id, ...scope.params];
+  let visible = "(" + scope.sql;
+  if (req.user.role === "admin") { visible += " OR (l.id IS NULL AND c.tenant_id = ?)"; params.push(req.user.tenant_id); }
+  visible += ")";
+  let where = " WHERE c.tenant_id = ? AND " + visible;
+  if (req.query.lead_id !== undefined) {
+    const leadId = positiveInt(req.query.lead_id, null, "Lead", Number.MAX_SAFE_INTEGER);
+    collaborationLead(req.user, leadId);
+    where += " AND c.lead_id = ?"; params.push(leadId);
+  }
+  if (q) {
+    where += " AND (instr(lower(c.body), lower(?)) > 0 OR instr(lower(c.company_snapshot), lower(?)) > 0 " +
+      "OR instr(lower(COALESCE(l.company, '')), lower(?)) > 0 OR instr(lower(u.name), lower(?)) > 0 " +
+      "OR EXISTS (SELECT 1 FROM collaboration_mentions sm JOIN users su ON su.id = sm.user_id " +
+      "WHERE sm.comment_id = c.id AND instr(lower(su.name), lower(?)) > 0))";
+    params.push(q, q, q, q, q);
+  }
+  const from = " FROM collaboration_comments c LEFT JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id" +
+    " JOIN users u ON u.id = c.author_id AND u.tenant_id = c.tenant_id";
+  const total = db.prepare("SELECT COUNT(*) AS count" + from + where).get(...params).count;
+  const items = db.prepare("SELECT c.id, c.lead_id, COALESCE(l.company, c.company_snapshot) AS company, " +
+    "CASE WHEN l.id IS NULL THEN 1 ELSE 0 END AS deleted_lead, c.kind, c.body, c.created_at, u.name AS author_name, " +
+    "(SELECT group_concat(mu.name, ', ') FROM collaboration_mentions m JOIN users mu ON mu.id = m.user_id WHERE m.comment_id = c.id) AS mentioned_names" +
+    from + where + " ORDER BY c.id DESC LIMIT ? OFFSET ?").all(...params, pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: total, page: page, pages: Math.ceil(total / pageSize) });
+}));
+
+app.get("/api/collaboration/notifications", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const scope = userScope(req.user, "l");
+  const from = " FROM collaboration_notifications n JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
+    "JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id WHERE n.tenant_id = ? AND n.user_id = ? AND " + scope.sql;
+  const params = [req.user.tenant_id, req.user.id, ...scope.params];
+  const unread = db.prepare("SELECT COUNT(*) AS count" + from + " AND n.read_at IS NULL").get(...params).count;
+  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, c.lead_id, l.company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
+  res.json({ items: items, unread_count: unread, limit: 100 });
+}));
+
+app.patch("/api/collaboration/notifications/:id/read", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const scope = userScope(req.user, "l");
+  const notification = db.prepare("SELECT n.id FROM collaboration_notifications n " +
+    "JOIN collaboration_comments c ON c.id = n.comment_id AND c.tenant_id = n.tenant_id " +
+    "JOIN leads l ON l.id = c.lead_id AND l.tenant_id = c.tenant_id " +
+    "WHERE n.id = ? AND n.tenant_id = ? AND n.user_id = ? AND " + scope.sql)
+    .get(idParam(req), req.user.tenant_id, req.user.id, ...scope.params);
+  if (!notification) throw new HttpError(404, "Notification not found");
+  db.prepare("UPDATE collaboration_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND user_id = ?")
+    .run(now(), notification.id, req.user.id);
+  res.json({ ok: true });
+}));
+
+function accessibleThread(user, id) {
+  requireCollaboration(user);
+  const thread = db.prepare(
+    "SELECT t.*, l.owner_id, l.company FROM collaboration_threads t " +
+    "JOIN leads l ON l.id = t.lead_id AND l.tenant_id = t.tenant_id " +
+    "WHERE t.id = ? AND t.tenant_id = ? AND EXISTS (SELECT 1 FROM collaboration_thread_members m " +
+    "WHERE m.thread_id = t.id AND m.user_id = ? AND m.left_at IS NULL)"
+  ).get(id, user.tenant_id, user.id);
+  if (!thread || !canAccessLead(user, thread.owner_id)) throw new HttpError(404, "Conversation not found");
+  return thread;
+}
+
+function threadMessageVisible(user, threadId, messageId) {
+  return Boolean(db.prepare(
+    "SELECT 1 FROM collaboration_thread_members WHERE thread_id = ? AND user_id = ? AND joined_after < ? AND (left_after IS NULL OR left_after >= ?)"
+  ).get(threadId, user.id, messageId, messageId));
+}
+
+function threadRecipients(user, lead, ids, kind) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > 50 ||
+      ids.some(function (id) { return !Number.isSafeInteger(id) || id <= 0; }) || new Set(ids).size !== ids.length) {
+    throw new HttpError(400, "Select 1 to 50 distinct recipients");
+  }
+  const people = collaborationPeople(user, lead);
+  const eligible = new Set(people.map(function (person) { return person.id; }));
+  if (ids.some(function (id) { return !eligible.has(id); })) throw new HttpError(400, "A recipient cannot access this lead");
+  if (kind === "direct" && ids.length !== 1) throw new HttpError(400, "Direct messages require exactly one recipient");
+  if (kind === "broadcast" && user.role === "manager") {
+    const reports = new Set(db.prepare("SELECT id FROM users WHERE tenant_id = ? AND manager_id = ? AND active = 1")
+      .all(user.tenant_id, user.id).map(function (row) { return row.id; }));
+    if (ids.some(function (id) { return !reports.has(id); })) throw new HttpError(403, "Managers can broadcast only to their direct team");
+  }
+}
+
+function threadText(value) {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 2000) throw new HttpError(400, "Enter text of 1 to 2,000 characters");
+  return value.trim();
+}
+
+function writeThreadMessage(user, thread, kind, text, voice) {
+  const stamp = now();
+  const expires = voice ? new Date(Date.parse(stamp) + 90 * 86400000).toISOString() : null;
+  const result = db.prepare(
+    "INSERT INTO collaboration_thread_messages(thread_id,author_id,kind,body,created_at,audio_type,audio_size,audio_sha256,audio_expires_at) VALUES (?,?,?,?,?,?,?,?,?)"
+  ).run(thread.id, user.id, kind, text, stamp, voice ? voice.type : null, voice ? voice.data.length : null,
+    voice ? crypto.createHash("sha256").update(voice.data).digest("hex") : null, expires);
+  const messageId = Number(result.lastInsertRowid);
+  if (voice) db.prepare("INSERT INTO collaboration_voice_blobs(message_id,data,expires_at) VALUES (?,?,?)").run(messageId, voice.data, expires);
+  const recipients = db.prepare(
+    "SELECT u.* FROM collaboration_thread_members m JOIN users u ON u.id = m.user_id AND u.tenant_id = ? " +
+    "WHERE m.thread_id = ? AND m.left_at IS NULL AND u.active = 1 AND u.must_change_password = 0 AND u.id <> ?"
+  ).all(user.tenant_id, thread.id, user.id);
+  const notify = db.prepare("INSERT INTO collaboration_thread_notifications(user_id,message_id,created_at) VALUES (?,?,?)");
+  recipients.filter(function (recipient) { return canAccessLead(recipient, thread.owner_id); }).forEach(function (recipient) {
+    notify.run(recipient.id, messageId, stamp);
+  });
+  return messageId;
+}
+
+app.post("/api/collaboration/threads", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const body = bodyObject(req);
+  if (!["direct", "channel", "broadcast", "war_room"].includes(body.kind)) throw new HttpError(400, "Choose a conversation type");
+  if (body.kind === "broadcast" && !["admin", "manager"].includes(req.user.role)) throw new HttpError(403, "Only managers and admins can broadcast");
+  if (!Number.isSafeInteger(body.lead_id) || body.lead_id <= 0) throw new HttpError(400, "Choose a lead");
+  const title = threadText(body.title);
+  if (title.length > 120) throw new HttpError(400, "Title must be at most 120 characters");
+  const text = threadText(body.body);
+  const id = db.transaction(function () {
+    const lead = collaborationLead(req.user, body.lead_id);
+    threadRecipients(req.user, lead, body.recipients, body.kind);
+    const stamp = now();
+    const result = db.prepare("INSERT INTO collaboration_threads(tenant_id,lead_id,kind,title,created_by,created_at) VALUES (?,?,?,?,?,?)")
+      .run(req.user.tenant_id, lead.id, body.kind, title, req.user.id, stamp);
+    const threadId = Number(result.lastInsertRowid);
+    const add = db.prepare("INSERT INTO collaboration_thread_members(thread_id,user_id,added_by,joined_at,joined_after) VALUES (?,?,?,?,0)");
+    [req.user.id].concat(body.recipients).forEach(function (recipient) { add.run(threadId, recipient, req.user.id, stamp); });
+    writeThreadMessage(req.user, { id: threadId, owner_id: lead.owner_id }, "text", text, null);
+    return threadId;
+  })();
+  res.status(201).json({ id: id });
+}));
+
+app.get("/api/collaboration/threads", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const page = positiveInt(req.query.page, 1, "Page", 1000000);
+  const size = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const scope = userScope(req.user, "l");
+  const where = " WHERE t.tenant_id = ? AND " + scope.sql +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members a WHERE a.thread_id=t.id AND a.user_id=? AND a.left_at IS NULL)";
+  const from = " FROM collaboration_threads t JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id";
+  const params = [req.user.tenant_id, ...scope.params, req.user.id];
+  const total = db.prepare("SELECT COUNT(*) AS n" + from + where).get(...params).n;
+  const items = db.prepare("SELECT t.id,t.lead_id,t.kind,t.title,t.created_by,t.created_at,l.company" + from + where + " ORDER BY t.id DESC LIMIT ? OFFSET ?")
+    .all(...params, size, (page - 1) * size);
+  res.json({ items: items, total: total, page: page, pages: Math.ceil(total / size) });
+}));
+
+app.get("/api/collaboration/threads/:id", auth, h(function (req, res) {
+  const thread = accessibleThread(req.user, idParam(req));
+  const members = db.prepare("SELECT u.id,u.name FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id " +
+    "WHERE m.thread_id=? AND m.left_at IS NULL AND u.tenant_id=? ORDER BY u.name,u.id").all(thread.id, req.user.tenant_id);
+  res.json({ id: thread.id, lead_id: thread.lead_id, company: thread.company, kind: thread.kind, title: thread.title,
+    created_by: thread.created_by, members: members });
+}));
+
+app.post("/api/collaboration/threads/:id/members", auth, h(function (req, res) {
+  const id = idParam(req);
+  const body = bodyObject(req);
+  db.transaction(function () {
+    const thread = accessibleThread(req.user, id);
+    if (thread.created_by !== req.user.id || !["channel", "war_room"].includes(thread.kind)) throw new HttpError(403, "Only the creator can manage group members");
+    const lead = { owner_id: thread.owner_id };
+    threadRecipients(req.user, lead, body.recipients, thread.kind);
+    const latest = db.prepare("SELECT COALESCE(MAX(id),0) AS id FROM collaboration_thread_messages WHERE thread_id=?").get(id).id;
+    const add = db.prepare("INSERT INTO collaboration_thread_members(thread_id,user_id,added_by,joined_at,joined_after) VALUES (?,?,?,?,?)");
+    body.recipients.forEach(function (recipient) {
+      if (db.prepare("SELECT 1 FROM collaboration_thread_members WHERE thread_id=? AND user_id=? AND left_at IS NULL").get(id, recipient)) {
+        throw new HttpError(409, "A user is already a member");
+      }
+      add.run(id, recipient, req.user.id, now(), latest);
+    });
+  })();
+  res.status(201).json({ ok: true });
+}));
+
+app.post("/api/collaboration/threads/:id/leave", auth, h(function (req, res) {
+  const id = idParam(req);
+  db.transaction(function () {
+    const thread = accessibleThread(req.user, id);
+    if (thread.created_by === req.user.id && ["channel", "war_room"].includes(thread.kind) &&
+        db.prepare("SELECT COUNT(*) AS n FROM collaboration_thread_members WHERE thread_id=? AND left_at IS NULL").get(id).n > 1) {
+      throw new HttpError(409, "Remove the other members before leaving your group");
+    }
+    const latest = db.prepare("SELECT COALESCE(MAX(id),0) AS id FROM collaboration_thread_messages WHERE thread_id=?").get(id).id;
+    db.prepare("UPDATE collaboration_thread_members SET left_at=?,left_after=?,removed_by=? WHERE thread_id=? AND user_id=? AND left_at IS NULL")
+      .run(now(), latest, req.user.id, thread.id, req.user.id);
+  })();
+  res.json({ ok: true });
+}));
+
+app.post("/api/collaboration/threads/:id/remove-member", auth, h(function (req, res) {
+  const id = idParam(req);
+  const body = bodyObject(req);
+  if (!Number.isSafeInteger(body.user_id) || body.user_id <= 0 || body.user_id === req.user.id) throw new HttpError(400, "Choose another member");
+  db.transaction(function () {
+    const thread = accessibleThread(req.user, id);
+    if (thread.created_by !== req.user.id || !["channel", "war_room"].includes(thread.kind)) throw new HttpError(403, "Only the creator can manage group members");
+    const latest = db.prepare("SELECT COALESCE(MAX(id),0) AS id FROM collaboration_thread_messages WHERE thread_id=?").get(id).id;
+    const result = db.prepare("UPDATE collaboration_thread_members SET left_at=?,left_after=?,removed_by=? WHERE thread_id=? AND user_id=? AND left_at IS NULL")
+      .run(now(), latest, req.user.id, id, body.user_id);
+    if (!result.changes) throw new HttpError(404, "Member not found");
+  })();
+  res.json({ ok: true });
+}));
+
+app.get("/api/collaboration/threads/:id/messages", auth, h(function (req, res) {
+  const thread = accessibleThread(req.user, idParam(req));
+  const page = positiveInt(req.query.page, 1, "Page", 1000000);
+  const size = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const q = str(req.query.q, 200);
+  const where = " WHERE x.thread_id=? AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=x.thread_id " +
+    "AND m.user_id=? AND m.joined_after < x.id AND (m.left_after IS NULL OR m.left_after >= x.id)) " +
+    "AND (?='' OR instr(lower(x.body),lower(?))>0)";
+  const params = [thread.id, req.user.id, q, q];
+  const total = db.prepare("SELECT COUNT(*) AS n FROM collaboration_thread_messages x" + where).get(...params).n;
+  const items = db.prepare("SELECT x.id,x.author_id,u.name AS author_name,x.kind,x.body,x.created_at,x.audio_type,x.audio_size,x.audio_expires_at " +
+    "FROM collaboration_thread_messages x JOIN users u ON u.id=x.author_id" + where + " ORDER BY x.id DESC LIMIT ? OFFSET ?")
+    .all(...params, size, (page - 1) * size);
+  res.json({ items: items, total: total, page: page, pages: Math.ceil(total / size) });
+}));
+
+app.post("/api/collaboration/threads/:id/messages", auth, h(function (req, res) {
+  const id = idParam(req), text = threadText(bodyObject(req).body);
+  const messageId = db.transaction(function () {
+    const thread = accessibleThread(req.user, id);
+    if (thread.kind === "broadcast") throw new HttpError(403, "Broadcasts do not accept replies");
+    return writeThreadMessage(req.user, thread, "text", text, null);
+  })();
+  res.status(201).json({ id: messageId });
+}));
+
+app.post("/api/collaboration/threads/:id/voice", auth, express.json({ limit: "7mb" }), h(function (req, res) {
+  const id = idParam(req), body = bodyObject(req), transcript = threadText(body.transcript);
+  if (!["audio/webm", "audio/ogg", "audio/mp4"].includes(body.type) || typeof body.data !== "string" ||
+      body.data.length > 6990508 || body.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(body.data)) {
+    throw new HttpError(400, "Invalid voice recording");
+  }
+  const data = Buffer.from(body.data, "base64");
+  if (data.toString("base64") !== body.data || data.length < 12 || data.length > 5 * 1024 * 1024 ||
+      (body.type === "audio/webm" && !data.subarray(0, 4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))) ||
+      (body.type === "audio/ogg" && data.toString("ascii",0,4) !== "OggS") ||
+      (body.type === "audio/mp4" && data.toString("ascii",4,8) !== "ftyp")) throw new HttpError(400, "Invalid voice recording");
+  const messageId = db.transaction(function () {
+    const thread = accessibleThread(req.user, id);
+    if (thread.kind === "broadcast") throw new HttpError(403, "Broadcasts do not accept replies");
+    return writeThreadMessage(req.user, thread, "voice", transcript, { type: body.type, data: data });
+  })();
+  res.status(201).json({ id: messageId });
+}));
+
+app.get("/api/collaboration/threads/:id/voice/:messageId", auth, h(function (req, res) {
+  const thread = accessibleThread(req.user, idParam(req));
+  const messageId = Number(req.params.messageId);
+  if (!Number.isSafeInteger(messageId) || messageId <= 0 || !threadMessageVisible(req.user, thread.id, messageId)) throw new HttpError(404, "Recording not found");
+  const audio = db.prepare("SELECT v.data,m.audio_type FROM collaboration_voice_blobs v JOIN collaboration_thread_messages m ON m.id=v.message_id " +
+    "WHERE v.message_id=? AND m.thread_id=? AND v.expires_at>?").get(messageId, thread.id, now());
+  if (!audio) throw new HttpError(404, "Recording expired or unavailable");
+  res.type(audio.audio_type).set("X-Content-Type-Options", "nosniff").send(audio.data);
+}));
+
+app.get("/api/collaboration/threads/:id/summary", auth, h(function (req, res) {
+  const thread = accessibleThread(req.user, idParam(req));
+  const rows = db.prepare(
+    "SELECT x.body,x.created_at,u.name AS author_name FROM collaboration_thread_messages x JOIN users u ON u.id=x.author_id " +
+    "WHERE x.thread_id=? AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=x.thread_id AND m.user_id=? " +
+    "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id)) ORDER BY x.id DESC LIMIT 10"
+  ).all(thread.id, req.user.id);
+  res.json({ method: "local-extractive", excerpts: rows.reverse() });
+}));
+
+function visibleThreadNotification(user, notificationId) {
+  const row = db.prepare("SELECT n.id,n.message_id,m.thread_id FROM collaboration_thread_notifications n " +
+    "JOIN collaboration_thread_messages m ON m.id=n.message_id WHERE n.id=? AND n.user_id=?").get(notificationId, user.id);
+  if (!row) throw new HttpError(404, "Notification not found");
+  accessibleThread(user, row.thread_id);
+  if (!threadMessageVisible(user, row.thread_id, row.message_id)) throw new HttpError(404, "Notification not found");
+  return row;
+}
+
+app.get("/api/collaboration/thread-notifications", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const scope = userScope(req.user, "l");
+  const from = " FROM collaboration_thread_notifications n JOIN collaboration_thread_messages x ON x.id=n.message_id " +
+    "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
+    "WHERE n.user_id=? AND t.tenant_id=? AND " + scope.sql +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members a WHERE a.thread_id=t.id AND a.user_id=? AND a.left_at IS NULL)" +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? " +
+    "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id))";
+  const params = [req.user.id, req.user.tenant_id, ...scope.params, req.user.id, req.user.id];
+  const unread = db.prepare("SELECT COUNT(*) AS n" + from + " AND n.read_at IS NULL").get(...params).n;
+  const items = db.prepare("SELECT n.id,n.created_at,n.read_at,t.id AS thread_id,t.title,t.kind,l.company" + from + " ORDER BY n.id DESC LIMIT 100").all(...params);
+  res.json({ items: items, unread_count: unread });
+}));
+
+app.patch("/api/collaboration/thread-notifications/:id/read", auth, h(function (req, res) {
+  const notification = visibleThreadNotification(req.user, idParam(req));
+  db.prepare("UPDATE collaboration_thread_notifications SET read_at=COALESCE(read_at,?) WHERE id=? AND user_id=?")
+    .run(now(), notification.id, req.user.id);
+  res.json({ ok: true });
+}));
+
 app.get("/api/calendar", auth, h(function (req, res) {
   const from = dateOrNull(req.query.from);
   const to = dateOrNull(req.query.to);
@@ -3489,13 +3970,20 @@ app.get("/api/calendar", auth, h(function (req, res) {
       owner: req.user.name, due_at: event.due_date, all_day: true });
   });
   events.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.id.localeCompare(b.id); });
-  res.json({ from: from, to: to, timezone: "UTC", events: events });
+  const undatedWhere = " WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") AND (l.next_followup IS NULL OR l.next_followup = '')";
+  const undatedTotal = db.prepare("SELECT COUNT(*) AS count FROM leads l" + undatedWhere).get(...scope.params).count;
+  const undated = db.prepare(
+    "SELECT l.id, l.company, l.followup_defer_reason, u.name AS owner_name FROM leads l " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id" + undatedWhere +
+    " ORDER BY CASE WHEN trim(l.followup_defer_reason) = '' THEN 0 ELSE 1 END, l.id DESC LIMIT 100"
+  ).all(...scope.params);
+  res.json({ from: from, to: to, timezone: "UTC", events: events, undated_actions: undated, undated_total: undatedTotal });
 }));
 
 app.get("/api/notifications", auth, h(function (req, res) {
   reminders.syncUser(req.user);
   const notifications = db.prepare(
-    "SELECT n.id, n.kind, n.created_at, n.read_at, n.email_status, l.id AS lead_id, l.company " +
+    "SELECT n.id, n.kind, n.created_at, n.read_at, n.email_status, l.id AS lead_id, l.company, l.stage, l.next_followup, l.followup_defer_reason " +
     "FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id AND l.owner_id = n.user_id " +
     "WHERE n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL ORDER BY n.created_at DESC, n.id DESC LIMIT 100"
   ).all(req.user.tenant_id, req.user.id);
@@ -3645,16 +4133,18 @@ app.post("/api/my-day/actions", auth, h(function (req, res) {
       } else db.prepare("UPDATE my_day_events SET due_at = ? WHERE id = ?").run(due, task.event_id);
     } else if (task.kind === "followup") {
       if (b.action === "complete") {
+        const next = completionNextAction(b);
         try {
           db.prepare("INSERT INTO followup_completions (lead_id, due_date, completed_at, completed_by) VALUES (?, ?, ?, ?)")
             .run(task.lead_id, task.due_at, stamp, req.user.id);
         } catch (error) {
           throw new Error("Unable to record follow-up completion", { cause: error });
         }
-        db.prepare("UPDATE leads SET next_followup = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?")
-          .run(stamp, task.lead_id, req.user.tenant_id);
+        db.prepare("UPDATE leads SET next_followup = ?, followup_defer_reason = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+          .run(next.date, next.reason, stamp, task.lead_id, req.user.tenant_id);
+        logActivity(task.lead_id, req.user.id, "note", next.date ? "Next follow-up: " + next.date : "Follow-up deferred: " + next.reason);
       } else {
-        db.prepare("UPDATE leads SET next_followup = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+        db.prepare("UPDATE leads SET next_followup = ?, followup_defer_reason = '', updated_at = ? WHERE id = ? AND tenant_id = ?")
           .run(due, stamp, task.lead_id, req.user.tenant_id);
       }
     } else {
@@ -3999,12 +4489,13 @@ app.post("/api/leads", auth, h(function (req, res) {
   const closedAt = f.stage === "Won" || f.stage === "Lost" ? stamp : null;
   const id = db.transaction(function () {
     const info = db.prepare(
-      "INSERT INTO leads (tenant_id, company, contact, email, phone, industry, website, source, stage, owner_id, country, region, city, postal_code, territory_id, customer_record_id, next_followup, expected_close_date, note, lost_reason, created_at, updated_at, closed_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO leads (tenant_id, company, contact, email, phone, industry, website, source, stage, owner_id, country, region, city, postal_code, territory_id, customer_record_id, next_followup, followup_defer_reason, expected_close_date, note, lost_reason, created_at, updated_at, closed_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).run(req.user.tenant_id, f.company, f.contact, f.email, f.phone, f.industry, f.website, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
-      territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
+      territoryId, customerRecordId, f.next_followup, f.followup_defer_reason, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
     insertLines(info.lastInsertRowid, lines);
     logActivity(info.lastInsertRowid, req.user.id, "note", "Lead created");
+    if (f.followup_defer_reason) logActivity(info.lastInsertRowid, req.user.id, "note", "Follow-up deferred: " + f.followup_defer_reason);
     if (marketSource) {
       db.prepare("INSERT INTO market_item_leads (item_id,lead_id,created_by,created_at) VALUES (?,?,?,?)")
         .run(marketSource.id, info.lastInsertRowid, req.user.id, stamp);
@@ -4026,20 +4517,22 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   if (b.copilot !== undefined && b.copilot !== true) throw new HttpError(400, "Invalid Copilot request");
   if (b.copilot === true) {
     requireSalesAssistant(req.user);
-    if (Object.keys(b).some(function (key) { return !["copilot", "next_followup", "expected_next_followup", "require_open"].includes(key); }) ||
-        !Object.prototype.hasOwnProperty.call(b, "expected_next_followup") || b.require_open !== true) {
+    if (Object.keys(b).some(function (key) { return !["copilot", "next_followup", "expected_next_followup", "expected_defer_reason", "require_open"].includes(key); }) ||
+        !Object.prototype.hasOwnProperty.call(b, "expected_next_followup") ||
+        !Object.prototype.hasOwnProperty.call(b, "expected_defer_reason") || b.require_open !== true) {
       throw new HttpError(400, "Invalid Copilot follow-up request");
     }
     const expected = b.expected_next_followup;
     if (expected !== null && (typeof expected !== "string" || !dateOrNull(expected))) throw new HttpError(400, "Invalid expected follow-up date");
+    const expectedReason = deferReason(b.expected_defer_reason);
     const due = dateOrNull(b.next_followup);
     if (!due) throw new HttpError(400, "A follow-up date is required");
     db.transaction(function () {
       if (due !== copilotDates().tomorrow) throw new HttpError(409, "The UTC date changed; run the command again");
       const scope = userScope(req.user, "leads");
-      const changed = db.prepare("UPDATE leads SET next_followup = ?, updated_at = ? WHERE id = ? AND tenant_id = ? " +
-        "AND owner_id = ? AND next_followup IS ? AND stage IN (" + OPEN_STAGE_SQL + ") AND " + scope.sql)
-        .run(due, now(), id, req.user.tenant_id, cur.owner_id, expected, ...scope.params);
+      const changed = db.prepare("UPDATE leads SET next_followup = ?, followup_defer_reason = '', updated_at = ? WHERE id = ? AND tenant_id = ? " +
+        "AND owner_id = ? AND next_followup IS ? AND followup_defer_reason = ? AND stage IN (" + OPEN_STAGE_SQL + ") AND " + scope.sql)
+        .run(due, now(), id, req.user.tenant_id, cur.owner_id, expected, expectedReason, ...scope.params);
       if (!changed.changes) throw new HttpError(409, "Lead or follow-up changed; review it again");
       logActivity(id, req.user.id, "lead_update", "Lead updated");
     })();
@@ -4064,9 +4557,9 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const closedAt = closing ? (cur.closed_at && cur.stage === f.stage ? cur.closed_at : stamp) : null;
   db.transaction(function () {
     db.prepare(
-      "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, industry = ?, website = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
+      "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, industry = ?, website = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, followup_defer_reason = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
     ).run(f.company, f.contact, f.email, f.phone, f.industry, f.website, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
-      territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, closedAt, id, req.user.tenant_id);
+      territoryId, customerRecordId, f.next_followup, f.followup_defer_reason, f.expected_close_date, f.note, f.lost_reason, stamp, closedAt, id, req.user.tenant_id);
     if (lines) {
       db.prepare("DELETE FROM lead_lines WHERE lead_id = ?").run(id);
       insertLines(id, lines);
@@ -4077,6 +4570,9 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
       recordStageTransition(id, cur.stage, f.stage, req.user.id, stamp);
     }
     if (changed) logActivity(id, req.user.id, "lead_update", "Lead updated");
+    if (f.followup_defer_reason && f.followup_defer_reason !== cur.followup_defer_reason) {
+      logActivity(id, req.user.id, "note", "Follow-up deferred: " + f.followup_defer_reason);
+    }
     if (ownerId !== cur.owner_id || closing) {
       db.prepare("UPDATE my_day_events SET cancelled_at = ? WHERE lead_id = ? AND completed_at IS NULL AND cancelled_at IS NULL").run(stamp, id);
     }
@@ -4109,11 +4605,14 @@ app.post("/api/leads/:id/activities", auth, h(function (req, res) {
 
 app.post("/api/leads/:id/followup-completions", auth, h(function (req, res) {
   const id = idParam(req);
+  const body = bodyObject(req);
   db.transaction(function () {
     const lead = db.prepare("SELECT id, owner_id, stage, next_followup FROM leads WHERE id = ? AND tenant_id = ?")
       .get(id, req.user.tenant_id);
     if (!lead || !canAccessLead(req.user, lead.owner_id)) throw new HttpError(404, "Lead not found");
     if (OPEN_STAGES.indexOf(lead.stage) < 0 || !lead.next_followup) throw new HttpError(409, "This lead has no open follow-up to complete");
+    if (body.expected_followup !== lead.next_followup) throw new HttpError(409, "Follow-up changed; refresh and review it");
+    const next = completionNextAction(body);
     const timestamp = now();
     try {
       db.prepare("INSERT INTO followup_completions (lead_id, due_date, completed_at, completed_by) VALUES (?, ?, ?, ?)")
@@ -4121,8 +4620,10 @@ app.post("/api/leads/:id/followup-completions", auth, h(function (req, res) {
     } catch (error) {
       throw new Error("Unable to record follow-up completion", { cause: error });
     }
-    db.prepare("UPDATE leads SET next_followup = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?").run(timestamp, id, req.user.tenant_id);
+    db.prepare("UPDATE leads SET next_followup = ?, followup_defer_reason = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+      .run(next.date, next.reason, timestamp, id, req.user.tenant_id);
     logActivity(id, req.user.id, "task", "Follow-up completed");
+    logActivity(id, req.user.id, "note", next.date ? "Next follow-up: " + next.date : "Follow-up deferred: " + next.reason);
   })();
   res.json({ ok: true });
 }));
@@ -4277,12 +4778,19 @@ app.use("/api", function (req, res) { res.status(404).json({ error: "Not found" 
 app.use(function (err, req, res, next) {
   if (err instanceof HttpError) return res.status(err.status).json(Object.assign({ error: err.message }, err.extra));
   if (err && err.type === "entity.parse.failed") return res.status(400).json({ error: "Bad request" });
+  if (err && err.type === "entity.too.large") return res.status(413).json({ error: "Request is too large" });
   if (err && err.code && String(err.code).indexOf("SQLITE_CONSTRAINT") === 0) return res.status(400).json({ error: "That value is already in use or not allowed" });
   console.error(err);
   res.status(500).json({ error: "Something went wrong" });
 });
 
 setInterval(function () { db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now()); }, 3600 * 1000);
+function purgeExpiredCollaborationAudio() {
+  try { db.prepare("DELETE FROM collaboration_voice_blobs WHERE expires_at <= ?").run(now()); }
+  catch (error) { console.error("[collaboration] Voice retention cleanup failed:", error); }
+}
+purgeExpiredCollaborationAudio();
+setInterval(purgeExpiredCollaborationAudio, 3600 * 1000);
 
 let remindersRunning = false;
 async function runReminders() {

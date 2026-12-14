@@ -5,7 +5,7 @@ const crypto = require("node:crypto");
 function createReminderService(db, options) {
   const stages = options.openStages.map(function () { return "?"; }).join(",");
   const leadsQuery = db.prepare(
-    "SELECT l.id, l.created_at, l.updated_at, l.next_followup, l.expected_close_date, " +
+    "SELECT l.id, l.created_at, l.updated_at, l.next_followup, l.followup_defer_reason, l.expected_close_date, " +
     "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type IN ('call','email','meeting')) AS last_contact, " +
     "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type <> 'assistant_draft' AND NOT (a.type = 'task' AND a.note LIKE 'My Day %')) AS last_activity " +
     "FROM leads l WHERE l.tenant_id = ? AND l.owner_id = ? AND l.stage IN (" + stages + ")"
@@ -44,6 +44,7 @@ function createReminderService(db, options) {
       const activity = lead.last_activity && lead.last_activity > lead.updated_at ? lead.last_activity : lead.updated_at;
       if (olderThanWeek(activity)) add(lead.id, "inactive", activity);
       if (lead.next_followup && lead.next_followup < today) add(lead.id, "missed_followup", lead.next_followup);
+      if (!lead.next_followup) add(lead.id, lead.followup_defer_reason.trim() ? "deferred_followup" : "missing_next_action", "undated");
       if (lead.expected_close_date && lead.expected_close_date >= today && lead.expected_close_date <= end) {
         add(lead.id, "closing", lead.expected_close_date);
       }
