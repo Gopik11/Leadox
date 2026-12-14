@@ -178,6 +178,16 @@ db.exec([
   "  updated_at TEXT NOT NULL",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_subscriptions_renewal ON subscriptions(renewal_date);",
+  "CREATE TABLE IF NOT EXISTS subscription_requests (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  company TEXT NOT NULL, contact_name TEXT NOT NULL, email TEXT NOT NULL COLLATE NOCASE,",
+  "  plan_id INTEGER NOT NULL REFERENCES plans(id),",
+  "  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','declined')),",
+  "  created_at TEXT NOT NULL, reviewed_at TEXT, reviewed_by INTEGER REFERENCES users(id),",
+  "  workspace_id INTEGER REFERENCES tenants(id)",
+  ");",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_subscription_requests_pending_email ON subscription_requests(email) WHERE status = 'pending';",
+  "CREATE INDEX IF NOT EXISTS idx_subscription_requests_status ON subscription_requests(status, id);",
   "CREATE TABLE IF NOT EXISTS territories (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
   "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
@@ -878,7 +888,8 @@ app.use(function (req, res, next) {
   const hostname = String(req.headers.host || "").split(":")[0].toLowerCase();
   const marketingHost = hostname === "www.leadox.cloud" || hostname === "leadox.cloud";
   if (marketingHost) {
-    if (req.path === "/" || req.path.indexOf("/marketing/") === 0) return next();
+    if (req.path === "/" || req.path.indexOf("/marketing/") === 0 ||
+        req.path === "/api/public/plans" || req.path === "/api/subscription-requests") return next();
     return res.status(404).send("Not found");
   }
   if (process.env.NODE_ENV === "production" && hostname !== "app.leadox.cloud") {
@@ -1011,8 +1022,61 @@ const invitationLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many invitations. Try again in 15 minutes." }
 });
+const subscriptionRequestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Try again in 15 minutes." }
+});
 
 app.get("/api/health", function (req, res) { res.json({ ok: true }); });
+
+app.get("/api/public/plans", h(function (req, res) {
+  res.json(db.prepare("SELECT code, name FROM plans WHERE is_active = 1 ORDER BY id").all()
+    .filter(function (plan) { return PLAN_CATALOG.some(function (item) { return item.code === plan.code; }); }));
+}));
+
+app.post("/api/subscription-requests", subscriptionRequestLimiter, h(function (req, res) {
+  const body = bodyObject(req);
+  if (Object.keys(body).some(function (key) { return !["company", "contact_name", "email", "plan"].includes(key); })) {
+    throw new HttpError(400, "Invalid request fields");
+  }
+  for (const [key, max] of [["company", 120], ["contact_name", 100], ["email", 200], ["plan", 40]]) {
+    if (typeof body[key] !== "string" || !body[key].trim() || body[key].trim().length > max) {
+      throw new HttpError(400, "Complete all fields using the allowed lengths");
+    }
+  }
+  const email = body.email.trim().toLowerCase();
+  if (!/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(email)) throw new HttpError(400, "Enter a valid email address");
+  const plan = db.prepare("SELECT id FROM plans WHERE code = ? AND is_active = 1").get(body.plan);
+  if (!plan || !PLAN_CATALOG.some(function (item) { return item.code === body.plan; })) throw new HttpError(400, "Select an available plan");
+  if (db.prepare("SELECT 1 FROM subscription_requests WHERE email = ? AND status = 'pending'").get(email)) {
+    throw new HttpError(409, "A request for this email is already pending review");
+  }
+  db.prepare("INSERT INTO subscription_requests (company, contact_name, email, plan_id, created_at) VALUES (?, ?, ?, ?, ?)")
+    .run(body.company.trim(), body.contact_name.trim(), email, plan.id, now());
+  res.status(201).json({ ok: true });
+}));
+
+app.get("/api/superadmin/subscription-requests", auth, superadminOnly, h(function (req, res) {
+  const page = positiveInt(req.query.page, 1, "Page");
+  const pageSize = 25;
+  const total = db.prepare("SELECT COUNT(*) AS count FROM subscription_requests WHERE status = 'pending'").get().count;
+  const items = db.prepare("SELECT r.id, r.company, r.contact_name, r.email, p.code AS plan_code, p.name AS plan_name, r.created_at " +
+    "FROM subscription_requests r JOIN plans p ON p.id = r.plan_id WHERE r.status = 'pending' ORDER BY r.id LIMIT ? OFFSET ?")
+    .all(pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: total, page: page, pages: Math.ceil(total / pageSize) });
+}));
+
+app.patch("/api/superadmin/subscription-requests/:id", auth, superadminOnly, h(function (req, res) {
+  const body = bodyObject(req);
+  if (Object.keys(body).length !== 1 || body.status !== "declined") throw new HttpError(400, "Only declining a request is supported");
+  const updated = db.prepare("UPDATE subscription_requests SET status = 'declined', reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'")
+    .run(now(), req.user.id, idParam(req));
+  if (!updated.changes) throw new HttpError(409, "Request is no longer pending");
+  res.json({ ok: true });
+}));
 
 app.post("/api/login", loginLimiter, h(function (req, res) {
   const b = bodyObject(req);
@@ -1347,6 +1411,8 @@ app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) 
   const slug = str(body.slug, 40).toLowerCase();
   const adminName = str(body.admin_name, 100);
   const adminEmail = str(body.admin_email, 200).toLowerCase();
+  const requestId = body.subscription_request_id;
+  if (requestId !== undefined && (!Number.isInteger(requestId) || requestId <= 0)) throw new HttpError(400, "Invalid subscription request");
   if (!name || !adminName) throw new HttpError(400, "Workspace and tenant admin names are required");
   if (!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/.test(slug) || ["default", "www", "app", "api", "admin"].indexOf(slug) >= 0) {
     throw new HttpError(400, "Use a 3–40 character lowercase workspace slug with letters, numbers, or hyphens");
@@ -1355,6 +1421,12 @@ app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) 
   const temporaryPassword = crypto.randomBytes(24).toString("hex");
   const created = db.transaction(function () {
     const timestamp = now();
+    const request = requestId === undefined ? null : db.prepare("SELECT * FROM subscription_requests WHERE id = ? AND status = 'pending'").get(requestId);
+    if (requestId !== undefined && !request) throw new HttpError(409, "Request is no longer pending");
+    if (request && request.email !== adminEmail) throw new HttpError(400, "Tenant admin email must match the request");
+    if (request && !db.prepare("SELECT 1 FROM plans WHERE id = ? AND is_active = 1").get(request.plan_id)) {
+      throw new HttpError(409, "The requested plan is no longer available");
+    }
     const tenantInfo = db.prepare(
       "INSERT INTO tenants (slug, name, status, created_at) VALUES (?, ?, 'active', ?)"
     ).run(slug, name, timestamp);
@@ -1367,7 +1439,12 @@ app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) 
     logPlatformAction(req.user, tenant, "tenant_created", timestamp);
     publishPlatformActivity("WORKSPACE_CREATED", req.user, tenant, timestamp);
     publishPlatformActivity("TENANT_ADMIN_CREATED", req.user, tenant, timestamp);
-    createSubscription(tenant, req.user, timestamp);
+    const subscription = createSubscription(tenant, req.user, timestamp);
+    if (request) {
+      if (subscription.plan_id !== request.plan_id) updateSubscription(subscription.id, req.user, { plan_id: request.plan_id });
+      db.prepare("UPDATE subscription_requests SET status = 'approved', reviewed_at = ?, reviewed_by = ?, workspace_id = ? WHERE id = ?")
+        .run(timestamp, req.user.id, tenantId, request.id);
+    }
     db.prepare("INSERT INTO tenant_onboarding (tenant_id, status, started_at) VALUES (?, 'started', ?)").run(tenantId, timestamp);
     return tenant;
   })();

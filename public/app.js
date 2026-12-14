@@ -39,6 +39,8 @@ var S = {
   marketFilters: { kind: "", industry: "", country: "", territory: "", product_category: "", bookmarked: false },
   marketDraft: { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" },
   tenantRecords: [], tenantRecordsLoaded: false, tenantCreated: null,
+  subscriptionRequests: null, subscriptionRequestsError: "", subscriptionRequestsLoading: false,
+  selectedSubscriptionRequest: null, tenantRequestDraft: null,
   auditLogOpen: false, auditLog: null, auditLogPage: 1, auditLogLoading: false, auditLogError: "",
   platformActivity: null, platformActivityPage: 1, platformActivityLoading: false, platformActivityError: "",
   platformActivityFilters: { from: "", to: "", workspace_id: "", event_type: "" },
@@ -458,7 +460,7 @@ async function initializeAuthenticatedView() {
   }
   if (S.me.role === "superadmin") {
     S.view = "tenants";
-    await Promise.all([loadTenantRecords(), loadPlatformActivity(1), loadFeatureCatalog(), loadSubscriptionOverview()]);
+    await Promise.all([loadTenantRecords(), loadPlatformActivity(1), loadFeatureCatalog(), loadSubscriptionOverview(), loadSubscriptionRequests(1)]);
     return;
   }
   S.view = "dashboard";
@@ -620,6 +622,15 @@ async function loadTenantRecords() {
   S.tenantRecordsLoaded = false;
   S.tenantRecords = await api("GET", "/api/superadmin/tenants");
   S.tenantRecordsLoaded = true;
+}
+
+async function loadSubscriptionRequests(page) {
+  S.subscriptionRequestsLoading = true;
+  S.subscriptionRequestsError = "";
+  try { S.subscriptionRequests = await api("GET", "/api/superadmin/subscription-requests?page=" + page); }
+  catch (error) { S.subscriptionRequests = null; S.subscriptionRequestsError = error.message; }
+  S.subscriptionRequestsLoading = false;
+  render();
 }
 
 async function loadAuditLog(page) {
@@ -1203,20 +1214,31 @@ function subscriptionWorkspaceView() {
 }
 
 function superadminView() {
-  var name = el("input", { required: true, maxlength: "120", autocomplete: "organization" });
-  var slug = el("input", { required: true, minlength: "3", maxlength: "40", pattern: "[a-z0-9]+(-[a-z0-9]+)*", placeholder: "acme-sales" });
-  var adminName = el("input", { required: true, maxlength: "100", autocomplete: "name" });
-  var adminEmail = el("input", { type: "email", required: true, maxlength: "200", autocomplete: "email" });
+  var selected = S.selectedSubscriptionRequest;
+  var draft = S.tenantRequestDraft;
+  function remember(key, event) { if (draft) draft[key] = event.target.value; }
+  var name = el("input", { required: true, maxlength: "120", autocomplete: "organization", value: draft ? draft.name : "",
+    onInput: function (event) { remember("name", event); } });
+  var slug = el("input", { required: true, minlength: "3", maxlength: "40", pattern: "[a-z0-9]+(-[a-z0-9]+)*", placeholder: "acme-sales",
+    value: draft ? draft.slug : "", onInput: function (event) { remember("slug", event); } });
+  var adminName = el("input", { required: true, maxlength: "100", autocomplete: "name", value: draft ? draft.admin_name : "",
+    onInput: function (event) { remember("admin_name", event); } });
+  var adminEmail = el("input", { type: "email", required: true, maxlength: "200", autocomplete: "email",
+    value: draft ? draft.admin_email : "", readonly: Boolean(selected) });
   var form = el("form", {
-    class: "card",
+    class: "card", id: "create-workspace",
     onSubmit: async function (event) {
       event.preventDefault();
       S.err = "";
       S.tenantCreated = null;
       try {
-        S.tenantCreated = await api("POST", "/api/superadmin/tenants", {
+        var body = {
           name: name.value, slug: slug.value, admin_name: adminName.value, admin_email: adminEmail.value
-        });
+        };
+        if (selected) body.subscription_request_id = selected.id;
+        S.tenantCreated = await api("POST", "/api/superadmin/tenants", body);
+        S.selectedSubscriptionRequest = null; S.tenantRequestDraft = null;
+        if (selected) await loadSubscriptionRequests(1);
         await refreshSuperadminData();
         form.reset();
       } catch (error) { S.err = error.message; }
@@ -1224,6 +1246,8 @@ function superadminView() {
     }
   },
     el("h2", {}, "Create a workspace"),
+    selected ? el("p", { class: "notice" }, "Approving request from " + selected.company + " for the " + selected.plan_name + " plan.") : null,
+    selected ? el("button", { type: "button", onClick: function () { S.selectedSubscriptionRequest = null; S.tenantRequestDraft = null; render(); } }, "Cancel request approval") : null,
     el("p", {}, "LeadOx creates an isolated tenant admin account and generates a one-time temporary password."),
     el("div", { class: "grid" },
       label("Workspace name", name),
@@ -1298,6 +1322,39 @@ function superadminView() {
             metric[0] === "Total users" ? el("small", {}, "Includes inactive users") : null);
         })),
       subscriptionOverviewView(),
+      el("section", { class: "card", "aria-label": "Subscription requests" },
+        el("h2", {}, "Subscription requests"),
+        el("p", {}, "Review customer requests. Approving creates a workspace and assigns the requested plan; share the temporary credentials securely."),
+        S.subscriptionRequestsLoading ? el("p", {}, "Loading requests...") : null,
+        S.subscriptionRequestsError ? el("p", { class: "error" }, "Requests could not be loaded: " + S.subscriptionRequestsError) : null,
+        el("button", { type: "button", onClick: function () { return loadSubscriptionRequests(1); } }, "Refresh requests"),
+        S.subscriptionRequests && !S.subscriptionRequests.items.length ? el("p", {}, "No pending requests on this page.") : null,
+        S.subscriptionRequests && S.subscriptionRequests.items.length ? table(["Company", "Contact", "Email", "Plan", "Requested (UTC)", "Actions"],
+          S.subscriptionRequests.items.map(function (request) {
+            return [request.company, request.contact_name, request.email, request.plan_name, request.created_at,
+              el("div", { class: "row" },
+                el("button", { type: "button", onClick: function () {
+                  S.selectedSubscriptionRequest = request;
+                  S.tenantRequestDraft = { name: request.company, slug: "", admin_name: request.contact_name, admin_email: request.email };
+                  S.err = ""; render();
+                  var target = document.getElementById("create-workspace");
+                  if (target && target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "start" });
+                } }, "Prepare approval"),
+                el("button", { type: "button", onClick: async function () {
+                  try {
+                    await api("PATCH", "/api/superadmin/subscription-requests/" + request.id, { status: "declined" });
+                    if (S.selectedSubscriptionRequest && S.selectedSubscriptionRequest.id === request.id) {
+                      S.selectedSubscriptionRequest = null; S.tenantRequestDraft = null;
+                    }
+                    await loadSubscriptionRequests(1); S.err = "";
+                  } catch (error) { S.err = error.message; }
+                  render();
+                } }, "Decline"))];
+          })) : null,
+        S.subscriptionRequests ? el("div", { class: "row" },
+          el("button", { type: "button", disabled: S.subscriptionRequests.page <= 1, onClick: function () { return loadSubscriptionRequests(S.subscriptionRequests.page - 1); } }, "Previous requests"),
+          el("span", {}, S.subscriptionRequests.total + " pending · Page " + S.subscriptionRequests.page + " of " + Math.max(1, S.subscriptionRequests.pages)),
+          el("button", { type: "button", disabled: S.subscriptionRequests.page >= S.subscriptionRequests.pages, onClick: function () { return loadSubscriptionRequests(S.subscriptionRequests.page + 1); } }, "Next requests")) : null),
       platformActivityView(),
       featureCatalogView(),
       el("section", { class: "card tenant-list" },

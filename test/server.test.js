@@ -42,14 +42,16 @@ async function requestAt(origin, url, method, body, cookie) {
   });
 }
 
-async function requestWithHost(origin, url, host) {
+async function requestWithHost(origin, url, host, method, body) {
   const parsed = new URL(origin);
   return new Promise(function (resolve, reject) {
+    const data = body === undefined ? null : JSON.stringify(body);
     const req = http.request({
       hostname: parsed.hostname,
       port: parsed.port,
       path: url,
-      headers: { Host: host }
+      method: method || "GET",
+      headers: Object.assign({ Host: host }, data ? { "Content-Type": "application/json", "X-Requested-With": "fetch" } : {})
     }, function (response) {
       const chunks = [];
       response.on("data", function (chunk) { chunks.push(chunk); });
@@ -58,6 +60,7 @@ async function requestWithHost(origin, url, host) {
       });
     });
     req.once("error", reject);
+    if (data) req.write(data);
     req.end();
   });
 }
@@ -2258,4 +2261,46 @@ test("keeps company profiles and product benefits tenant-scoped", async function
   assert.equal((await request("/api/company", "GET", undefined, superCookie)).status, 403);
   assert.equal((await request("/api/company", "PATCH", { logo: null }, cookie)).status, 200);
   assert.equal((await request("/api/company/logo", "GET", undefined, cookie)).status, 404);
+});
+
+test("public subscription requests require Superadmin review and provision the requested plan once", async function () {
+  const publicPlans = await requestWithHost(baseUrl, "/api/public/plans", "www.leadox.cloud");
+  assert.equal(publicPlans.status, 200);
+  const plans = JSON.parse(publicPlans.body);
+  assert.ok(plans.some(function (plan) { return plan.code === "STARTER"; }));
+  const body = { company: "Request Example", contact_name: "Customer Admin", email: "request@example.test", plan: "STARTER" };
+  assert.equal((await request("/api/subscription-requests", "POST", Object.assign({}, body, { email: "invalid" }))).status, 400);
+  assert.equal((await requestWithHost(baseUrl, "/api/subscription-requests", "www.leadox.cloud", "POST", body)).status, 201);
+  assert.equal((await request("/api/subscription-requests", "POST", body)).status, 409);
+  assert.equal((await request("/api/superadmin/subscription-requests")).status, 401);
+  async function login(email, password) {
+    return fetch(baseUrl + "/api/login", { method: "POST", headers: { "Content-Type": "application/json",
+      "X-Requested-With": "fetch", "X-Forwarded-For": "192.0.2.177" }, body: JSON.stringify({ email: email, password: password }) });
+  }
+  const adminLogin = await login("admin@example.test", "integration-test-password-2026");
+  const adminCookie = adminLogin.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/superadmin/subscription-requests", "GET", undefined, adminCookie)).status, 403);
+  const superLogin = await login("superadmin@example.test", "integration-superadmin-password-2026");
+  const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
+  const queue = await json(await request("/api/superadmin/subscription-requests?page=1", "GET", undefined, superCookie));
+  const entry = queue.items.find(function (item) { return item.email === body.email; });
+  assert.equal(entry.plan_code, "STARTER");
+  const workspace = { name: body.company, slug: "request-example", admin_name: body.contact_name,
+    admin_email: body.email, subscription_request_id: entry.id };
+  assert.equal((await request("/api/superadmin/tenants", "POST", Object.assign({}, workspace, { admin_email: "other@example.test" }), superCookie)).status, 400);
+  const approved = await request("/api/superadmin/tenants", "POST", workspace, superCookie);
+  assert.equal(approved.status, 201);
+  const tenant = await json(approved);
+  const subscriptions = await json(await request("/api/superadmin/subscriptions?page=1&page_size=100", "GET", undefined, superCookie));
+  assert.equal(subscriptions.items.find(function (item) { return item.workspace_id === tenant.tenant.id; }).plan_code, "STARTER");
+  assert.equal((await request("/api/superadmin/tenants", "POST", Object.assign({}, workspace, { slug: "request-again" }), superCookie)).status, 409);
+  const after = await json(await request("/api/superadmin/subscription-requests?page=1", "GET", undefined, superCookie));
+  assert.ok(!after.items.some(function (item) { return item.id === entry.id; }));
+  const second = Object.assign({}, body, { email: "decline@example.test" });
+  assert.equal((await request("/api/subscription-requests", "POST", second)).status, 201);
+  const nextQueue = await json(await request("/api/superadmin/subscription-requests?page=1", "GET", undefined, superCookie));
+  const declined = nextQueue.items.find(function (item) { return item.email === second.email; });
+  assert.equal((await request("/api/superadmin/subscription-requests/" + declined.id, "PATCH", { status: "declined" }, superCookie)).status, 200);
+  assert.equal((await request("/api/superadmin/subscription-requests/" + declined.id, "PATCH", { status: "declined" }, superCookie)).status, 409);
+  assert.equal((await request("/api/subscription-requests", "POST", second)).status, 201);
 });

@@ -87,6 +87,44 @@ test("invitation acceptance clears the token and shows sign-in guidance", async 
   assert.match(root.textContent, /Invitation accepted/);
 });
 
+test("Superadmin prepares and approves a subscription request", async function () {
+  const root = new Element("root");
+  let created;
+  const request = { id: 8, company: "Example Co", contact_name: "Customer", email: "customer@example.test",
+    plan_name: "Starter", created_at: "2026-01-01" };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      let payload;
+      if (url === "/api/superadmin/tenants" && options.method === "POST") {
+        created = JSON.parse(options.body); payload = { admin_email: created.admin_email, temporary_password: "temporary" };
+      } else if (url.startsWith("/api/superadmin/subscription-requests")) payload = { items: [], total: 0, page: 1, pages: 0 };
+      else if (url === "/api/superadmin/tenants" || url === "/api/superadmin/features" || url === "/api/superadmin/plans") payload = [];
+      else if (url.startsWith("/api/superadmin/activity")) payload = { items: [], page: 1, pages: 0 };
+      else if (url.startsWith("/api/superadmin/subscriptions")) payload = { summary: { trial: 0, active: 0, suspended: 0, expired: 0, upcoming_renewals: 0 } };
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return payload; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Platform Admin", role: "superadmin" };
+  context.S.subscriptionRequests = { items: [request], total: 1, page: 1, pages: 1 };
+  context.render();
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Prepare approval"; })[0].events.click();
+  assert.match(root.textContent, /Approving request from Example Co for the Starter plan/);
+  const form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Create a workspace"); })[0];
+  const inputs = findAll(form, function (node) { return node.tag === "input"; });
+  inputs[1].value = "example-co";
+  form.reset = function () {};
+  await form.events.submit({ preventDefault: function () {} });
+  assert.equal(created.subscription_request_id, 8);
+  assert.equal(created.admin_email, "customer@example.test");
+  assert.match(root.textContent, /Temporary password: temporary/);
+});
+
 test("guided prospect import refreshes the new-lead prospect picker", async function () {
   const root = new Element("root");
   const context = vm.createContext({
@@ -253,6 +291,7 @@ test("Superadmin overview refreshes workspace metrics and reports failed loads",
       const isActivity = url.startsWith("/api/superadmin/activity");
       const isCatalog = url === "/api/superadmin/features";
       const isSubscriptions = url.startsWith("/api/superadmin/subscriptions");
+      const isSubscriptionRequests = url.startsWith("/api/superadmin/subscription-requests");
       const isPlans = url === "/api/superadmin/plans";
       if (isAudit) auditRequests.push(url);
       if (isActivity) activityRequests.push(url);
@@ -271,7 +310,7 @@ test("Superadmin overview refreshes workspace metrics and reports failed loads",
       return {
         ok: !failed,
         status: failed ? 500 : 200,
-        json: async function () { return failed ? { error: "List unavailable" } : isAudit ? audit : isActivity ? activity : isCatalog || isPlans ? [] :
+        json: async function () { return failed ? { error: "List unavailable" } : isSubscriptionRequests ? { items: [], total: 0, page: 1, pages: 0 } : isAudit ? audit : isActivity ? activity : isCatalog || isPlans ? [] :
           isSubscriptions ? { summary: { trial: 0, active: 2, suspended: 0, expired: 0, upcoming_renewals: 0 } } : tenants; }
       };
     }

@@ -7,6 +7,7 @@
   <meta name="theme-color" content="#08121d">
   <title>LeadOx — A clearer path from lead to close</title>
   <link rel="stylesheet" href="/marketing/marketing.css">
+  <script src="/marketing/marketing.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -15,6 +16,7 @@
       <a class="brand" href="/" aria-label="LeadOx home"><span class="brand-mark" aria-hidden="true">L<span>.</span></span> lead<span>ox</span><i>.</i></a>
       <nav class="main-nav" aria-label="Main navigation">
         <a href="#platform">Platform</a>
+        <a href="#subscription">Subscription</a>
         <a href="#onboarding">Getting started</a>
         <a href="#teams">For teams</a>
       </nav>
@@ -30,7 +32,7 @@
           <h1>Make every<br>move <em>count.</em></h1>
           <p class="hero-intro">From the first conversation to the final handshake, LeadOx brings your pipeline, people and priorities into focus.</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="https://app.leadox.cloud/">Open your workspace <span aria-hidden="true">↗</span></a>
+            <a class="button button-primary" href="#subscription">Request a subscription <span aria-hidden="true">↗</span></a>
             <a class="button button-ghost" href="#onboarding">Explore guided setup <span aria-hidden="true">↓</span></a>
           </div>
           <div class="hero-footnote"><span class="tiny-orbit" aria-hidden="true">✳</span><span>One workspace. A clearer way forward.</span></div>
@@ -65,6 +67,29 @@
         </div>
       </div>
       <div class="hero-strip wrap"><span>BUILT FOR THE WORK BETWEEN</span><strong>First hello <i>↗</i> Next move <i>↗</i> Closed deal</strong><span>YOUR PIPELINE, IN PERSPECTIVE</span></div>
+    </section>
+
+    <section class="subscription-section section wrap" id="subscription">
+      <div class="subscription-intro">
+        <p class="eyebrow dark-eyebrow"><span class="status-dot"></span> START WITH LEADOX</p>
+        <h2>Bring your team<br><em>on board.</em></h2>
+        <p>Choose a plan to discuss and send us your details. A LeadOx administrator reviews each request and provisions your workspace after approval.</p>
+        <p class="subscription-disclaimer">No payment is collected here. Pricing and plan details will be discussed before activation.</p>
+        <div class="subscription-journey"><span><b>01</b> Request</span><span><b>02</b> Review</span><span><b>03</b> Guided setup</span></div>
+      </div>
+      <form class="subscription-form" id="subscription-form">
+        <div class="subscription-form-head"><div><span class="panel-kicker">GET STARTED / REQUEST ACCESS</span><h3>Request a subscription</h3></div><span class="setup-badge">NO PAYMENT</span></div>
+        <p>Tell us who to contact. All fields are required.</p>
+        <div class="subscription-fields">
+          <label>Company name<input name="company" autocomplete="organization" maxlength="120" required></label>
+          <label>Contact name<input name="contact_name" autocomplete="name" maxlength="100" required></label>
+          <label>Work email<input type="email" name="email" autocomplete="email" maxlength="200" required></label>
+          <label>Plan of interest<select name="plan" required disabled><option value="">Loading plans…</option></select></label>
+        </div>
+        <button class="button button-primary" type="submit" disabled>Send subscription request <span aria-hidden="true">↗</span></button>
+        <p id="subscription-status" role="status" aria-live="polite"></p>
+        <p class="subscription-privacy">Your details are used to review and respond to this request. Do not include passwords or payment details.</p>
+      </form>
     </section>
 
     <section class="platform section wrap" id="platform">
@@ -128,7 +153,7 @@
       </div>
     </section>
 
-    <section class="closing"><div class="wrap closing-inner"><div><p class="eyebrow"><span class="status-dot"></span> YOUR NEXT MOVE</p><h2>Let’s make<br><em>progress visible.</em></h2><p>Bring your team, your pipeline and your next move together.</p></div><a class="button button-primary" href="https://app.leadox.cloud/">Open LeadOx <span aria-hidden="true">↗</span></a><span class="closing-orbit" aria-hidden="true">✳</span></div></section>
+    <section class="closing"><div class="wrap closing-inner"><div><p class="eyebrow"><span class="status-dot"></span> YOUR NEXT MOVE</p><h2>Let’s make<br><em>progress visible.</em></h2><p>Bring your team, your pipeline and your next move together.</p></div><a class="button button-primary" href="#subscription">Request a subscription <span aria-hidden="true">↗</span></a><span class="closing-orbit" aria-hidden="true">✳</span></div></section>
   </main>
   <footer class="site-footer"><div class="wrap footer-inner"><a class="brand" href="/" aria-label="LeadOx home"><span class="brand-mark" aria-hidden="true">L<span>.</span></span> lead<span>ox</span><i>.</i></a><span>Clarity for every step forward.</span><a href="#onboarding">Getting started</a><a href="https://app.leadox.cloud/">Workspace sign in ↗</a><small>© LeadOx</small></div></footer>
 </body>
