@@ -30,6 +30,85 @@ function findAll(element, predicate) {
   );
 }
 
+test("onboarding displays readiness and does not allow premature completion", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const summary = { workspace_name: "Example", plan: "Professional", status: "started", progress_percent: 14, setup_score: 14,
+    steps: [{ key: "company", label: "Company profile", complete: false }] };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push([url, options.method]);
+      return { ok: true, status: 200, json: async function () { return Object.assign({}, summary, { status: "in_progress" }); } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Admin", role: "admin" };
+  context.S.view = "onboarding";
+  context.S.onboarding = summary;
+  context.render();
+  assert.match(root.textContent, /Workspace: Example/);
+  assert.match(root.textContent, /Progress: 14%/);
+  const next = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Next"; })[0];
+  await next.events.click();
+  assert.match(root.textContent, /Step 2 of 7: Company profile/);
+  assert.deepEqual(requests[0], ["/api/onboarding", "PATCH"]);
+  context.S.onboardingStep = 6;
+  context.render();
+  const finish = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Complete onboarding"; })[0];
+  assert.ok(Object.hasOwn(finish.attributes, "disabled"));
+});
+
+test("invitation acceptance clears the token and shows sign-in guidance", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, body: JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async function () { return { ok: true }; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.inviteToken = "a".repeat(64);
+  context.render();
+  const inputs = findAll(root, function (node) { return node.tag === "input"; });
+  inputs[0].value = "secure-test-password";
+  inputs[1].value = "secure-test-password";
+  await findAll(root, function (node) { return node.tag === "form"; })[0].events.submit({ preventDefault: function () {} });
+  assert.equal(requests[0].url, "/api/invitations/accept");
+  assert.equal(context.S.inviteToken, null);
+  assert.match(root.textContent, /Invitation accepted/);
+});
+
+test("guided prospect import refreshes the new-lead prospect picker", async function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url) {
+      const result = url.includes("guided-import") ? { created: 1, duplicates: 0, errors: 0 } :
+        { items: [{ id: 21, company: "Imported prospect" }], page: 1, pages: 1, total: 1 };
+      return { ok: true, status: 200, json: async function () { return result; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 3, role: "manager" };
+  context.S.view = "customers";
+  context.S.guidedImport = { file: { name: "prospects.csv" }, mapping: {}, fingerprint: "preview" };
+  await context.guidedProspectImport("commit");
+  assert.equal(context.S.customerRecords[0].company, "Imported prospect");
+  assert.equal(context.S.guidedImport.result.created, 1);
+});
+
 test("copilot uses scoped APIs and requires confirmation before changing a follow-up", async function () {
   const root = new Element("root");
   const requests = [];

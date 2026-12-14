@@ -111,6 +111,7 @@ before(async function () {
       DB_PATH: dbPath,
       NODE_ENV: "test",
       COOKIE_SECURE: "false",
+      SMTP_ENABLED: "false",
       TERRITORY_MANAGEMENT_ENABLED: "true",
       MAX_DISCOUNT: "0.15",
       ADMIN_EMAIL: "admin@example.test",
@@ -1778,6 +1779,7 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   const superLogin = await request("/api/login", "POST", {
     email: "superadmin@example.test", password: "integration-superadmin-password-2026"
   });
+
   assert.equal(superLogin.status, 200);
   const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
   const createA = await request("/api/superadmin/tenants", "POST", {
@@ -2026,4 +2028,231 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
     direct.exec("DROP TRIGGER IF EXISTS test_feature_audit_failure; DROP TRIGGER IF EXISTS test_feature_activity_failure");
     direct.close();
   }
+});
+
+test("upgrades existing users with tenant triggers and superadmin identity intact", async function () {
+  const upgradePath = path.join(tempDir, "viewer-upgrade.db");
+  const source = new Database(dbPath, { readonly: true });
+  await source.backup(upgradePath);
+  source.close();
+  const old = new Database(upgradePath);
+  old.pragma("foreign_keys = OFF");
+  const original = old.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get().sql;
+  const legacySql = original.replace(/^CREATE TABLE (?:IF NOT EXISTS )?["`]?users["`]?/i, "CREATE TABLE users_old")
+    .replace(/'sales'\s*,\s*'viewer'/, "'sales'");
+  assert.notEqual(legacySql, original);
+  const triggers = old.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL").all();
+  old.transaction(function () {
+    triggers.forEach(function (trigger) { old.exec('DROP TRIGGER "' + trigger.name.replace(/"/g, '""') + '"'); });
+    old.exec(legacySql);
+    old.exec("INSERT INTO users_old SELECT * FROM users; DROP TABLE users; ALTER TABLE users_old RENAME TO users");
+    triggers.forEach(function (trigger) { old.exec(trigger.sql); });
+  })();
+  old.close();
+  const port = await unusedPort();
+  const origin = "http://127.0.0.1:" + port;
+  const processForUpgrade = spawn(process.execPath, ["server.js"], {
+    cwd: root, stdio: "ignore",
+    env: Object.assign({}, process.env, {
+      PORT: String(port), DB_PATH: upgradePath, NODE_ENV: "test", COOKIE_SECURE: "false",
+      ADMIN_EMAIL: "admin@example.test", ADMIN_PASSWORD: "integration-test-password-2026",
+      SUPERADMIN_EMAIL: "superadmin@example.test", SUPERADMIN_PASSWORD: "integration-superadmin-password-2026"
+    })
+  });
+  try {
+    await waitReady(processForUpgrade, origin);
+    const migrated = new Database(upgradePath, { readonly: true });
+    try {
+      assert.equal(migrated.prepare("SELECT tenant_id FROM users WHERE role = 'superadmin'").get().tenant_id, null);
+      assert.deepEqual(migrated.pragma("foreign_key_check"), []);
+      assert.ok(migrated.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'tenant_leads_boundary_insert'").get());
+      assert.ok(migrated.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'platform_audit_no_update'").get());
+    } finally { migrated.close(); }
+  } finally {
+    if (processForUpgrade.exitCode === null && processForUpgrade.signalCode === null) {
+      processForUpgrade.kill();
+      await once(processForUpgrade, "exit");
+    }
+  }
+});
+
+test("keeps company profiles and product benefits tenant-scoped", async function () {
+  const request = function (url, method, body, cookie) {
+    const headers = { "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (cookie) headers.Cookie = cookie;
+    return fetch(baseUrl + url, { method: method || "GET", headers: headers,
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  };
+  const superLogin = await request("/api/login", "POST", {
+    email: "superadmin@example.test", password: "integration-superadmin-password-2026"
+  });
+  const superCookie = superLogin.headers.get("set-cookie").split(";")[0];
+  const created = await json(await request("/api/superadmin/tenants", "POST", {
+    name: "Profile Workspace", slug: "profile-workspace",
+    admin_name: "Profile Admin", admin_email: "profile-admin@example.test"
+  }, superCookie));
+  const login = await request("/api/login", "POST", {
+    email: created.admin_email, password: created.temporary_password
+  });
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  assert.equal((await request("/api/password", "POST", {
+    current: created.temporary_password, next: "profile-admin-password-2026"
+  }, cookie)).status, 200);
+  assert.equal((await json(await request("/api/onboarding", "GET", undefined, cookie))).status, "started");
+  assert.equal((await request("/api/onboarding", "PATCH", {}, cookie)).status, 200);
+  assert.equal((await request("/api/onboarding/complete", "POST", {}, cookie)).status, 409);
+  const logo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=";
+  const saved = await request("/api/company", "PATCH", {
+    name: "Profile Company", website: "https://example.test", industry: "Software",
+    country: "UAE", timezone: "Asia/Dubai", currency: "AED", logo: logo
+  }, cookie);
+  assert.equal(saved.status, 200);
+  assert.equal((await json(saved)).has_logo, true);
+  assert.equal((await json(await request("/api/me", "GET", undefined, cookie))).config.currency, "AED ");
+  const image = await request("/api/company/logo", "GET", undefined, cookie);
+  assert.equal(image.status, 200);
+  assert.match(image.headers.get("content-type"), /^image\/png/);
+  assert.equal((await request("/api/company", "PATCH", { currency: "AEDBAD" }, cookie)).status, 400);
+  assert.equal((await request("/api/company", "PATCH", { timezone: "Not/AZone" }, cookie)).status, 400);
+  assert.equal((await request("/api/company", "PATCH", { website: "http://example.test" }, cookie)).status, 400);
+  assert.equal((await request("/api/company", "PATCH", { logo: "data:image/png;base64,AAAA" }, cookie)).status, 400);
+
+  const product = await request("/api/products", "POST", {
+    code: "PROFILE-PRODUCT", name: "Profile Product", benefits: "Faster setup"
+  }, cookie);
+  assert.equal(product.status, 201);
+  const savedProduct = await json(product);
+  assert.equal(savedProduct.benefits, "Faster setup");
+  assert.equal((await json(await request("/api/products", "GET", undefined, cookie)))[0].benefits, "Faster setup");
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Products");
+  sheet.addRow(["Code", "Name", "Category", "Unit", "Price", "Benefits"]);
+  sheet.addRow(["IMPORTED-1", "Imported", "Software", "unit", 12, "Saves time"]);
+  sheet.addRow(["PROFILE-PRODUCT", "Duplicate", "", "", 10, ""]);
+  sheet.addRow(["BAD-PRICE", "Invalid", "", "", -1, ""]);
+  sheet.addRow([{ formula: "\"FORMULA\"" }, "Formula", "", "", 10, ""]);
+  const upload = await fetch(baseUrl + "/api/products/import.xlsx", {
+    method: "POST", headers: { "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201", Cookie: cookie,
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    body: Buffer.from(await workbook.xlsx.writeBuffer())
+  });
+  assert.equal(upload.status, 200);
+  const imported = await json(upload);
+  assert.equal(imported.created, 1);
+  assert.equal(imported.skipped, 3);
+  assert.equal(imported.errors.length, 3);
+  assert.equal((await json(await request("/api/products", "GET", undefined, cookie))).find(function (item) {
+    return item.code === "IMPORTED-1";
+  }).benefits, "Saves time");
+  const inviteBody = { name: "Read Only", email: "profile-viewer@example.test", role: "viewer" };
+  const firstInvite = await request("/api/invitations", "POST", inviteBody, cookie);
+  assert.equal(firstInvite.status, 201);
+  const firstToken = new URL((await json(firstInvite)).link).hash.slice("#invite=".length);
+  const secondInvite = await request("/api/invitations", "POST", inviteBody, cookie);
+  assert.equal(secondInvite.status, 201);
+  const invitation = await json(secondInvite);
+  assert.equal(invitation.email_delivery, "not_configured");
+  const token = new URL(invitation.link).hash.slice("#invite=".length);
+  assert.notEqual(firstToken, token);
+  assert.equal((await request("/api/invitations/accept", "POST", { token: firstToken, password: "viewer-password-2026" })).status, 400);
+  assert.equal((await request("/api/invitations/accept", "POST", { token: token, password: "short" })).status, 400);
+  assert.equal((await request("/api/invitations/accept", "POST", { token: token, password: "viewer-password-2026" })).status, 200);
+  assert.equal((await request("/api/invitations/accept", "POST", { token: token, password: "viewer-password-2026" })).status, 400);
+  const viewer = (await json(await request("/api/users", "GET", undefined, cookie))).find(function (user) {
+    return user.email === inviteBody.email;
+  });
+  assert.equal(viewer.role, "viewer");
+  const invitationDb = new Database(dbPath, { readonly: true });
+  try {
+    const stored = invitationDb.prepare("SELECT token_hash FROM user_invitations WHERE email = ? AND accepted_at IS NOT NULL").get(inviteBody.email);
+    assert.equal(stored.token_hash, crypto.createHash("sha256").update(token).digest("hex"));
+    assert.notEqual(stored.token_hash, token);
+  } finally { invitationDb.close(); }
+  const leadBody = { company: "Profile Prospect", lines: [{ product_id: savedProduct.id, qty: 1, unit_price: 0 }] };
+  assert.equal((await request("/api/leads", "POST", Object.assign({}, leadBody, { owner_id: viewer.id }), cookie)).status, 400);
+  assert.equal((await request("/api/leads", "POST", leadBody, cookie)).status, 201);
+  const viewerLogin = await request("/api/login", "POST", {
+    email: "profile-viewer@example.test", password: "viewer-password-2026"
+  });
+  const viewerCookie = viewerLogin.headers.get("set-cookie").split(";")[0];
+  const visible = await json(await request("/api/leads", "GET", undefined, viewerCookie));
+  assert.equal(visible.items.length, 1);
+  assert.equal(visible.items[0].company, "Profile Prospect");
+  assert.equal((await request("/api/products", "POST", { code: "NOT-ALLOWED", name: "No" }, viewerCookie)).status, 403);
+  assert.equal((await request("/api/company", "PATCH", { country: "Changed" }, viewerCookie)).status, 403);
+  assert.equal((await request("/api/superadmin/tenants", "GET", undefined, viewerCookie)).status, 403);
+  assert.equal((await request("/api/logout", "POST", {}, viewerCookie)).status, 200);
+  const managerResponse = await request("/api/users", "POST", {
+    name: "Registry Manager", email: "profile-manager@example.test", password: "manager-password-2026", role: "manager"
+  }, cookie);
+  assert.equal(managerResponse.status, 201);
+  const manager = await json(managerResponse);
+  const prospects = new ExcelJS.Workbook();
+  const prospectSheet = prospects.addWorksheet("Customers");
+  prospectSheet.addRow(["Customer ID", "Company", "Contact", "Email", "Phone", "Record Type", "Country", "Region", "City", "Postal Code", "Notes", "Active"]);
+  prospectSheet.addRow(["", "Registry Prospect", "", "", "", "Suspect", "", "", "", "", "", "Yes"]);
+  const prospectUpload = await fetch(baseUrl + "/api/customer-records/import.xlsx?manager_id=" + manager.id, {
+    method: "POST", headers: { "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201", Cookie: cookie,
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    body: Buffer.from(await prospects.xlsx.writeBuffer())
+  });
+  assert.equal(prospectUpload.status, 200);
+  assert.equal((await json(prospectUpload)).created, 1);
+  const csv = Buffer.from("Business Name,Email Address,Telephone\nRegistry Prospect,other@example.test,123\nCSV First,first@example.test,456\nCSV First,other@example.test,789\n,invalid@example.test,\nFresh Prospect,fresh@example.test,012345\n");
+  const mapping = encodeURIComponent(JSON.stringify({ company: "Business Name", email: "Email Address", phone: "Telephone" }));
+  async function guided(action, extra) {
+    return fetch(baseUrl + "/api/customer-records/guided-import?action=" + action + "&manager_id=" + manager.id, {
+      method: "POST", headers: Object.assign({ "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201", Cookie: cookie,
+        "Content-Type": "text/csv", "X-Import-Mapping": mapping }, extra || {}), body: csv
+    });
+  }
+  const columns = await guided("columns");
+  assert.equal(columns.status, 200);
+  assert.deepEqual((await json(columns)).headers, ["Business Name", "Email Address", "Telephone"]);
+  const previewResponse = await guided("preview");
+  assert.equal(previewResponse.status, 200);
+  const preview = await json(previewResponse);
+  assert.deepEqual(preview.rows.map(function (row) { return row.status; }), ["duplicate", "ready", "duplicate", "error", "ready"]);
+  assert.equal(preview.rows[4].record.phone, "012345");
+  prospectSheet.addRow(["", "CSV First", "", "first@example.test", "", "Suspect", "", "", "", "", "", "Yes"]);
+  const changedRegistry = await fetch(baseUrl + "/api/customer-records/import.xlsx?manager_id=" + manager.id, {
+    method: "POST", headers: { "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201", Cookie: cookie,
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    body: Buffer.from(await prospects.xlsx.writeBuffer())
+  });
+  assert.equal(changedRegistry.status, 200);
+  assert.equal((await guided("commit", { "X-Import-Preview": preview.fingerprint })).status, 409);
+  const refreshed = await json(await guided("preview"));
+  const committed = await guided("commit", { "X-Import-Preview": refreshed.fingerprint });
+  assert.equal(committed.status, 200);
+  assert.deepEqual(await json(committed), { created: 1, duplicates: 3, errors: 1 });
+  assert.equal((await guided("commit", { "X-Import-Preview": refreshed.fingerprint })).status, 409);
+  const excelColumns = await fetch(baseUrl + "/api/customer-records/guided-import?action=columns&manager_id=" + manager.id, {
+    method: "POST", headers: { "X-Requested-With": "fetch", "X-Forwarded-For": "203.0.113.201", Cookie: cookie,
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    body: Buffer.from(await prospects.xlsx.writeBuffer())
+  });
+  assert.equal(excelColumns.status, 200);
+  assert.ok((await json(excelColumns)).headers.includes("Company"));
+  assert.equal((await request("/api/territories", "POST", { name: "Profile Territory", country: "UAE" }, cookie)).status, 201);
+  assert.equal((await request("/api/targets/" + new Date().getUTCFullYear(), "PUT", { amount: 10000 }, cookie)).status, 200);
+  assert.equal((await request("/api/onboarding", "PATCH", { pipeline_confirmed: true }, cookie)).status, 200);
+  const completion = await request("/api/onboarding/complete", "POST", {}, cookie);
+  assert.equal(completion.status, 200);
+  const completed = await json(completion);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.progress_percent, 100);
+  assert.equal(completed.report.setup_score, 100);
+  assert.equal((await json(await request("/api/onboarding", "GET", undefined, cookie))).report.completed_at, completed.report.completed_at);
+
+  const defaultLogin = await request("/api/login", "POST", {
+    email: "admin@example.test", password: "integration-test-password-2026"
+  });
+  const defaultCookie = defaultLogin.headers.get("set-cookie").split(";")[0];
+  assert.notEqual((await json(await request("/api/company", "GET", undefined, defaultCookie))).name, "Profile Company");
+  assert.equal((await request("/api/company/logo", "GET", undefined, defaultCookie)).status, 404);
+  assert.equal((await request("/api/company", "GET", undefined, superCookie)).status, 403);
+  assert.equal((await request("/api/company", "PATCH", { logo: null }, cookie)).status, 200);
+  assert.equal((await request("/api/company/logo", "GET", undefined, cookie)).status, 404);
 });

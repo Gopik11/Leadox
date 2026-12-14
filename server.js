@@ -2,6 +2,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { Readable } = require("stream");
 const express = require("express");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
@@ -93,6 +94,14 @@ db.exec([
   "  name TEXT NOT NULL,",
   "  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),",
   "  created_at TEXT NOT NULL",
+  ");",
+  "CREATE TABLE IF NOT EXISTS tenant_onboarding (",
+  "  tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),",
+  "  status TEXT NOT NULL CHECK (status IN ('started','in_progress','completed')),",
+  "  started_at TEXT NOT NULL,",
+  "  pipeline_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (pipeline_confirmed IN (0,1)),",
+  "  completed_at TEXT,",
+  "  report_json TEXT",
   ");",
   "CREATE TABLE IF NOT EXISTS platform_audit_log (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
@@ -188,7 +197,7 @@ db.exec([
   "  name TEXT NOT NULL,",
   "  email TEXT NOT NULL UNIQUE COLLATE NOCASE,",
   "  password_hash TEXT NOT NULL,",
-  "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales')),",
+  "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales','viewer')),",
   "  active INTEGER NOT NULL DEFAULT 1,",
   "  created_at TEXT NOT NULL,",
   "  tenant_id INTEGER REFERENCES tenants(id),",
@@ -227,6 +236,21 @@ db.exec([
   "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,",
   "  expires_at INTEGER NOT NULL",
   ");",
+  "CREATE TABLE IF NOT EXISTS user_invitations (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+  "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  token_hash TEXT NOT NULL UNIQUE,",
+  "  name TEXT NOT NULL,",
+  "  email TEXT NOT NULL COLLATE NOCASE,",
+  "  role TEXT NOT NULL CHECK (role IN ('admin','manager','sales','viewer')),",
+  "  manager_id INTEGER REFERENCES users(id),",
+  "  created_by INTEGER NOT NULL REFERENCES users(id),",
+  "  created_at TEXT NOT NULL,",
+  "  expires_at TEXT NOT NULL,",
+  "  accepted_at TEXT,",
+  "  revoked_at TEXT",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_user_invitations_tenant_email ON user_invitations(tenant_id, email);",
   "CREATE TABLE IF NOT EXISTS products (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
   "  tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
@@ -496,7 +520,9 @@ const migration = db.transaction(function () {
   addColumn("annual_targets", targetColumns, "weight_source", "TEXT NOT NULL DEFAULT 'historical'");
   addColumn("annual_targets", targetColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
 
-  if (tableSql("users").indexOf("'superadmin'") < 0) {
+  if (tableSql("users").indexOf("'viewer'") < 0) {
+    const triggers = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL").all();
+    triggers.forEach(function (trigger) { db.exec('DROP TRIGGER "' + trigger.name.replace(/"/g, '""') + '"'); });
     db.exec("DROP TABLE IF EXISTS users_new");
     db.exec([
       "CREATE TABLE users_new (",
@@ -504,7 +530,7 @@ const migration = db.transaction(function () {
       "  name TEXT NOT NULL,",
       "  email TEXT NOT NULL UNIQUE COLLATE NOCASE,",
       "  password_hash TEXT NOT NULL,",
-      "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales')),",
+      "  role TEXT NOT NULL CHECK (role IN ('superadmin','admin','manager','sales','viewer')),",
       "  active INTEGER NOT NULL DEFAULT 1,",
       "  created_at TEXT NOT NULL,",
       "  tenant_id INTEGER REFERENCES tenants(id),",
@@ -516,10 +542,11 @@ const migration = db.transaction(function () {
       "  CHECK ((role = 'superadmin' AND tenant_id IS NULL) OR (role <> 'superadmin' AND tenant_id IS NOT NULL))",
       ");",
       "INSERT INTO users_new (id, name, email, password_hash, role, active, created_at, tenant_id, must_change_password, manager_id, territory_id, target_weight, team_target_weight) ",
-      "SELECT id, name, email, password_hash, role, active, created_at, COALESCE(tenant_id, 1), COALESCE(must_change_password, 0), manager_id, territory_id, target_weight, team_target_weight FROM users;",
+      "SELECT id, name, email, password_hash, role, active, created_at, CASE WHEN role = 'superadmin' THEN NULL ELSE COALESCE(tenant_id, 1) END, COALESCE(must_change_password, 0), manager_id, territory_id, target_weight, team_target_weight FROM users;",
       "DROP TABLE users;",
       "ALTER TABLE users_new RENAME TO users;"
     ].join("\n"));
+    triggers.forEach(function (trigger) { db.exec(trigger.sql); });
   }
 
   if (!hasUniqueIndex("territories", ["tenant_id", "name"])) {
@@ -569,6 +596,16 @@ const migration = db.transaction(function () {
       "ALTER TABLE annual_targets_new RENAME TO annual_targets;"
     ].join("\n"));
   }
+  const tenantColumns = tableColumns("tenants");
+  addColumn("tenants", tenantColumns, "website", "TEXT NOT NULL DEFAULT ''");
+  addColumn("tenants", tenantColumns, "industry", "TEXT NOT NULL DEFAULT ''");
+  addColumn("tenants", tenantColumns, "country", "TEXT NOT NULL DEFAULT ''");
+  addColumn("tenants", tenantColumns, "timezone", "TEXT NOT NULL DEFAULT 'UTC'");
+  addColumn("tenants", tenantColumns, "currency", "TEXT NOT NULL DEFAULT ''");
+  addColumn("tenants", tenantColumns, "logo", "BLOB");
+  addColumn("tenants", tenantColumns, "logo_type", "TEXT");
+  productColumns = tableColumns("products");
+  addColumn("products", productColumns, "benefits", "TEXT NOT NULL DEFAULT ''");
 });
 migration();
 db.pragma("foreign_keys = ON");
@@ -909,6 +946,10 @@ function auth(req, res, next) {
   if (user.must_change_password && !permittedWhileRestricted) {
     return res.status(403).json({ error: "Change your temporary password before continuing" });
   }
+  if (user.role === "viewer" && req.method !== "GET" && req.method !== "HEAD" &&
+      req.path !== "/api/logout" && req.path !== "/api/password") {
+    return res.status(403).json({ error: "This account has read-only access" });
+  }
   req.user = user;
   req.tokenHash = sha(token);
   if (user.role !== "superadmin") {
@@ -922,7 +963,7 @@ function adminOnly(req, res, next) {
   next();
 }
 function managerOrAdmin(req, res, next) {
-  if (!req.user.tenant_id || (req.user.role !== "admin" && req.user.role !== "manager")) return res.status(403).json({ error: "Managers or admins only" });
+  if (!req.user.tenant_id || (req.user.role !== "admin" && req.user.role !== "manager" && !(req.user.role === "viewer" && req.method === "GET"))) return res.status(403).json({ error: "Managers or admins only" });
   next();
 }
 function superadminOnly(req, res, next) {
@@ -937,10 +978,11 @@ function publicUser(u) {
   };
 }
 function sessionInfo(u) {
+  const tenant = u.tenant_id ? db.prepare("SELECT currency FROM tenants WHERE id = ?").get(u.tenant_id) : null;
   return {
     user: publicUser(u),
     config: {
-      currency: CURRENCY,
+      currency: tenant && tenant.currency ? tenant.currency + " " : CURRENCY,
       max_discount: MAX_DISCOUNT,
       territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
       features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING"), AI_COPILOT: featureEnabled(u.tenant_id, "AI_COPILOT") }
@@ -961,6 +1003,13 @@ const customerImportLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many customer-list imports. Try again in 15 minutes." }
+});
+const invitationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many invitations. Try again in 15 minutes." }
 });
 
 app.get("/api/health", function (req, res) { res.json({ ok: true }); });
@@ -1319,6 +1368,7 @@ app.post("/api/superadmin/tenants", auth, superadminOnly, h(function (req, res) 
     publishPlatformActivity("WORKSPACE_CREATED", req.user, tenant, timestamp);
     publishPlatformActivity("TENANT_ADMIN_CREATED", req.user, tenant, timestamp);
     createSubscription(tenant, req.user, timestamp);
+    db.prepare("INSERT INTO tenant_onboarding (tenant_id, status, started_at) VALUES (?, 'started', ?)").run(tenantId, timestamp);
     return tenant;
   })();
   res.status(201).json({ tenant: created, admin_email: adminEmail, temporary_password: temporaryPassword });
@@ -1354,6 +1404,142 @@ app.post("/api/password", auth, h(function (req, res) {
   db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").run(bcrypt.hashSync(next, 12), req.user.id);
   db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?").run(req.user.id, req.tokenHash);
   res.json({ ok: true });
+}));
+
+// ---------- Workspace profile ----------
+app.get("/api/company", auth, adminOnly, h(function (req, res) {
+  const company = db.prepare("SELECT name, website, industry, country, timezone, currency, logo_type FROM tenants WHERE id = ?")
+    .get(req.user.tenant_id);
+  res.json({ name: company.name, website: company.website, industry: company.industry, country: company.country,
+    timezone: company.timezone, currency: company.currency, has_logo: Boolean(company.logo_type) });
+}));
+
+app.get("/api/company/logo", auth, h(function (req, res) {
+  const company = db.prepare("SELECT logo, logo_type FROM tenants WHERE id = ?").get(req.user.tenant_id);
+  if (!company || !company.logo || !company.logo_type) throw new HttpError(404, "Company logo not found");
+  res.type(company.logo_type).send(company.logo);
+}));
+
+app.patch("/api/company", auth, adminOnly, h(function (req, res) {
+  const body = bodyObject(req);
+  const current = db.prepare("SELECT name, website, industry, country, timezone, currency, logo, logo_type FROM tenants WHERE id = ?")
+    .get(req.user.tenant_id);
+  const allowed = ["name", "website", "industry", "country", "timezone", "currency", "logo"];
+  if (!Object.keys(body).length || Object.keys(body).some(function (key) { return !allowed.includes(key); })) {
+    throw new HttpError(400, "Provide valid company profile fields");
+  }
+  const name = body.name === undefined ? current.name : str(body.name, 120);
+  const website = body.website === undefined ? current.website : str(body.website, 300);
+  const industry = body.industry === undefined ? current.industry : str(body.industry, 200);
+  const country = body.country === undefined ? current.country : str(body.country, 100);
+  const timezone = body.timezone === undefined ? current.timezone : str(body.timezone, 100);
+  const currency = body.currency === undefined ? current.currency : str(body.currency, 100).toUpperCase();
+  if (!name) throw new HttpError(400, "Company name is required");
+  if (website) {
+    let url;
+    try { url = new URL(website); } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      throw new HttpError(400, "Website must be a valid HTTPS URL");
+    }
+    if (url.protocol !== "https:" || url.username || url.password) throw new HttpError(400, "Website must be a valid HTTPS URL");
+  }
+  try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    throw new HttpError(400, "Select a valid IANA timezone");
+  }
+  if (currency && (!/^[A-Z]{3}$/.test(currency) || !Intl.supportedValuesOf("currency").includes(currency))) {
+    throw new HttpError(400, "Select a valid ISO currency code");
+  }
+  let logo = current.logo;
+  let logoType = current.logo_type;
+  if (body.logo === null) { logo = null; logoType = null; }
+  else if (body.logo !== undefined) {
+    if (typeof body.logo !== "string" || body.logo.length > 140000) throw new HttpError(400, "Logo must be a PNG or JPEG under 100 KB");
+    const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/.exec(body.logo);
+    if (!match) throw new HttpError(400, "Logo must be a PNG or JPEG under 100 KB");
+    logo = Buffer.from(match[2], "base64");
+    const png = logo.length >= 45 && logo.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) &&
+      logo.toString("ascii", 12, 16) === "IHDR" && logo.toString("ascii", logo.length - 8, logo.length - 4) === "IEND";
+    const jpeg = logo.length >= 4 && logo.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex")) &&
+      logo.subarray(logo.length - 2).equals(Buffer.from("ffd9", "hex"));
+    if (logo.length > 100 * 1024 || logo.toString("base64") !== match[2] || (match[1] === "image/png" ? !png : !jpeg)) {
+      throw new HttpError(400, "Logo must be a PNG or JPEG under 100 KB");
+    }
+    logoType = match[1];
+  }
+  db.prepare("UPDATE tenants SET name = ?, website = ?, industry = ?, country = ?, timezone = ?, currency = ?, logo = ?, logo_type = ? WHERE id = ?")
+    .run(name, website, industry, country, timezone, currency, logo, logoType, req.user.tenant_id);
+  res.json({ name: name, website: website, industry: industry, country: country, timezone: timezone,
+    currency: currency, has_logo: Boolean(logoType) });
+}));
+
+function onboardingSummary(tenantId) {
+  const tenant = db.prepare("SELECT name, industry, country, timezone, currency FROM tenants WHERE id = ?").get(tenantId);
+  const onboarding = db.prepare("SELECT * FROM tenant_onboarding WHERE tenant_id = ?").get(tenantId);
+  const subscription = db.prepare("SELECT p.name FROM subscriptions s JOIN plans p ON p.id = s.plan_id WHERE s.workspace_id = ?").get(tenantId);
+  const products = db.prepare("SELECT COUNT(*) AS count FROM products WHERE tenant_id = ? AND active = 1").get(tenantId).count;
+  const team = db.prepare("SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND active = 1").get(tenantId).count;
+  const invitations = db.prepare("SELECT COUNT(*) AS count FROM user_invitations WHERE tenant_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+    .get(tenantId, now()).count;
+  const prospects = db.prepare("SELECT COUNT(*) AS count FROM customer_records WHERE tenant_id = ? AND record_type = 'Suspect' AND active = 1").get(tenantId).count;
+  const territories = db.prepare("SELECT COUNT(*) AS count FROM territories WHERE tenant_id = ? AND active = 1").get(tenantId).count;
+  const year = Number(now().slice(0, 4));
+  const target = Boolean(db.prepare("SELECT 1 FROM annual_targets WHERE tenant_id = ? AND year = ?").get(tenantId, year));
+  const steps = [
+    { key: "company", label: "Company profile", complete: Boolean(tenant.name && tenant.industry && tenant.country && tenant.timezone && tenant.currency) },
+    { key: "products", label: "Active product", complete: products > 0 },
+    { key: "team", label: "Team member or pending invitation", complete: team > 1 || invitations > 0 },
+    { key: "prospects", label: "Imported prospect", complete: prospects > 0 },
+    { key: "pipeline", label: "Confirm default pipeline", complete: Boolean(onboarding && onboarding.pipeline_confirmed) },
+    { key: "territories", label: "Active territory", complete: territories > 0, required: TERRITORY_MANAGEMENT_ENABLED },
+    { key: "target", label: "Annual target for " + year, complete: target }
+  ];
+  const required = steps.filter(function (step) { return step.required !== false; });
+  const percent = Math.round(required.filter(function (step) { return step.complete; }).length / required.length * 100);
+  return { workspace_name: tenant.name, plan: subscription ? subscription.name : null,
+    status: onboarding ? onboarding.status : "not_started", started_at: onboarding ? onboarding.started_at : null,
+    completed_at: onboarding ? onboarding.completed_at : null, steps: steps, progress_percent: percent, setup_score: percent,
+    report: onboarding && onboarding.report_json ? JSON.parse(onboarding.report_json) : null };
+}
+
+app.get("/api/onboarding", auth, adminOnly, h(function (req, res) {
+  res.json(onboardingSummary(req.user.tenant_id));
+}));
+
+app.post("/api/onboarding/start", auth, adminOnly, h(function (req, res) {
+  db.prepare("INSERT OR IGNORE INTO tenant_onboarding (tenant_id, status, started_at) VALUES (?, 'started', ?)")
+    .run(req.user.tenant_id, now());
+  res.json(onboardingSummary(req.user.tenant_id));
+}));
+
+app.patch("/api/onboarding", auth, adminOnly, h(function (req, res) {
+  const body = bodyObject(req);
+  if (Object.keys(body).some(function (key) { return key !== "pipeline_confirmed"; }) ||
+      (body.pipeline_confirmed !== undefined && body.pipeline_confirmed !== true)) {
+    throw new HttpError(400, "Invalid onboarding update");
+  }
+  const current = db.prepare("SELECT status FROM tenant_onboarding WHERE tenant_id = ?").get(req.user.tenant_id);
+  if (!current) throw new HttpError(409, "Start onboarding first");
+  if (current.status === "completed") throw new HttpError(409, "Onboarding is already completed");
+  db.prepare("UPDATE tenant_onboarding SET status = 'in_progress', pipeline_confirmed = CASE WHEN ? THEN 1 ELSE pipeline_confirmed END WHERE tenant_id = ?")
+    .run(body.pipeline_confirmed === true ? 1 : 0, req.user.tenant_id);
+  res.json(onboardingSummary(req.user.tenant_id));
+}));
+
+app.post("/api/onboarding/complete", auth, adminOnly, h(function (req, res) {
+  const summary = db.transaction(function () {
+    const current = onboardingSummary(req.user.tenant_id);
+    if (current.status === "not_started") throw new HttpError(409, "Start onboarding first");
+    if (current.status === "completed") return current;
+    if (current.progress_percent !== 100) throw new HttpError(409, "Complete all required readiness items first", { steps: current.steps });
+    const completedAt = now();
+    const report = { workspace_name: current.workspace_name, plan: current.plan, started_at: current.started_at,
+      completed_at: completedAt, setup_score: current.setup_score, steps: current.steps };
+    db.prepare("UPDATE tenant_onboarding SET status = 'completed', completed_at = ?, report_json = ? WHERE tenant_id = ?")
+      .run(completedAt, JSON.stringify(report), req.user.tenant_id);
+    return onboardingSummary(req.user.tenant_id);
+  })();
+  res.json(summary);
 }));
 
 // ---------- Users and teams ----------
@@ -1395,7 +1581,7 @@ app.post("/api/users", auth, adminOnly, h(function (req, res) {
   const password = String(b.password || "");
   if (!name) throw new HttpError(400, "Name is required");
   if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw new HttpError(400, "Enter a valid email");
-  if (role !== "admin" && role !== "manager" && role !== "sales") throw new HttpError(400, "Role must be admin, manager, or sales");
+  if (!["admin", "manager", "sales", "viewer"].includes(role)) throw new HttpError(400, "Role must be admin, manager, sales, or viewer");
   if (password.length < 10) throw new HttpError(400, "Password needs at least 10 characters");
   const managerId = managerIdFor(role, b.manager_id, undefined, req.user.tenant_id);
   const territoryId = territoryIdFor(role, b.territory_id, undefined, req.user.tenant_id);
@@ -1418,6 +1604,73 @@ app.post("/api/users", auth, adminOnly, h(function (req, res) {
   ).get(info.lastInsertRowid, req.user.tenant_id));
 }));
 
+app.post("/api/invitations", auth, adminOnly, invitationLimiter, async function (req, res, next) {
+  try {
+    const body = bodyObject(req);
+    const name = str(body.name, 100);
+    const email = str(body.email, 200).toLowerCase();
+    const role = body.role;
+    if (!name || !/^[^@\s]+@[^@\s]+$/.test(email)) throw new HttpError(400, "A name and valid email are required");
+    if (!["admin", "manager", "sales", "viewer"].includes(role)) throw new HttpError(400, "Select a valid role");
+    const managerId = managerIdFor(role, body.manager_id, undefined, req.user.tenant_id);
+    const token = crypto.randomBytes(32).toString("hex");
+    const createdAt = now();
+    const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+    db.transaction(function () {
+      if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(email)) throw new HttpError(409, "That email is already in use");
+      db.prepare("UPDATE user_invitations SET revoked_at = ? WHERE tenant_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL")
+        .run(createdAt, req.user.tenant_id, email);
+      db.prepare("INSERT INTO user_invitations (tenant_id, token_hash, name, email, role, manager_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(req.user.tenant_id, sha(token), name, email, role, managerId, req.user.id, createdAt, expiresAt);
+    })();
+    const origin = process.env.NODE_ENV === "production" || COOKIE_SECURE ? "https://app.leadox.cloud" : "http://127.0.0.1:" + PORT;
+    const link = origin + "/#invite=" + token;
+    let delivery = "not_configured";
+    if (smtpTransport) {
+      try {
+        const result = await smtpTransport.sendMail({
+          from: smtpFrom, to: email, subject: "Your LeadOx invitation",
+          text: "You have been invited to a LeadOx workspace. Open this one-time link within 48 hours:\n\n" + link
+        });
+        delivery = result.accepted && result.accepted.length ? "sent" : "failed";
+      } catch (error) {
+        console.error("[invitations] Email delivery failed");
+        delivery = "failed";
+      }
+    }
+    res.status(201).json({ link: link, expires_at: expiresAt, email_delivery: delivery });
+  } catch (error) { next(error); }
+});
+
+app.post("/api/invitations/accept", loginLimiter, h(function (req, res) {
+  const body = bodyObject(req);
+  if (typeof body.token !== "string" || !/^[a-f0-9]{64}$/.test(body.token)) throw new HttpError(400, "Invalid or expired invitation");
+  if (typeof body.password !== "string" || body.password.length < 10 || body.password.length > 200) {
+    throw new HttpError(400, "Password must contain 10 to 200 characters");
+  }
+  const tokenHash = sha(body.token);
+  const invitation = db.prepare("SELECT * FROM user_invitations WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+    .get(tokenHash, now());
+  if (!invitation) throw new HttpError(400, "Invalid or expired invitation");
+  const passwordHash = bcrypt.hashSync(body.password, 12);
+  db.transaction(function () {
+    const active = db.prepare("SELECT id, slug FROM tenants WHERE id = ? AND status = 'active'").get(invitation.tenant_id);
+    if (!active) throw new HttpError(403, "This workspace is suspended or unavailable");
+    if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(invitation.email)) throw new HttpError(409, "That email is already in use");
+    const managerId = managerIdFor(invitation.role, invitation.manager_id, undefined, invitation.tenant_id);
+    const timestamp = now();
+    const result = db.prepare("UPDATE user_invitations SET accepted_at = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+      .run(timestamp, invitation.id, timestamp);
+    if (result.changes !== 1) throw new HttpError(400, "Invalid or expired invitation");
+    const user = db.prepare("INSERT INTO users (name, email, password_hash, role, active, created_at, tenant_id, manager_id) VALUES (?, ?, ?, ?, 1, ?, ?, ?)")
+      .run(invitation.name, invitation.email, passwordHash, invitation.role, timestamp, invitation.tenant_id, managerId);
+    if (invitation.role === "admin") {
+      publishPlatformActivity("TENANT_ADMIN_CREATED", { id: Number(user.lastInsertRowid), role: "admin", tenant_id: invitation.tenant_id }, active, timestamp);
+    }
+  })();
+  res.json({ ok: true });
+}));
+
 app.patch("/api/users/:id", auth, adminOnly, h(function (req, res) {
   const id = idParam(req);
   const cur = db.prepare("SELECT * FROM users WHERE id = ? AND tenant_id = ? AND role <> 'superadmin'").get(id, req.user.tenant_id);
@@ -1426,7 +1679,7 @@ app.patch("/api/users/:id", auth, adminOnly, h(function (req, res) {
   const name = b.name !== undefined ? str(b.name, 100) : cur.name;
   const email = b.email !== undefined ? str(b.email, 200).toLowerCase() : cur.email;
   const role = b.role !== undefined ? b.role : cur.role;
-  if (role !== "admin" && role !== "manager" && role !== "sales") throw new HttpError(400, "Role must be admin, manager, or sales");
+  if (!["admin", "manager", "sales", "viewer"].includes(role)) throw new HttpError(400, "Role must be admin, manager, sales, or viewer");
   if (b.active !== undefined && typeof b.active !== "boolean") throw new HttpError(400, "Active must be true or false");
   const active = b.active !== undefined ? (b.active ? 1 : 0) : cur.active;
   if (!name) throw new HttpError(400, "Name is required");
@@ -1439,6 +1692,10 @@ app.patch("/api/users/:id", auth, adminOnly, h(function (req, res) {
   if (cur.role === "manager" && (role !== "manager" || !active)) {
     const reports = db.prepare("SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND manager_id = ?").get(req.user.tenant_id, id).count;
     if (reports) throw new HttpError(400, "Reassign this manager's users before changing their role or status");
+  }
+  if (role === "viewer" && cur.role !== "viewer" &&
+      db.prepare("SELECT 1 FROM leads WHERE tenant_id = ? AND owner_id = ? LIMIT 1").get(req.user.tenant_id, id)) {
+    throw new HttpError(400, "Reassign this user's leads before changing them to read-only");
   }
   const managerId = managerIdFor(role, b.manager_id, cur.manager_id, req.user.tenant_id);
   const territoryId = territoryIdFor(role, b.territory_id, cur.territory_id, req.user.tenant_id);
@@ -1465,7 +1722,7 @@ app.get("/api/customer-records", auth, h(function (req, res) {
   const conditions = [];
   const params = [req.user.tenant_id];
   conditions.push("c.tenant_id = ?");
-  if (req.user.role === "admin") {
+  if (req.user.role === "admin" || req.user.role === "viewer") {
     if (req.query.manager_id !== undefined) {
       conditions.push("c.manager_id = ?");
       params.push(customerManagerIdFor(req.user, req.query.manager_id, true));
@@ -1634,6 +1891,157 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
     } catch (error) { next(error); }
   });
 
+const PROSPECT_IMPORT_FIELDS = ["company", "contact", "email", "phone", "industry", "website", "country", "region", "city", "postal_code", "notes"];
+
+async function prospectImportSheet(buffer, contentType) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) throw new HttpError(400, "Upload an Excel or CSV file");
+  const workbook = new ExcelJS.Workbook();
+  let sheet;
+  if (contentType === XLSX_MIME) {
+    validateXlsxArchive(buffer);
+    try { await workbook.xlsx.load(buffer); } catch (error) { throw new HttpError(400, "The uploaded workbook could not be read"); }
+    sheet = workbook.getWorksheet("Customers") || workbook.worksheets[0];
+  } else if (contentType === "text/csv") {
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+    catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      throw new HttpError(400, "CSV must use UTF-8 encoding");
+    }
+    if ((text.match(/\n/g) || []).length > 5001) throw new HttpError(400, "CSV cannot exceed 5,000 data rows");
+    try { sheet = await workbook.csv.read(Readable.from([text]), { map: function (value) { return value; } }); }
+    catch (error) { throw new HttpError(400, "The uploaded CSV could not be read"); }
+  } else throw new HttpError(400, "Upload an Excel or CSV file");
+  if (!sheet || sheet.rowCount < 1) throw new HttpError(400, "The file must contain column headers");
+  if (sheet.rowCount > 5001 || sheet.columnCount > 100) throw new HttpError(400, "File exceeds the 5,000-row or 100-column limit");
+  const headers = [];
+  const names = new Set();
+  const header = sheet.getRow(1);
+  for (let column = 1; column <= sheet.columnCount; column++) {
+    let name;
+    try { name = customerImportCell(header, column, 1).replace(/^\uFEFF/, ""); }
+    catch (error) {
+      if (!/^Row 1: cells must contain plain text or numbers/.test(error.message)) throw error;
+      throw new HttpError(400, error.message);
+    }
+    if (!name) continue;
+    if (name.length > 100 || names.has(name.toLocaleLowerCase("en-US"))) throw new HttpError(400, "Column headers must be unique and at most 100 characters");
+    names.add(name.toLocaleLowerCase("en-US"));
+    headers.push({ name: name, column: column });
+  }
+  if (!headers.length) throw new HttpError(400, "The file must contain column headers");
+  return { sheet: sheet, headers: headers };
+}
+
+function prospectImportMapping(raw, headers) {
+  let mapping;
+  try { mapping = JSON.parse(decodeURIComponent(raw || "")); } catch (error) {
+    if (!(error instanceof SyntaxError) && !(error instanceof URIError)) throw error;
+    throw new HttpError(400, "Provide valid field mapping");
+  }
+  if (!mapping || typeof mapping !== "object" || Array.isArray(mapping) ||
+      Object.keys(mapping).some(function (key) { return !PROSPECT_IMPORT_FIELDS.includes(key); })) {
+    throw new HttpError(400, "Provide valid field mapping");
+  }
+  const columns = {};
+  const used = new Set();
+  PROSPECT_IMPORT_FIELDS.forEach(function (field) {
+    const name = mapping[field];
+    if (name === undefined || name === "") return;
+    if (typeof name !== "string") throw new HttpError(400, "Invalid mapped column");
+    const header = headers.find(function (item) { return item.name === name; });
+    if (!header || used.has(header.column)) throw new HttpError(400, "Mapped columns must exist and be unique");
+    columns[field] = header.column;
+    used.add(header.column);
+  });
+  if (!columns.company) throw new HttpError(400, "Map the company column");
+  return columns;
+}
+
+function analyzeProspectImport(parsed, columns, tenantId, managerId) {
+  const rows = [];
+  const seenCompanies = new Set(), seenEmails = new Set(), seenPhones = new Set();
+  const findMatch = db.prepare("SELECT id FROM customer_records WHERE tenant_id = ? AND manager_id = ? AND active = 1 AND " +
+    "(company = ? COLLATE NOCASE OR (? <> '' AND email = ? COLLATE NOCASE) OR (? <> '' AND phone_digits(phone) = ?)) LIMIT 1");
+  for (let rowNumber = 2; rowNumber <= parsed.sheet.rowCount; rowNumber++) {
+    const row = parsed.sheet.getRow(rowNumber);
+    const values = {};
+    try {
+      PROSPECT_IMPORT_FIELDS.forEach(function (field) {
+        values[field] = columns[field] ? customerImportCell(row, columns[field], rowNumber) : "";
+      });
+      if (Object.values(values).every(function (value) { return value === ""; })) continue;
+      const record = customerFieldsFromRow(Object.assign({}, values, { record_type: "Suspect", active: "Yes" }));
+      record.industry = str(values.industry, 200);
+      record.website = str(values.website, 300);
+      const company = record.company.toLocaleLowerCase("en-US");
+      const email = record.email.toLocaleLowerCase("en-US");
+      const phone = record.phone.replace(/\D/g, "");
+      if (seenCompanies.has(company) || (email && seenEmails.has(email)) || (phone && seenPhones.has(phone))) {
+        rows.push({ row: rowNumber, record: record, status: "duplicate", reason: "Duplicate in file" });
+        continue;
+      }
+      seenCompanies.add(company);
+      if (email) seenEmails.add(email);
+      if (phone) seenPhones.add(phone);
+      const existing = existingCustomerRecord(tenantId, managerId, record) ||
+        findMatch.get(tenantId, managerId, record.company, email, email, phone, phone);
+      rows.push({ row: rowNumber, record: record, status: existing ? "duplicate" : "ready",
+        reason: existing ? "Matches the selected manager's registry" : "", existing_id: existing ? existing.id : null });
+    } catch (error) {
+      const expected = error instanceof HttpError || /^Row \d+: cells must contain plain text or numbers/.test(error.message) ||
+        ["Company is required", "Email is invalid", "This row matches multiple existing records; download the list and use a Customer ID."].includes(error.message);
+      if (!expected) throw error;
+      rows.push({ row: rowNumber, record: { company: values.company || "" }, status: "error", reason: error.message });
+    }
+  }
+  return rows;
+}
+
+app.post("/api/customer-records/guided-import", auth, managerOrAdmin, customerImportLimiter,
+  express.raw({ type: [XLSX_MIME, "text/csv"], limit: "5mb" }), async function (req, res, next) {
+    try {
+      const managerId = customerManagerIdFor(req.user, req.query.manager_id, true);
+      const action = req.query.action;
+      if (!["columns", "preview", "commit"].includes(action)) throw new HttpError(400, "Select a valid import action");
+      const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const parsed = await prospectImportSheet(req.body, contentType);
+      if (action === "columns") return res.json({ headers: parsed.headers.map(function (item) { return item.name; }), fields: PROSPECT_IMPORT_FIELDS });
+      const columns = prospectImportMapping(req.headers["x-import-mapping"], parsed.headers);
+      const analyze = function () {
+        const rows = analyzeProspectImport(parsed, columns, req.user.tenant_id, managerId);
+        const fingerprint = sha(JSON.stringify({ tenant_id: req.user.tenant_id, manager_id: managerId, rows: rows }));
+        return { rows: rows, fingerprint: fingerprint };
+      };
+      if (action === "preview") {
+        const preview = analyze();
+        return res.json({ rows: preview.rows, fingerprint: preview.fingerprint });
+      }
+      const expected = req.headers["x-import-preview"];
+      if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) throw new HttpError(400, "Preview the import before committing");
+      const result = db.transaction(function () {
+        const preview = analyze();
+        if (preview.fingerprint !== expected) throw new HttpError(409, "The file or registry changed. Preview the import again.");
+        const insert = db.prepare(
+          "INSERT INTO customer_records (tenant_id, manager_id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active, industry, website, created_at, updated_at, updated_by) " +
+          "VALUES (?, ?, ?, ?, ?, ?, 'Suspect', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)"
+        );
+        const timestamp = now();
+        let created = 0;
+        preview.rows.forEach(function (item) {
+          if (item.status !== "ready") return;
+          const record = item.record;
+          insert.run(req.user.tenant_id, managerId, record.company, record.contact, record.email, record.phone, record.country,
+            record.region, record.city, record.postal_code, record.notes, record.industry, record.website, timestamp, timestamp, req.user.id);
+          created++;
+        });
+        return { created: created, duplicates: preview.rows.filter(function (row) { return row.status === "duplicate"; }).length,
+          errors: preview.rows.filter(function (row) { return row.status === "error"; }).length };
+      })();
+      res.json(result);
+    } catch (error) { next(error); }
+  });
+
 app.get("/api/customer-records/:id/history", auth, h(function (req, res) {
   const record = db.prepare("SELECT * FROM customer_records WHERE id = ? AND tenant_id = ?").get(idParam(req), req.user.tenant_id);
   if (!record || !customerRecordVisible(record, req.user)) throw new HttpError(404, "Customer record not found");
@@ -1655,8 +2063,73 @@ app.get("/api/customer-records/:id", auth, h(function (req, res) {
 
 // ---------- Product master ----------
 app.get("/api/products", auth, h(function (req, res) {
-  res.json(db.prepare("SELECT id, code, name, category, unit, price, active FROM products WHERE tenant_id = ? ORDER BY active DESC, name").all(req.user.tenant_id));
+  res.json(db.prepare("SELECT id, code, name, category, unit, price, active, benefits FROM products WHERE tenant_id = ? ORDER BY active DESC, name").all(req.user.tenant_id));
 }));
+
+app.get("/api/products/template.xlsx", auth, adminOnly, async function (req, res, next) {
+  try {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Products");
+    sheet.columns = ["Code", "Name", "Category", "Unit", "Price", "Benefits"].map(function (name) {
+      return { header: name, key: name, width: name === "Benefits" ? 50 : 25 };
+    });
+    const data = await workbook.xlsx.writeBuffer();
+    res.type(XLSX_MIME).set("Content-Disposition", 'attachment; filename="product-template.xlsx"').send(Buffer.from(data));
+  } catch (error) { next(error); }
+});
+
+app.post("/api/products/import.xlsx", auth, adminOnly, customerImportLimiter,
+  express.raw({ type: XLSX_MIME, limit: "5mb" }), async function (req, res, next) {
+    try {
+      if (!Buffer.isBuffer(req.body) || req.body.length < 4) throw new HttpError(400, "Upload an .xlsx workbook");
+      validateXlsxArchive(req.body);
+      const workbook = new ExcelJS.Workbook();
+      try { await workbook.xlsx.load(req.body); } catch (error) { throw new HttpError(400, "The uploaded workbook could not be read"); }
+      const sheet = workbook.getWorksheet("Products");
+      if (!sheet) throw new HttpError(400, "The workbook must contain a Products worksheet");
+      if (sheet.rowCount > 5001) throw new HttpError(400, "The Products worksheet cannot exceed 5,000 data rows");
+      const headers = new Map();
+      sheet.getRow(1).eachCell({ includeEmpty: false }, function (cell, column) {
+        const name = customerImportCell(sheet.getRow(1), column, 1).toLowerCase();
+        if (headers.has(name)) throw new HttpError(400, "The Products worksheet contains duplicate column headers");
+        headers.set(name, column);
+      });
+      if (!headers.has("code") || !headers.has("name")) throw new HttpError(400, "Code and Name columns are required");
+      const result = { created: 0, skipped: 0, errors: [] };
+      const seen = new Set();
+      const insert = db.prepare("INSERT INTO products (tenant_id, code, name, category, unit, price, active, benefits) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      const existingCode = db.prepare("SELECT 1 FROM products WHERE tenant_id = ? AND code = ? COLLATE NOCASE");
+      db.transaction(function () {
+        for (let rowNumber = 2; rowNumber <= sheet.rowCount; rowNumber++) {
+          const row = sheet.getRow(rowNumber);
+          const values = {};
+          try {
+            ["code", "name", "category", "unit", "price", "benefits"].forEach(function (name) {
+              const column = headers.get(name);
+              values[name] = column ? customerImportCell(row, column, rowNumber) : "";
+            });
+            if (Object.values(values).every(function (value) { return value === ""; })) continue;
+            const product = readProduct({
+              code: values.code, name: values.name, category: values.category, unit: values.unit,
+              price: values.price === "" ? 0 : values.price, benefits: values.benefits
+            }, { code: "", name: "", category: "", unit: "unit", price: 0, active: 1, benefits: "" });
+            const key = product.code.toLocaleLowerCase("en-US");
+            if (seen.has(key) || existingCode.get(req.user.tenant_id, product.code)) {
+              throw new HttpError(409, "Product code already exists");
+            }
+            seen.add(key);
+            insert.run(req.user.tenant_id, product.code, product.name, product.category, product.unit, product.price, 1, product.benefits);
+            result.created++;
+          } catch (error) {
+            if (!(error instanceof HttpError) && !/^Row \d+: cells must contain plain text or numbers/.test(error.message)) throw error;
+            result.skipped++;
+            if (result.errors.length < 100) result.errors.push({ row: rowNumber, message: error.message });
+          }
+        }
+      })();
+      res.json(result);
+    } catch (error) { next(error); }
+  });
 
 function readProduct(b, cur) {
   if (b.active !== undefined && typeof b.active !== "boolean") throw new HttpError(400, "Active must be true or false");
@@ -1664,6 +2137,7 @@ function readProduct(b, cur) {
     code: b.code !== undefined ? str(b.code, 40) : cur.code,
     name: b.name !== undefined ? str(b.name, 200) : cur.name,
     category: b.category !== undefined ? str(b.category, 80) : cur.category,
+    benefits: b.benefits !== undefined ? str(b.benefits, 2000) : cur.benefits,
     unit: b.unit !== undefined ? str(b.unit, 40) : cur.unit,
     price: b.price !== undefined ? finiteNumber(b.price, "Price must be a finite number zero or more", 0) : cur.price,
     active: b.active !== undefined ? (b.active ? 1 : 0) : cur.active
@@ -1674,9 +2148,9 @@ function readProduct(b, cur) {
 }
 
 app.post("/api/products", auth, adminOnly, h(function (req, res) {
-  const p = readProduct(bodyObject(req), { code: "", name: "", category: "", unit: "unit", price: 0, active: 1 });
-  const info = db.prepare("INSERT INTO products (tenant_id, code, name, category, unit, price, active) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(req.user.tenant_id, p.code, p.name, p.category, p.unit, p.price, p.active);
+  const p = readProduct(bodyObject(req), { code: "", name: "", category: "", benefits: "", unit: "unit", price: 0, active: 1 });
+  const info = db.prepare("INSERT INTO products (tenant_id, code, name, category, unit, price, active, benefits) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(req.user.tenant_id, p.code, p.name, p.category, p.unit, p.price, p.active, p.benefits);
   res.status(201).json(db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(info.lastInsertRowid, req.user.tenant_id));
 }));
 
@@ -1685,15 +2159,15 @@ app.patch("/api/products/:id", auth, adminOnly, h(function (req, res) {
   const cur = db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
   if (!cur) throw new HttpError(404, "Product not found");
   const p = readProduct(bodyObject(req), cur);
-  db.prepare("UPDATE products SET code = ?, name = ?, category = ?, unit = ?, price = ?, active = ? WHERE id = ? AND tenant_id = ?")
-    .run(p.code, p.name, p.category, p.unit, p.price, p.active, id, req.user.tenant_id);
+  db.prepare("UPDATE products SET code = ?, name = ?, category = ?, unit = ?, price = ?, active = ?, benefits = ? WHERE id = ? AND tenant_id = ?")
+    .run(p.code, p.name, p.category, p.unit, p.price, p.active, p.benefits, id, req.user.tenant_id);
   res.json(db.prepare("SELECT * FROM products WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id));
 }));
 
 // ---------- Leads ----------
 function userScope(user, alias) {
   const tenantSql = alias + ".tenant_id = ?";
-  if (user.role === "admin") return { sql: tenantSql, params: [user.tenant_id] };
+  if (user.role === "admin" || user.role === "viewer") return { sql: tenantSql, params: [user.tenant_id] };
   if (user.role === "manager") {
     return {
       sql: tenantSql + " AND (" + alias + ".owner_id = ? OR " + alias + ".owner_id IN (SELECT id FROM users WHERE tenant_id = ? AND manager_id = ?))",
@@ -1704,7 +2178,7 @@ function userScope(user, alias) {
 }
 
 function canAccessLead(user, ownerId) {
-  if (user.role === "admin" && user.tenant_id || user.id === ownerId) return true;
+  if ((user.role === "admin" || user.role === "viewer") && user.tenant_id || user.id === ownerId) return true;
   if (user.role !== "manager") return false;
   return Boolean(db.prepare("SELECT 1 FROM users WHERE id = ? AND tenant_id = ? AND role = 'sales' AND manager_id = ?").get(ownerId, user.tenant_id, user.id));
 }
@@ -2236,6 +2710,7 @@ function checkOwner(v, actor) {
   if (!Number.isInteger(ownerId) || ownerId <= 0) throw new HttpError(400, "Pick an active user as the owner");
   const u = db.prepare("SELECT id, role, manager_id FROM users WHERE id = ? AND tenant_id = ? AND active = 1").get(ownerId, actor.tenant_id);
   if (!u) throw new HttpError(400, "Pick an active user as the owner");
+  if (u.role === "viewer") throw new HttpError(400, "Read-only users cannot own leads");
   if (actor.role === "manager" && u.id !== actor.id && (u.role !== "sales" || u.manager_id !== actor.id)) {
     throw new HttpError(403, "Managers may assign leads only to themselves or their direct sales team");
   }
@@ -2256,7 +2731,7 @@ function customerManagerIdFor(user, value, required) {
     }
     return user.id;
   }
-  if (user.role !== "admin") throw new HttpError(403, "Managers or admins only");
+  if (user.role !== "admin" && user.role !== "viewer") throw new HttpError(403, "Managers or admins only");
   if (value === undefined || value === "") {
     if (required) throw new HttpError(400, "Select a Sales Manager for this customer list");
     return null;
@@ -2270,7 +2745,7 @@ function customerManagerIdFor(user, value, required) {
 
 function customerRecordVisible(record, user) {
   if (!user.tenant_id || record.tenant_id !== user.tenant_id) return false;
-  if (user.role === "admin") return true;
+  if (user.role === "admin" || user.role === "viewer") return true;
   if (user.role === "manager") return record.manager_id === user.id;
   return Boolean(user.manager_id && record.manager_id === user.manager_id);
 }
@@ -2688,7 +3163,7 @@ function targetLeadScope(user, alias) {
 function targetReport(user, year) {
   const plan = targetPlan(year, user.tenant_id);
   const visible = plan.members.filter(function (member) {
-    return user.role === "admin" || member.id === user.id ||
+    return user.role === "admin" || user.role === "viewer" || member.id === user.id ||
       (user.role === "manager" && member.manager_id === user.id);
   });
   const target = visible.reduce(function (sum, member) {
@@ -2735,7 +3210,7 @@ function targetReport(user, year) {
   const response = {
     year: year,
     annual_target: target,
-    company_target: user.role === "admin" ? plan.amount : null,
+    company_target: user.role === "admin" || user.role === "viewer" ? plan.amount : null,
     weight_source: plan.weight_source,
     territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
     months: months,
@@ -2745,7 +3220,7 @@ function targetReport(user, year) {
       weighted_forecast: forecastingEnabled ? forecasts.reduce(function (sum, value) { return sum + value; }, 0) : null
     }
   };
-  if (user.role === "admin") {
+  if (user.role === "admin" || user.role === "viewer") {
     response.allocations = {
       territories: plan.allocations,
       teams: plan.teamAllocations,
@@ -3290,8 +3765,8 @@ function findLeadDuplicates(user, input) {
   const customerId = input.customer_record_id ? Number(input.customer_record_id) : null;
   if (customerId !== null && (!Number.isSafeInteger(customerId) || customerId <= 0)) throw new HttpError(400, "Invalid customer record");
   const managerId = user.role === "manager" ? user.id : user.role === "sales" ? user.manager_id : null;
-  const customerScope = user.role === "admin" ? "c.tenant_id = ?" : "c.tenant_id = ? AND c.manager_id = ?";
-  const customerParams = user.role === "admin" ? [user.tenant_id] : [user.tenant_id, managerId];
+  const customerScope = user.role === "admin" || user.role === "viewer" ? "c.tenant_id = ?" : "c.tenant_id = ? AND c.manager_id = ?";
+  const customerParams = user.role === "admin" || user.role === "viewer" ? [user.tenant_id] : [user.tenant_id, managerId];
   const customers = db.prepare("SELECT c.id, c.company, c.email, c.phone, c.record_type AS stage, u.name AS owner_name FROM customer_records c " +
     "JOIN users u ON u.id = c.manager_id AND u.tenant_id = c.tenant_id WHERE " + customerScope +
     " AND c.active = 1 AND (? IS NULL OR c.id <> ?) AND (" +
