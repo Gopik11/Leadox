@@ -187,3 +187,43 @@ button.pipeline-lost { border-top: 3px solid #b42318; }
 @media (max-width: 1050px) { .pipeline-board { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 800px) { .superadmin-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 700px) { .pipeline-board { grid-template-columns: repeat(2, minmax(0, 1fr)); } .pipeline-header { align-items: flex-start; flex-direction: column; } .line-row { grid-template-columns: 1fr 1fr; } .bar-row { grid-template-columns: 90px 1fr 80px; } }
+.mobile-app-actions, .mobile-bottom-nav, .mobile-more { display: none; }
+.pwa-status { margin: 0; padding: 8px 12px; background: #fff3d6; color: #704300; text-align: center; }
+.pwa-status[hidden] { display: none; }
+.pwa-install { position: fixed; z-index: 45; right: 12px; bottom: 12px; max-width: min(460px, calc(100vw - 24px));
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px; background: #fff;
+  border: 1px solid #c4cad3; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.15); }
+.pwa-install[hidden], .pwa-install button[hidden] { display: none; }
+.lead-table th:last-child, .lead-table td[data-label="Quick actions"] { display: none; }
+@media (max-width: 1024px) {
+  .app-header { position: sticky; top: 0; z-index: 40; flex-wrap: nowrap; padding: 6px 10px; min-height: 56px; }
+  .app-header .desktop-navigation, .app-header .desktop-control { display: none; }
+  .mobile-app-actions { display: flex; gap: 2px; align-items: center; }
+  .mobile-app-actions button { min-height: 44px; padding: 6px; font-size: 12px; }
+  main { padding: 12px 12px calc(88px + env(safe-area-inset-bottom)); }
+  .mobile-bottom-nav { position: fixed; display: flex; bottom: 0; left: 0; right: 0; z-index: 40;
+    background: #fff; border-top: 1px solid #dde1e6; padding: 4px 2px calc(4px + env(safe-area-inset-bottom)); }
+  .mobile-bottom-nav button { flex: 1 1 0; min-width: 0; min-height: 48px; border: 0; padding: 4px 2px;
+    font-size: 11px; font-weight: 600; overflow-wrap: anywhere; }
+  .mobile-bottom-nav button.active { background: #e8eefc; color: #1d4ed8; }
+  .mobile-more { position: fixed; display: grid; align-content: start; gap: 4px; z-index: 39; top: 56px;
+    bottom: calc(60px + env(safe-area-inset-bottom)); right: 0; width: min(320px, 100%); overflow-y: auto;
+    background: #fff; border: 1px solid #dde1e6; box-shadow: -4px 4px 16px rgba(0,0,0,.15); padding: 12px; }
+  .mobile-more button { min-height: 44px; text-align: left; }
+  .assistant-widget { bottom: calc(76px + env(safe-area-inset-bottom)); }
+  .pwa-install { bottom: calc(76px + env(safe-area-inset-bottom)); }
+  #my-day-tasks { scroll-margin-top: 68px; }
+}
+@media (max-width: 700px) {
+  .table-wrap { border: 0; overflow: visible; }
+  .table-wrap table, .table-wrap tbody, .table-wrap tr { display: block; width: 100%; }
+  .table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  .table-wrap tbody tr { border: 1px solid #dde1e6; border-radius: 8px; margin: 0 0 10px; padding: 8px 12px; }
+  .table-wrap td, .table-wrap td.r { display: block; width: 100%; padding: 7px 0; text-align: left; overflow-wrap: anywhere; }
+  .table-wrap td:last-child { border-bottom: 0; }
+  .table-wrap td::before { content: attr(data-label); display: block; color: #5b6572; font-size: 12px; font-weight: 600; }
+  .tenant-list td:not(:first-child) { white-space: normal; }
+  .lead-table td[data-label="Quick actions"] { display: block; }
+  .mobile-lead-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mobile-lead-actions a, .mobile-lead-actions button { min-height: 44px; }
+}

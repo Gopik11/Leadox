@@ -20,6 +20,50 @@ The Superadmin workspace overview shows total, active and suspended workspaces, 
 
 The Superadmin can open the platform audit log on the workspace overview. It records successful workspace creation, suspension, reactivation, feature-override changes, and subscription creation and changes from the time each capability is installed; earlier history is not reconstructed. Each entry contains the time (UTC), actor ID and email or system label, workspace ID, name and slug, and action. Feature entries also record the code, previous/new overrides, and previous/new effective values; subscription entries record before/after subscription snapshots. It excludes tenant business records and credentials. Repeated status requests that do not change the status are not logged. The change and its audit entry commit together; if logging fails, the change is rolled back. Entries are retained without automatic deletion, and database triggers block ordinary updates and deletes; this is not tamper-proof against database administrators. Include the log in SQLite backups and monitor database growth.
 
+## Mobile and PWA foundation
+
+This is an incremental release, not completion of the full mobile/offline roadmap. It retains the web application and existing APIs, roles and workflows. Tenant navigation uses a sticky app bar and role-aware bottom navigation at widths up to 1024px; Sales Executive **Tasks** scrolls to the existing My Day tasks. Other roles retain their existing dashboard and follow-up access. At up to 700px, shared data tables become labeled cards; wider screens retain tables. Lead cards offer permitted call, WhatsApp and edit/open actions. The existing My Day, reminders and calendar remain the source of sales work.
+
+### Responsive audit
+
+The initial audit used a local synthetic workspace in a browser at 320px. Statuses describe the original experience, not a certification of every workflow. The global navigation and shared table work above address common problems; detailed forms, accessibility and device-specific behavior still require testing.
+
+| Area | Initial status | Finding / remaining work |
+| --- | --- | --- |
+| Dashboard / My Day | 🟡 Requires optimization | Tenant navigation occupied approximately 439–604px; validate long agenda and task flows. |
+| Leads | 🟡 Requires optimization | Wide table needed horizontal scrolling; validate long text, filters and editing. |
+| Follow-ups | 🟡 Requires optimization | Wide table needed horizontal scrolling; validate next-action controls. |
+| Product Master | 🟡 Requires optimization | Wide table and editing forms need small-screen validation. |
+| Targets | 🟡 Requires optimization | Wide allocation tables and forms need tablet and phone validation. |
+| Territories | 🟡 Requires optimization | Wide tables and management forms need phone validation. |
+| Reports | 🟡 Requires optimization | Tables and charts need small-screen and screen-reader validation. |
+| Superadmin | 🟡 Requires optimization | Header was approximately 122px at 320px; test management drawers and long data. |
+| Subscription management | 🟡 Requires optimization | Shared tables needed horizontal scrolling; validate subscription drawer. |
+| Feature flags | 🟡 Requires optimization | Shared tables needed horizontal scrolling; validate filters and drawer. |
+| Activity feed | 🟡 Requires optimization | Filters and long event text require phone validation. |
+| Audit logs | 🟡 Requires optimization | Shared tables needed horizontal scrolling; validate pagination and long entries. |
+| Calendar and reminders | 🟡 Requires optimization | Month grid scrolls horizontally; agenda and reminder controls need device validation. |
+
+### Install, caching and privacy
+
+The manifest, PNG icons and service worker provide an installable public app shell on supported browsers over HTTPS (or localhost). Chrome and Edge may offer an install prompt when their own criteria are met; iPhone/iPad Safari uses Share → Add to Home Screen. The manifest supplies Android launch colors and icons; dedicated iOS splash images are not provided. Installation and splash behavior differ by browser and have not been verified on physical devices.
+
+The worker caches only the explicitly listed public shell files and serves them network-first. It does **not** cache authenticated API responses, superadmin or tenant records, or mutation requests. Offline, the shell can load but sign-in, CRM records and saving changes require connectivity; previously loaded in-memory content may still be visible until reload. An offline status message makes this clear. An installed app is not a guarantee of offline CRM access.
+
+The selected future policy is **trusted-device opt-in**. A later offline release must isolate data and queued writes by tenant and user, disclose staleness and the possibility that revoked permissions remain observable offline, handle account changes and logout without silently losing pending writes, and avoid storing superadmin data. Queue only actions known not to have been sent. Without idempotency support, mark interrupted or ambiguous sends for user review instead of automatically retrying them. Recheck the live session and permissions before replay, and show conflicts and validation errors. The requested offline My Day, contacts, leads, tasks, calendar and automatic write sync are **not implemented**.
+
+### Notifications and device capabilities
+
+Existing in-app and configured email reminders are unchanged. Browser push, push subscriptions, background delivery and Firebase integration are not implemented. Future push requires an explicit permission request, secure subscription lifecycle and tenant/user-scoped server-side delivery; it must not expose customer details in lock-screen notifications. Camera, microphone, location, contacts and voice capture are likewise not implemented by this PWA foundation. Future capability adapters must feature-detect, request permission only in context and preserve existing upload and permission checks.
+
+### Performance, verification and rollout
+
+No Lighthouse scores, first-load measurements or physical-device results have been collected; the requested performance and accessibility thresholds are not yet established. Local Chromium emulation checked Sales Executive screens at 320, 375, 414, 768, 1024 and 1440px, administrator screens at 320px, and the Superadmin overview at 320px. This is not a substitute for Android Chrome, Samsung Browser, mobile Edge, iPhone Safari, iPad and desktop browser testing. Automated tests cover role-sensitive navigation, row keyboard/nested controls, install guidance and the public-only service worker.
+
+Before rollout: test complete workflows with representative long data at all requested widths, keyboard and screen-reader access, physical-device installation, offline reload and reconnection, and the full permissions matrix; measure first load and Lighthouse results on representative hardware and network conditions. Then implement and independently test trusted-device storage and safe sync, followed by any separately approved push and device integrations. No API or database migration is introduced by this foundation.
+
+To roll back, restore the previous application release and verify existing workflows. Installed browsers may retain the prior service worker and shell after a server rollback: publish a replacement worker at the same URL that removes only `leadox-app-shell-*` caches and unregisters itself, then have affected users close/reopen or reload the app. Alternatively, users can unregister the LeadOx worker and remove only those named caches through browser site settings/developer tools. Test rollback and reinstallation on supported browsers before production use; do not clear unrelated site data.
+
 ## Guided tenant onboarding
 
 ### Public subscription requests

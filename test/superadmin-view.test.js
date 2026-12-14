@@ -30,6 +30,57 @@ function findAll(element, predicate) {
   );
 }
 
+test("mobile navigation follows role permissions and updates reminder counts", function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.notifications = { unread_count: 2 };
+  context.S.view = "account";
+  context.render();
+  let mobile = findAll(root, function (node) { return node.attributes["aria-label"] === "Mobile navigation"; })[0];
+  assert.deepEqual(mobile.children.map(function (node) { return node.textContent; }), ["My Day", "Leads", "Tasks", "Calendar", "More"]);
+  let alerts = findAll(root, function (node) { return node.attributes["aria-label"] === "Reminders: 2 unread"; })[0];
+  assert.equal(alerts.textContent, "Alerts (2)");
+  context.S.notifications = { unread_count: 0 };
+  context.updateNotificationsBadge();
+  assert.equal(alerts.textContent, "Alerts");
+  mobile.children[4].events.click();
+  assert.ok(findAll(root, function (node) { return node.attributes["aria-label"] === "More navigation"; }).length);
+
+  context.S.me = { id: 3, name: "Viewer", role: "viewer" };
+  context.S.mobileMore = false;
+  context.render();
+  mobile = findAll(root, function (node) { return node.attributes["aria-label"] === "Mobile navigation"; })[0];
+  assert.deepEqual(mobile.children.map(function (node) { return node.textContent; }), ["Dashboard", "Leads", "Follow-ups", "More"]);
+  assert.equal(findAll(root, function (node) { return node.textContent === "Alerts"; }).length, 0);
+});
+
+test("responsive table labels cells and does not activate a row for nested controls", function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  let opened = 0;
+  const table = context.table(["Company", ""], [["Example", new Element("button", "Edit")]], [], function () { opened++; });
+  const row = findAll(table, function (node) { return node.tag === "tr" && node.className === "click"; })[0];
+  const cells = findAll(row, function (node) { return node.tag === "td"; });
+  assert.equal(cells[0].attributes["data-label"], "Company");
+  assert.equal(cells[1].attributes["data-label"], "Actions");
+  row.events.click({ target: { closest: function () { return {}; } } });
+  row.events.keydown({ target: {}, key: "Enter", preventDefault: function () {} });
+  assert.equal(opened, 0);
+  row.events.click({ target: { closest: function () { return null; } } });
+  row.events.keydown({ target: row, key: "Enter", preventDefault: function () {} });
+  assert.equal(opened, 2);
+});
+
 test("onboarding displays readiness and does not allow premature completion", async function () {
   const root = new Element("root");
   const requests = [];

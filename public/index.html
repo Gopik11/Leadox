@@ -3,11 +3,24 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#153a7a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="LeadOx">
   <title>LeadOx | Sales lead management</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-180.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <p id="pwa-status" class="pwa-status" role="status" hidden></p>
   <div id="root"></div>
+  <aside id="pwa-install" class="pwa-install" hidden aria-label="Install LeadOx">
+    <span id="pwa-install-message"></span>
+    <button id="pwa-install-button" type="button" hidden>Install app</button>
+    <button id="pwa-install-dismiss" type="button">Not now</button>
+  </aside>
+  <script src="/pwa.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

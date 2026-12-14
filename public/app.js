@@ -55,7 +55,7 @@ var S = {
   subscriptionWorkspace: null, subscriptionWorkspaceId: null, subscriptionWorkspacePage: 1,
   subscriptionWorkspaceLoading: false, subscriptionWorkspaceError: "", subscriptionDraft: null,
   subscriptionSaving: false, subscriptionMessage: "",
-  view: "dashboard", filters: { stage: "", product: "", owner: "", q: "" },
+  view: "dashboard", mobileMore: false, mobileTaskFocus: false, filters: { stage: "", product: "", owner: "", q: "" },
   form: null, pform: null, uform: null, report: null, rfrom: "", rto: "",
   msg: "", err: ""
 };
@@ -80,6 +80,7 @@ var coachingVersion = 0;
 var marketVersion = 0;
 var marketSaveVersion = 0;
 var notificationsBadge = null;
+var mobileNotificationsBadge = null;
 var collaborationBadge = null;
 var collaborationVersion = 0;
 var collaborationNotificationsVersion = 0;
@@ -163,21 +164,25 @@ function options(list, selected) {
 
 function table(cols, rows, rightCols, onRow) {
   rightCols = rightCols || [];
-  var head = el("tr", {}, cols.map(function (c, i) { return el("th", { class: rightCols.indexOf(i) >= 0 ? "r" : "" }, c); }));
+  var head = el("tr", { role: "row" }, cols.map(function (c, i) { return el("th", { scope: "col", role: "columnheader", class: rightCols.indexOf(i) >= 0 ? "r" : "" }, c); }));
   var body = rows.map(function (r, ri) {
     var activate = function () { onRow(ri); };
     var tr = el("tr", {
       class: onRow ? "click" : "",
+      role: "row",
       tabindex: onRow ? "0" : null,
       "aria-label": onRow ? "Open " + (typeof r[0] === "string" ? r[0] : "record") : null,
       onKeydown: onRow ? function (e) {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); }
+        if (e.target === tr && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); activate(); }
       } : null
-    }, r.map(function (c, i) { return el("td", { class: rightCols.indexOf(i) >= 0 ? "r" : "" }, c); }));
-    if (onRow) tr.addEventListener("click", activate);
+    }, r.map(function (c, i) { return el("td", { role: "cell", class: rightCols.indexOf(i) >= 0 ? "r" : "", "data-label": cols[i] || "Actions" }, c); }));
+    if (onRow) tr.addEventListener("click", function (event) {
+      if (event.target && event.target.closest && event.target.closest("a, button, input, select, textarea")) return;
+      activate();
+    });
     return tr;
   });
-  return el("div", { class: "table-wrap" }, el("table", {}, el("thead", {}, head), el("tbody", {}, body)));
+  return el("div", { class: "table-wrap" }, el("table", { role: "table" }, el("thead", { role: "rowgroup" }, head), el("tbody", { role: "rowgroup" }, body)));
 }
 
 function barRow(name, value, max, text) {
@@ -321,6 +326,15 @@ async function loadMyDay() {
   }
   S.myDayLoading = false;
   render();
+  if (S.mobileTaskFocus && S.view === "dashboard") scrollMyDayTasks();
+}
+
+function scrollMyDayTasks() {
+  var target = document.getElementById("my-day-tasks");
+  if (target && target.scrollIntoView) {
+    S.mobileTaskFocus = false;
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 async function myDayAction(task, action, due, nextDate, reason) {
@@ -372,9 +386,12 @@ async function loadCalendar() {
 }
 
 function updateNotificationsBadge() {
-  if (!notificationsBadge) return;
   var count = S.notifications ? S.notifications.unread_count : 0;
-  notificationsBadge.textContent = "Reminders" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
+  if (notificationsBadge) notificationsBadge.textContent = "Reminders" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
+  if (mobileNotificationsBadge) {
+    mobileNotificationsBadge.textContent = "Alerts" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
+    mobileNotificationsBadge.setAttribute("aria-label", S.notificationsError ? "Reminders unavailable" : "Reminders" + (count ? ": " + count + " unread" : ""));
+  }
 }
 
 async function loadNotifications() {
@@ -897,7 +914,8 @@ async function copilotFeedback(id, feedback) {
 }
 
 function go(view) {
-  S.view = view; S.msg = ""; S.err = ""; S.form = null; S.pform = null; S.uform = null;
+  if (view !== "dashboard") S.mobileTaskFocus = false;
+  S.view = view; S.mobileMore = false; S.msg = ""; S.err = ""; S.form = null; S.pform = null; S.uform = null;
   S.inviteForm = null; S.invitationResult = null;
   S.productImportFile = null; S.productImportResult = null;
   S.guidedImport = null;
@@ -1442,22 +1460,53 @@ function appView() {
   if (S.me.role === "manager") items.push(["reports", "Reports"], ["team", "Team"]);
   if (S.me.role === "viewer") items.push(["reports", "Reports"], ["customers", "Suspects & customers"]);
   if (S.me.role === "admin" || S.me.role === "manager") items.push(["customers", "Suspects & customers"]);
-  var nav = el("nav", {}, items.map(function (it) {
+  var nav = el("nav", { class: "desktop-navigation", "aria-label": "Main navigation" }, items.map(function (it) {
     var button = el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
     if (it[0] === "notifications") { notificationsBadge = button; updateNotificationsBadge(); }
     if (it[0] === "collaboration") { collaborationBadge = button; updateCollaborationBadge(); }
     return button;
   }));
-  var head = el("header", {},
+  mobileNotificationsBadge = S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () { go("notifications"); } }, "Alerts") : null;
+  updateNotificationsBadge();
+  var head = el("header", { class: "app-header" },
     el("strong", {}, "LeadOx"), nav, el("span", { class: "grow" }),
-    S.me.role !== "viewer" ? el("button", { class: "primary", onClick: function () { openForm(null); } }, "New lead") : null,
-    el("button", { class: "quiet", onClick: function () { go("account"); } }, S.me.name + " (" + roleName(S.me.role) + ")"),
-    el("button", { class: "quiet", onClick: logout }, "Sign out"));
+    S.me.role !== "viewer" ? el("button", { class: "primary desktop-control", onClick: function () { openForm(null); } }, "New lead") : null,
+    el("button", { class: "quiet desktop-control", onClick: function () { go("account"); } }, S.me.name + " (" + roleName(S.me.role) + ")"),
+    el("button", { class: "quiet desktop-control", onClick: logout }, "Sign out"),
+    el("div", { class: "mobile-app-actions" },
+      el("button", { type: "button", onClick: function () { go("leads"); } }, "Search"),
+      mobileNotificationsBadge,
+      el("button", { type: "button", onClick: function () { go("account"); } }, "Profile")));
+  var more = S.mobileMore ? el("section", { class: "mobile-more", "aria-label": "More navigation" },
+    items.map(function (it) {
+      return el("button", { type: "button", class: S.view === it[0] ? "nav active" : "nav",
+        onClick: function () { go(it[0]); } }, it[1]);
+    }),
+    S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () { S.mobileMore = false; openForm(null); } }, "New lead") : null,
+    el("button", { type: "button", onClick: logout }, "Sign out")) : null;
+  var bottom = [["dashboard", S.me.role === "sales" ? "My Day" : "Dashboard"], ["leads", "Leads"]];
+  if (S.me.role === "sales") bottom.push(["tasks", "Tasks"]);
+  else bottom.push(["followups", "Follow-ups"]);
+  if (S.me.role !== "viewer") bottom.push(["calendar", "Calendar"]);
+  var mobileNav = el("nav", { class: "mobile-bottom-nav", "aria-label": "Mobile navigation" },
+    bottom.map(function (it) {
+      var active = it[0] === S.view || (it[0] === "dashboard" && S.view === "dashboard");
+      return el("button", { type: "button", class: active ? "active" : "",
+        "aria-current": active ? "page" : null, onClick: function () {
+          if (it[0] !== "tasks") return go(it[0]);
+          S.mobileTaskFocus = true;
+          go("dashboard");
+          scrollMyDayTasks();
+        } }, it[1]);
+    }),
+    el("button", { type: "button", "aria-expanded": S.mobileMore ? "true" : "false",
+      "aria-controls": S.mobileMore ? "mobile-more-menu" : null, onClick: function () { S.mobileMore = !S.mobileMore; render(); } }, "More"));
+  if (more) more.id = "mobile-more-menu";
   var main = el("main", {},
     S.msg ? el("p", { class: "notice" }, S.msg) : null,
     S.err ? el("p", { class: "error" }, S.err) : null,
     viewBody());
-  return el("div", {}, head, main, S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT ? salesAssistantWidget() : null);
+  return el("div", {}, head, more, main, mobileNav, S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT ? salesAssistantWidget() : null);
 }
 
 function salesAssistantWidget() {
@@ -2498,7 +2547,7 @@ function myDayView() {
     el("section", { class: "card", "aria-label": "Today's agenda" }, el("h3", {}, "Today's Agenda"),
       agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {}, dateText(t.due_at) + " · " + labels[t.kind] + " · " + t.company); })) :
         el("p", {}, "No tasks due today.")),
-    el("section", { class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Tasks"),
+    el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Tasks"),
       el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
       groups.map(function (group) {
         return el("details", { open: group[1].length > 0 },
@@ -2685,13 +2734,23 @@ function leadsTable() {
   if (!list.length) return el("p", {}, "No leads match these filters.");
   var columns = ["Company", "Contact", "Products", "Stage", "Owner"];
   if (S.config.territory_management_enabled) columns.push("Territory");
-  columns.push("Value", "Expected close", "Next follow-up");
-  return table(columns, list.map(function (l) {
+  columns.push("Value", "Expected close", "Next follow-up", "Quick actions");
+  var leadTable = table(columns, list.map(function (l) {
     var row = [l.company, l.contact, l.lines.map(function (x) { return x.product_name + " x" + x.qty; }).join(", "), l.stage, l.owner_name];
     if (S.config.territory_management_enabled) row.push(l.territory_name || "-");
-    row.push(money(l.value), l.expected_close_date || "Not set", dueTag(l));
+    var phone = (l.phone || "").replace(/[^0-9+]/g, "");
+    var whatsapp = (l.phone || "").replace(/\D/g, "");
+    var whatsappEnabled = (S.myDay && S.myDay.whatsapp_enabled) || (S.managerDashboard && S.managerDashboard.whatsapp_enabled);
+    row.push(money(l.value), l.expected_close_date || "Not set", dueTag(l),
+      el("div", { class: "mobile-lead-actions" },
+        /^\+?\d+$/.test(phone) ? el("a", { class: "btn", href: "tel:" + encodeURIComponent(phone) }, "Call") : null,
+        whatsappEnabled && /^\d{8,15}$/.test(whatsapp) ? el("a", { class: "btn", href: "https://wa.me/" + whatsapp,
+          target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
+        el("button", { type: "button", onClick: function () { return openForm(l); } }, S.me.role === "viewer" ? "Open" : "Edit")));
     return row;
   }), [S.config.territory_management_enabled ? 6 : 5], function (i) { openForm(list[i]); });
+  leadTable.className += " lead-table";
+  return leadTable;
 }
 
 function leadsView() {
