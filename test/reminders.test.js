@@ -93,3 +93,15 @@ test("email requires opt-in and recovers an expired delivery lease", async funct
     assert.deepEqual(active, { email_status: "sent", email_attempts: 2 });
   } finally { db.close(); }
 });
+
+test("generated drafts do not reset inactivity or customer contact reminders", function () {
+  const { db, service } = fixture(null);
+  try {
+    const old = new Date(Date.now() - 8 * 86400000).toISOString();
+    db.prepare("UPDATE leads SET created_at = ?, updated_at = ?, next_followup = NULL").run(old, old);
+    db.prepare("INSERT INTO activities (lead_id, type, note, created_at) VALUES (1, 'assistant_draft', 'Draft', ?)").run(new Date().toISOString());
+    service.syncUser({ id: 1, tenant_id: 1 });
+    assert.deepEqual(db.prepare("SELECT kind FROM reminder_notifications ORDER BY kind").all().map(function (row) { return row.kind; }),
+      ["inactive", "not_contacted"]);
+  } finally { db.close(); }
+});

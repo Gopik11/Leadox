@@ -20,6 +20,36 @@ The Superadmin workspace overview shows total, active and suspended workspaces, 
 
 The Superadmin can open the platform audit log on the workspace overview. It records successful workspace creation, suspension, reactivation, feature-override changes, and subscription creation and changes from the time each capability is installed; earlier history is not reconstructed. Each entry contains the time (UTC), actor ID and email or system label, workspace ID, name and slug, and action. Feature entries also record the code, previous/new overrides, and previous/new effective values; subscription entries record before/after subscription snapshots. It excludes tenant business records and credentials. Repeated status requests that do not change the status are not logged. The change and its audit entry commit together; if logging fails, the change is rolled back. Entries are retained without automatic deletion, and database triggers block ordinary updates and deletes; this is not tamper-proof against database administrators. Include the log in SQLite backups and monitor database growth.
 
+## Sales Coaching Center
+
+The Coaching navigation item offers locally authored tips, activity totals, editable personal goals, progress-based achievements and a sales-team ranking. The tip of the day rotates at midnight UTC. There are no AI calls, permanent badges, streaks or employee evaluations.
+
+Daily, Monday-to-date weekly and month-to-date periods use UTC. Calls and meetings count logged activities, follow-ups count completed follow-ups, tasks count explicit My Day completions other than follow-ups, and pipeline activity counts lead creation and lead updates. Scheduled events, rescheduling and assistant drafts do not count as completed work. Each daily metric contributes up to 20 points: `20 × min(count / daily target, 1)`, summed and rounded. Starter daily targets for calls, meetings, follow-ups, tasks and pipeline activity are 10, 2, 5, 5 and 5; weekly targets are 50, 10, 25, 25 and 25; monthly targets are 220, 44, 110, 110 and 110. These are editable starting points, not performance standards. Different personal goals make ranking scores **not directly comparable**.
+
+Personal metrics include the caller's actions on leads currently accessible to them. Sales executives see aggregate scores for their manager's active sales team, managers see their direct sales team, and admins see active sales executives in their workspace. Executives without a manager see only themselves. Team scores count an executive's actions only on leads they currently own; transferred or deleted leads can therefore change historical totals. No teammate lead details or personal goals are returned in rankings. Managers and admins see their own score but are not included in the sales-executive ranking.
+
+Startup creates `coaching_goals` with one row per user, period and metric and adds actor/time indexes for activity and follow-up aggregation. No pre-existing history is modified. `GET /api/coaching` returns the caller's periods, score and scoped ranking. `PUT /api/coaching/goals` accepts `{ "goals": { "day": {...}, "week": {...}, "month": {...} } }`; each period must contain integer `calls`, `meetings`, `followups`, `tasks` and `pipeline` targets between 1 and 10,000. The entire update is atomic and affects only the authenticated user. Existing session, workspace and password restrictions apply; superadmins cannot access this tenant endpoint.
+
+## Market Intelligence Center
+
+The Market Intelligence navigation item lets tenant users manually curate news, events, conferences, exhibitions, government tenders and procurement opportunities. Items are visible to all users in the same workspace; do not enter confidential sales or customer details. An HTTPS source link is required. Industry, country, territory and product category are optional, free-text classifications; filters match the entire value without case sensitivity. Dates and summaries are entered by users and are not verified or updated automatically.
+
+UAE source shortcuts include GITEX, Big 5 Global, ADIPEC, Arab Health/WHX Dubai and the federal procurement portal. These are links to sources, **not current event listings or tender announcements**. Users can copy a shortcut into the add form and curate specific information after checking the source. Access to procurement details may require registration. Opening or copying an external link is a user action; the server does not fetch links. Never rely on a listing without checking its source and deadline.
+
+Bookmarks and market follow-ups are private to the user. Follow-ups appear in the Market Intelligence Center and the user's calendar as all-day UTC entries; the center lists up to 100 open follow-ups. Completing one removes it from the calendar. No email, WhatsApp, in-app reminder notification or My Day task is generated. Sharing copies only the source URL for the user to share manually. For an event, conference or exhibition, **Create lead from event** opens the normal lead form; the user supplies prospect details, and existing duplicate and permission checks still apply. The saved lead is linked to the market item and receives a source activity entry.
+
+Startup adds `market_items`, `market_bookmarks`, `market_followups` and `market_item_leads` plus indexes, without changing existing records. `market_items` includes origin and optional external ID fields with a tenant/origin/external-ID uniqueness index as an integration seam; this release has no external news API, importer, background synchronization or AI provider. A future importer must enforce tenant ownership, validate links and content, respect licensing, attribute sources, handle deduplication and update/delete semantics, and add tests before connecting a provider.
+
+Authenticated tenant APIs:
+
+- `GET /api/market/items` accepts `kind`, `industry`, `country`, `territory`, `product_category`, `bookmarked=true`, `page` and `page_size` (maximum 100). Items are workspace-wide; bookmark status is personal.
+- `POST /api/market/items` accepts `kind`, `title`, `source_url`, and optional `summary`, classifications and `event_date` (`YYYY-MM-DD`). Valid kinds are `news`, `event`, `conference`, `exhibition`, `tender` and `procurement`. Only credential-free HTTPS URLs are accepted.
+- `PUT` / `DELETE /api/market/items/:id/bookmark` add or remove the caller's bookmark.
+- `GET /api/market/followups`, `POST /api/market/items/:id/followups` (`due_date`, optional `note`), and `PATCH /api/market/followups/:id` list, create and complete the caller's follow-ups.
+- `POST /api/leads` optionally accepts a same-workspace `market_item_id` for event, conference or exhibition provenance. Linking commits atomically with lead creation.
+
+Superadmins and suspended or unauthenticated users cannot access tenant market data. All item lookups and lead associations are tenant-scoped; personal records are additionally user-scoped. The normal authenticated API and request protections apply.
+
 ## Platform activity foundation
 
 The Superadmin overview displays a filterable, paginated timeline of platform metadata. It records successful `WORKSPACE_CREATED`, `WORKSPACE_SUSPENDED`, `WORKSPACE_REACTIVATED`, `TENANT_ADMIN_CREATED`, `TENANT_ADMIN_LOGIN`, `FEATURE_ENABLED`, `FEATURE_DISABLED`, `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_CHANGED`, `SUBSCRIPTION_RENEWED`, and `SUBSCRIPTION_SUSPENDED` events. Workspace provisioning emits workspace, tenant-admin, and subscription creation events; creating another tenant admin through user management emits `TENANT_ADMIN_CREATED`. A successful tenant-admin login is recorded even when the admin must change a temporary password. Failed or suspended logins, no-op status changes, bootstrap user creation, user invitations, and tenant business operations are not recorded by this version. Subscription backfills generate system-attributed creation events at migration time; earlier subscription history is not reconstructed.
@@ -96,9 +126,9 @@ Results are ordered by `created_at` descending, then ID descending. Pagination u
 
 The Superadmin feature panel searches, filters, and sorts the catalog and shows enabled/disabled workspace counts, including suspended workspaces. Use a workspace's **Features** action to set several overrides together or restore inheritance and review paginated activation history. Counts reflect effective status, not whether a module has been built.
 
-The system default applies when there is no tenant override; an override wins even if it equals the default. `FORECASTING` defaults to enabled to preserve the existing application. The other seeded flags (`AI_COPILOT`, `AI_INSIGHTS`, `WHATSAPP`, `LINKEDIN_SYNC`, `EMAIL_AUTOMATION`, `ADVANCED_ANALYTICS`, `API_ACCESS`) default to disabled. They represent future entitlements only: enabling one does not install or activate an unimplemented module. `API_ACCESS` is reserved for a future external API and does not disable the application's own API.
+The system default applies when there is no tenant override; an override wins even if it equals the default. `FORECASTING` defaults to enabled to preserve the existing application. The other seeded flags (`AI_COPILOT`, `AI_INSIGHTS`, `WHATSAPP`, `LINKEDIN_SYNC`, `EMAIL_AUTOMATION`, `ADVANCED_ANALYTICS`, `API_ACCESS`) default to disabled. `AI_COPILOT` enables the local template-based Sales Assistant and rule-based Sales Copilot described below; the other flags represent future entitlements only and do not install unimplemented modules. `API_ACCESS` is reserved for a future external API and does not disable the application's own API.
 
-For `FORECASTING`, the server resolves the effective value on each request. When disabled, `/api/forecast` returns 403 with `code: "FEATURE_DISABLED"`; target reports and target-save responses return `null` for forecast values rather than fabricated zeros. Other lead, target, and dashboard functions remain available. The UI hides forecast sections after it receives an authenticated response reflecting the change. Reload the page after enabling forecasting to load newly available data.
+For `FORECASTING` and `AI_COPILOT`, the server resolves the effective value on each request. When forecasting is disabled, `/api/forecast` returns 403 with `code: "FEATURE_DISABLED"`; target reports and target-save responses return `null` for forecast values rather than fabricated zeros. Other lead, target, and dashboard functions remain available. The UI updates after an authenticated response reflects a flag change. Reload the page after enabling forecasting to load newly available data.
 
 ### Migration and ERD
 
@@ -217,6 +247,49 @@ Startup adds `my_day_events` and `my_day_reminders` without backfilling history.
 - `GET /api/my-day`: Sales Executive only; returns the caller's current tasks, top open leads and WhatsApp entitlement.
 - `POST /api/leads/:id/my-day-events`: an authorized lead owner, manager or admin records `{ "kind": "call" | "meeting" | "demo", "due_at": "YYYY-MM-DDTHH:mm" }` in UTC, or `{ "kind": "proposal", "sent_date": "YYYY-MM-DD" }`. The lead must be open and owned by a Sales Executive. Proposal dates cannot be in the future.
 - `POST /api/my-day/actions`: Sales Executive only; accepts `{ "key": "...", "action": "complete" }` or `{ "key": "...", "action": "reschedule", "due_at": "..." }`. Use a date for date-only reminders and a UTC `YYYY-MM-DDTHH:mm` value for calls, meetings and demonstrations. Stale or inaccessible tasks return 409. All mutations require the existing `X-Requested-With: fetch` header.
+
+## Sales Assistant
+
+The floating Sales Assistant is available to tenant users when a Superadmin enables the workspace's `AI_COPILOT` feature flag (off by default). It is **deterministic local templates, not an AI model**. It makes no external provider calls and never sends messages. Select an accessible saved lead, choose a draft type, provide the product and pain points, and review the result before copying or using it. Company, industry, country, stage and the first product are prefilled from the lead where available; the user can edit them. No claims about product capabilities or outcomes are verified.
+
+Supported types are elevator pitches (approximately 30 and 60 seconds at normal speaking speed), introduction and follow-up emails, proposal reminders, meeting requests with a meeting opener, and WhatsApp drafts. Each successful generation saves the complete draft as an `assistant_draft` activity on the selected lead and records one usage event in the same transaction. It does not record an actual call, meeting, email or WhatsApp message and does not reset lead inactivity reminders. Repeated generation creates new records. Generated drafts and any supplied pain points are business data visible to users who can access that lead; protect database backups and apply your normal retention policy.
+
+Startup creates `sales_assistant_usage(id, tenant_id, user_id, lead_id, activity_id, kind, provider, created_at)` and its tenant/lead/time index. Usage stores identifiers and the fixed `local-template` provider, not a second copy of the draft. Deleting a lead or its activity removes its usage record; counts follow **current** lead visibility and ownership, not a billing-grade historical ledger.
+
+- `POST /api/leads/:id/sales-assistant` accepts `kind` (`elevator_pitch`, `introduction_email`, `followup_email`, `proposal_reminder`, `meeting_request`, `whatsapp`), `company`, `industry`, `product`, `country`, `stage` and `pain_points`. Company, industry, country and stage default to the selected lead if omitted; product and pain points are required. Returns `{provider:"local-template",activity_id,outputs:[{label,text}]}`. Invalid input returns 400, an inaccessible lead 404, and a disabled flag 403 with `FEATURE_DISABLED`. Session authentication and `X-Requested-With: fetch` are required.
+- `GET /api/sales-assistant/usage` returns `{total,by_kind:[{kind,count}]}` for leads currently accessible to the caller. Sales users see their own, managers their own and direct reports', and admins their tenant's leads. Superadmins cannot access tenant content.
+
+The generation function in `sales-assistant.js` is the current local provider boundary. Future OpenAI or OpenRouter adapters are not implemented: before adding one, separately design tenant consent, data minimization, credential handling, provider contracts, retries, cost limits and auditability. Never transmit lead details to a provider merely because this feature flag is enabled.
+
+## Conversational Sales Copilot
+
+The **Sales Copilot** panel is available with `AI_COPILOT` enabled. It uses local, deliberately limited phrase matching, not an AI model; unsupported requests are rejected without an action. It supports the six commands shown in the panel and a few equivalent phrases. No external provider is contacted. Suggestions are fixed next-command prompts, not personalized AI recommendations.
+
+```text
+Browser: phrase matching -> authenticated LeadOx leads/calendar APIs -> scoped results
+                         -> authenticated Copilot history API -> private history/usage/feedback
+                         -> explicit lead selection and confirmation -> guarded lead PATCH
+```
+
+The command layer has no direct database access: it calls the existing authenticated LeadOx APIs. Server-side API handlers use SQLite normally. Sales executives see their own leads, managers see their own and direct reports' leads, and tenant admins see their tenant. Superadmins cannot use tenant Copilot APIs. Results show at most 20 leads and report the full matching count. Dates use UTC:
+
+- Overdue: open leads with a follow-up before today.
+- Today's calls: scheduled call events in the caller's calendar scope, not calls already made.
+- Closing this month: open leads with expected close dates within the current calendar month, including dates already passed.
+- High-value: open leads with positive line-item value, ranked highest first; no fixed threshold.
+- Inactive prospects: open leads not updated in the last 14 elapsed days, not a measure of customer contact.
+- Create follow-up tomorrow: search and select an accessible open lead, review its current date, and explicitly confirm. The date is tomorrow UTC. This replaces any existing follow-up; the server atomically verifies the prior date, owner, open stage and feature flag before updating. A stale selection returns 409. It does not send a message or schedule a call.
+
+Startup adds `copilot_history`, indexed by tenant and user. Each caller's latest 25 prompts, outcomes, fixed recommendation identifiers and helpful/not-helpful feedback can be viewed in the panel; usage counts include all recorded prompts. Prompts are stored as entered (up to 500 characters), may contain sensitive information, and are not automatically deleted. Results and lead details are not automatically stored in history. Do not enter sensitive information in prompts; protect SQLite backups and establish a retention policy. History and feedback are personal, not visible to teammates, and survive feature disablement. Usage/outcomes are client-reported operational records, not an audit or billing ledger; if recording fails the interface reports it. Follow-up confirmation is blocked if the initial history record cannot be saved.
+
+- `GET /api/copilot/history` returns the caller's latest records, total and counts by intent.
+- `GET /api/copilot/context` returns the server's UTC today and tomorrow dates.
+- `POST /api/copilot/history` accepts `{prompt,intent,outcome,recommendation}` from the command client.
+- `PATCH /api/copilot/history/:id` records `feedback` (`helpful` or `not_helpful`) or transitions an own pending follow-up record to `completed`/`failed`.
+- `GET /api/leads?insight=overdue|closing_month|high_value|inactive` applies the normal lead scope and pagination. `GET /api/calendar` supplies scheduled calls.
+- `PATCH /api/leads/:id` with `{copilot:true,next_followup,expected_next_followup,require_open:true}` performs the guarded follow-up update; both dates use `YYYY-MM-DD`, with `expected_next_followup` null for no prior date. The new date must still be tomorrow UTC on the server when confirmed.
+
+The local parser and API-only command boundary are intended as an integration seam for future OpenAI, Azure OpenAI, Claude or OpenRouter providers. None is configured. Introducing a provider requires a separate design and approval for tenant consent, data minimization, prompt-injection defenses, provider credentials, external transmission, cost limits, retention, output validation and explicit authorization of every action. Enabling the current flag does not authorize sending data externally.
 
 ## Calendar and Reminder Center
 

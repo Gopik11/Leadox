@@ -28,6 +28,11 @@ var S = {
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
   customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
   registryFile: null, registryImportResult: null,
+  assistant: null, copilot: null,
+  coaching: null, coachingError: "", coachingLoading: false, coachingSaving: false, coachingGoals: null,
+  market: null, marketFollowups: [], marketError: "", marketLoading: false, marketSaving: false, marketPage: 1,
+  marketFilters: { kind: "", industry: "", country: "", territory: "", product_category: "", bookmarked: false },
+  marketDraft: { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" },
   tenantRecords: [], tenantRecordsLoaded: false, tenantCreated: null,
   auditLogOpen: false, auditLog: null, auditLogPage: 1, auditLogLoading: false, auditLogError: "",
   platformActivity: null, platformActivityPage: 1, platformActivityLoading: false, platformActivityError: "",
@@ -61,6 +66,9 @@ var managerDashboardVersion = 0;
 var myDayVersion = 0;
 var calendarVersion = 0;
 var notificationsVersion = 0;
+var coachingVersion = 0;
+var marketVersion = 0;
+var marketSaveVersion = 0;
 var notificationsBadge = null;
 var PLATFORM_ACTIVITY_EVENTS = [
   ["WORKSPACE_CREATED", "Workspace created"],
@@ -178,9 +186,24 @@ async function api(method, url, body) {
     if (S.config.features.FORECASTING !== enabled) S.forecast = null;
     S.config.features.FORECASTING = enabled;
   }
+  var copilot = res.headers && res.headers.get("X-LeadOx-AI-Copilot");
+  if (S.me && S.me.role !== "superadmin" && (copilot === "enabled" || copilot === "disabled")) {
+    if (!S.config.features) S.config.features = {};
+    var changed = S.config.features.AI_COPILOT !== (copilot === "enabled");
+    S.config.features.AI_COPILOT = copilot === "enabled";
+    if (copilot === "disabled") {
+      S.assistant = null; S.copilot = null;
+      if (S.view === "copilot") S.view = "dashboard";
+    }
+    if (changed) render();
+  }
   var data = await res.json().catch(function () { return {}; });
   if (res.status === 401 && url !== "/api/login" && url !== "/api/me") {
-    S.me = null; S.err = "Please sign in again"; render();
+    coachingVersion++; marketVersion++; marketSaveVersion++; S.coaching = null; S.coachingGoals = null; S.coachingSaving = false;
+    S.market = null; S.marketFollowups = []; S.marketError = ""; S.marketSaving = false;
+    S.marketFilters = { kind: "", industry: "", country: "", territory: "", product_category: "", bookmarked: false };
+    S.marketDraft = { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" };
+    S.me = null; S.assistant = null; S.copilot = null; S.err = "Please sign in again"; render();
   }
   if (!res.ok) {
     var e = new Error(data.error || "Request failed");
@@ -612,6 +635,211 @@ function render() {
   else root.replaceChildren(appView());
 }
 
+async function loadCoaching() {
+  var version = ++coachingVersion;
+  S.coachingLoading = true; S.coachingError = ""; render();
+  try {
+    var data = await api("GET", "/api/coaching");
+    if (version !== coachingVersion) return;
+    S.coaching = data;
+    S.coachingGoals = {};
+    ["day", "week", "month"].forEach(function (period) { S.coachingGoals[period] = Object.assign({}, data.periods[period].targets); });
+  } catch (error) {
+    if (version !== coachingVersion) return;
+    S.coaching = null; S.coachingError = error.message;
+  }
+  S.coachingLoading = false; render();
+}
+
+async function saveCoachingGoals(event) {
+  event.preventDefault();
+  if (S.coachingSaving) return;
+  var version = coachingVersion;
+  S.coachingSaving = true; S.coachingError = ""; render();
+  try {
+    var result = await api("PUT", "/api/coaching/goals", { goals: S.coachingGoals });
+    if (version !== coachingVersion) return;
+    S.coaching = result;
+    S.msg = "Coaching goals saved.";
+  } catch (error) {
+    if (version !== coachingVersion) return;
+    S.coachingError = error.message;
+  }
+  S.coachingSaving = false; render();
+}
+
+async function loadMarket(page) {
+  var version = ++marketVersion, filters = S.marketFilters, query = new URLSearchParams({ page: String(page || 1) });
+  ["kind", "industry", "country", "territory", "product_category"].forEach(function (key) { if (filters[key]) query.set(key, filters[key]); });
+  if (filters.bookmarked) query.set("bookmarked", "true");
+  S.marketLoading = true; S.marketError = ""; render();
+  try {
+    var results = await Promise.all([api("GET", "/api/market/items?" + query.toString()), api("GET", "/api/market/followups")]);
+    if (version !== marketVersion) return;
+    S.market = results[0]; S.marketFollowups = results[1].items; S.marketPage = results[0].page;
+  } catch (error) {
+    if (version !== marketVersion) return;
+    S.market = null; S.marketError = error.message;
+  }
+  S.marketLoading = false; render();
+}
+
+async function marketAction(method, url, body, message) {
+  if (S.marketSaving) return;
+  var version = marketVersion, saveVersion = ++marketSaveVersion;
+  S.marketSaving = true; S.marketError = ""; render();
+  try {
+    await api(method, url, body);
+    if (version !== marketVersion) return;
+    S.msg = message;
+    await loadMarket(S.marketPage);
+    return true;
+  } catch (error) {
+    if (version !== marketVersion) return;
+    S.marketError = error.message;
+  } finally {
+    if (saveVersion === marketSaveVersion) { S.marketSaving = false; render(); }
+  }
+}
+
+async function marketLead(item) {
+  var pending = openForm(null);
+  if (S.view !== "form" || !S.form || S.form.id) return;
+  S.form.market_item_id = item.id;
+  S.form.source = "Event"; S.form.industry = item.industry; S.form.country = item.country;
+  S.form.note = "Market event: " + item.title + "\n" + item.source_url;
+  S.msg = "Add the prospect's company and details before saving.";
+  render();
+  await pending;
+}
+
+var COPILOT_COMMANDS = {
+  overdue: "Show overdue leads", calls: "Show today's calls",
+  closing_month: "Show opportunities closing this month", create_followup: "Create follow-up tomorrow",
+  high_value: "Show high-value leads", inactive: "Show inactive prospects"
+};
+function copilotState() {
+  if (!S.copilot) S.copilot = { prompt: "", query: "", matches: [], searched: false, pending: null,
+    result: null, history: null, error: "", busy: false, recommendation: "" };
+  return S.copilot;
+}
+function copilotIntent(prompt) {
+  var text = prompt.toLowerCase().trim().replace(/[?!.,]+$/g, "").replace(/\s+/g, " ");
+  if (/^(show|list|display)( me)? (my |the )?overdue (leads|follow-ups|followups)$/.test(text) ||
+      /^which leads are overdue$/.test(text)) return "overdue";
+  if (/^(show|list|display)( me)? (my |the )?(today's|todays|today) (calls|scheduled calls)$/.test(text) ||
+      /^(what|which) calls (do i have|are scheduled) today$/.test(text)) return "calls";
+  if (/^(show|list|display)( me)? (my |the )?(opportunities|leads|deals) closing this month$/.test(text) ||
+      /^which (opportunities|leads|deals) (are )?closing this month$/.test(text)) return "closing_month";
+  if (/^(create|schedule|set) (a )?(follow-up|followup|follow up) (for )?tomorrow$/.test(text)) return "create_followup";
+  if (/^(show|list|display)( me)? (my |the )?high[- ]value (leads|opportunities|deals)$/.test(text)) return "high_value";
+  if (/^(show|list|display)( me)? (my |the )?(inactive|stale) (prospects|leads|opportunities)$/.test(text)) return "inactive";
+  return "unsupported";
+}
+async function loadCopilotHistory() {
+  var c = copilotState();
+  try {
+    var history = await api("GET", "/api/copilot/history");
+    if (S.copilot === c) { c.history = history; render(); }
+  } catch (error) {
+    if (S.copilot === c) { c.error = "History could not be loaded: " + error.message; render(); }
+  }
+}
+async function runCopilot(prompt) {
+  var c = copilotState();
+  if (c.busy) return;
+  prompt = String(prompt || "").trim();
+  if (!prompt || prompt.length > 500) { c.error = "Enter a command of up to 500 characters."; render(); return; }
+  var intent = copilotIntent(prompt);
+  var recommendation = intent === "overdue" || intent === "inactive" ? "create_followup" : "overdue";
+  var outcome = intent === "unsupported" ? "unsupported" : intent === "create_followup" ? "needs_confirmation" : "shown";
+  c.prompt = prompt; c.error = ""; c.result = null; c.pending = null; c.matches = []; c.searched = false;
+  c.recommendation = recommendation; c.busy = true; render();
+  try {
+    if (intent === "create_followup") {
+      var scheduleContext = await api("GET", "/api/copilot/context");
+      if (S.copilot !== c) return;
+      var record = await api("POST", "/api/copilot/history", { prompt: prompt, intent: intent, outcome: outcome, recommendation: recommendation });
+      if (S.copilot !== c) return;
+      c.pending = { recordId: record.id, lead: null, due: scheduleContext.tomorrow };
+      c.result = { message: "Choose an open lead, then review and confirm the follow-up date." };
+    } else {
+      if (intent === "unsupported") {
+        c.result = { message: "I can only handle the commands listed below. No action was taken." };
+      } else if (intent === "calls") {
+        var callContext = await api("GET", "/api/copilot/context");
+        if (S.copilot !== c) return;
+        var today = callContext.today;
+        var calendar = await api("GET", "/api/calendar?from=" + today + "&to=" + today);
+        if (S.copilot !== c) return;
+        c.result = { message: "Scheduled calls for today (UTC).", calls: calendar.events.filter(function (event) { return event.type === "call"; }) };
+      } else {
+        var list = await api("GET", "/api/leads?" + new URLSearchParams({ insight: intent, page_size: "20", page: "1",
+          sort: intent === "overdue" ? "followup" : "updated" }).toString());
+        if (S.copilot !== c) return;
+        var descriptions = { overdue: "Open leads with a follow-up before today (UTC).",
+          closing_month: "Open leads expected to close this calendar month (UTC).",
+          high_value: "Open leads with positive value, ranked by value.",
+          inactive: "Open leads not updated in the last 14 days." };
+        c.result = { message: descriptions[intent], leads: list.items, total: list.total };
+      }
+      await api("POST", "/api/copilot/history", { prompt: prompt, intent: intent, outcome: outcome, recommendation: recommendation });
+    }
+    if (S.copilot === c) await loadCopilotHistory();
+  } catch (error) {
+    if (S.copilot !== c) return;
+    c.error = (c.result ? "Results may be shown, but history could not be saved: " : "Command could not be completed: ") + error.message;
+    if (!c.result && intent !== "create_followup") {
+      try {
+        await api("POST", "/api/copilot/history", { prompt: prompt, intent: intent, outcome: "failed", recommendation: recommendation });
+        if (S.copilot === c) await loadCopilotHistory();
+      } catch (historyError) {
+        if (S.copilot === c) c.error += " History could not be saved: " + historyError.message;
+      }
+    }
+  } finally { if (S.copilot === c) { c.busy = false; render(); } }
+}
+async function searchCopilotLeads() {
+  var c = copilotState();
+  if (c.busy || !c.pending) return;
+  c.busy = true; c.error = ""; render();
+  try {
+    var result = await api("GET", "/api/leads?" + new URLSearchParams({ q: c.query, open_only: "true", page: "1", page_size: "20" }).toString());
+    if (S.copilot === c) { c.matches = result.items; c.searched = true; c.matchTotal = result.total; }
+  } catch (error) { if (S.copilot === c) c.error = error.message; }
+  finally { if (S.copilot === c) { c.busy = false; render(); } }
+}
+async function confirmCopilotFollowup() {
+  var c = copilotState(), pending = c.pending;
+  if (c.busy || !pending || !pending.lead) return;
+  c.busy = true; c.error = ""; render();
+  var saved = false;
+  try {
+    await api("PATCH", "/api/leads/" + pending.lead.id, { copilot: true, next_followup: pending.due,
+      expected_next_followup: pending.lead.next_followup || null, require_open: true });
+    saved = true;
+    if (S.copilot !== c) return;
+    c.pending = null; c.result = { message: "Follow-up saved for " + pending.lead.company + " on " + pending.due + " UTC. No message was sent." };
+    await api("PATCH", "/api/copilot/history/" + pending.recordId, { outcome: "completed" });
+    if (S.copilot === c) await loadCopilotHistory();
+  } catch (error) {
+    if (S.copilot !== c) return;
+    c.error = saved ? "Follow-up was saved, but its history could not be updated: " + error.message :
+      "Follow-up was not saved: " + error.message + " Search again or rerun the command.";
+    if (!saved) { c.pending.lead = null; c.searched = false; c.matches = []; }
+  } finally { if (S.copilot === c) { c.busy = false; render(); } }
+}
+async function copilotFeedback(id, feedback) {
+  var c = copilotState();
+  if (c.busy) return;
+  c.busy = true; c.error = ""; render();
+  try {
+    await api("PATCH", "/api/copilot/history/" + id, { feedback: feedback });
+    if (S.copilot === c) await loadCopilotHistory();
+  } catch (error) { if (S.copilot === c) c.error = "Feedback could not be saved: " + error.message; }
+  finally { if (S.copilot === c) { c.busy = false; render(); } }
+}
+
 function go(view) {
   S.view = view; S.msg = ""; S.err = ""; S.form = null; S.pform = null; S.uform = null;
   S.targetForm = null; S.territoryForm = null;
@@ -622,6 +850,9 @@ function go(view) {
   if (view === "dashboard" && S.me.role === "sales") loadMyDay();
   if (view === "calendar") loadCalendar();
   if (view === "notifications") loadNotifications();
+  if (view === "coaching") loadCoaching();
+  if (view === "market") loadMarket(1);
+  if (view === "copilot") loadCopilotHistory();
   if (view === "followups") {
     loadFollowupPage(1).then(render).catch(function (e) { S.err = e.message; render(); });
   }
@@ -633,7 +864,7 @@ async function logout() {
     await api("POST", "/api/logout");
     auditLogVersion++; platformActivityVersion++; featureCatalogVersion++; featureWorkspaceVersion++; featureSaveVersion++;
     subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
-    managerDashboardVersion++; myDayVersion++; calendarVersion++; notificationsVersion++;
+    managerDashboardVersion++; myDayVersion++; calendarVersion++; notificationsVersion++; coachingVersion++; marketVersion++; marketSaveVersion++;
     S.me = null; S.err = ""; S.auditLogOpen = false; S.auditLog = null;
     S.auditLogError = ""; S.tenantCreated = null; S.platformActivity = null;
     S.platformActivityError = ""; S.platformActivityFilters = { from: "", to: "", workspace_id: "", event_type: "" };
@@ -645,6 +876,11 @@ async function logout() {
     S.myDay = null; S.myDayError = ""; S.myDaySaving = false;
     S.myDaySearchOpen = false; S.myDaySearch = ""; S.myDaySearchResults = null;
     S.calendar = null; S.calendarError = ""; S.notifications = null; S.notificationsError = ""; S.notificationsSaving = false;
+    S.assistant = null; S.copilot = null;
+    S.coaching = null; S.coachingGoals = null; S.coachingError = ""; S.coachingSaving = false;
+    S.market = null; S.marketFollowups = []; S.marketError = ""; S.marketSaving = false;
+    S.marketFilters = { kind: "", industry: "", country: "", territory: "", product_category: "", bookmarked: false };
+    S.marketDraft = { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" };
     render();
   } catch (e) {
     S.err = "Could not sign out: " + e.message;
@@ -1061,7 +1297,8 @@ function superadminView() {
 
 function appView() {
   var items = [["dashboard", "Dashboard"], ["leads", "Leads"], ["followups", "Follow-ups"], ["products", "Product master"]];
-  items.push(["calendar", "Calendar"], ["notifications", "Reminders"]);
+  items.push(["calendar", "Calendar"], ["notifications", "Reminders"], ["coaching", "Coaching"], ["market", "Market Intelligence"]);
+  if (S.config.features && S.config.features.AI_COPILOT) items.push(["copilot", "Sales Copilot"]);
   if (S.me.role === "admin") {
     items.push(["reports", "Reports"], ["targets", "Targets"], ["users", "Users"]);
     if (S.config.territory_management_enabled) items.push(["territories", "Territories"]);
@@ -1082,7 +1319,112 @@ function appView() {
     S.msg ? el("p", { class: "notice" }, S.msg) : null,
     S.err ? el("p", { class: "error" }, S.err) : null,
     viewBody());
-  return el("div", {}, head, main);
+  return el("div", {}, head, main, S.config.features && S.config.features.AI_COPILOT ? salesAssistantWidget() : null);
+}
+
+function salesAssistantWidget() {
+  var a = S.assistant || (S.assistant = { open: false, query: "", matches: [], lead: null, kind: "elevator_pitch",
+    company: "", industry: "", product: "", country: "", stage: "New", pain_points: "", outputs: [], usage: null, error: "", busy: false });
+  async function refreshUsage() {
+    try {
+      var usage = await api("GET", "/api/sales-assistant/usage");
+      if (S.assistant === a) { a.usage = usage.total; render(); }
+    } catch (error) {
+      if (S.assistant === a) { a.error = "Usage could not be loaded: " + error.message; render(); }
+    }
+  }
+  async function chooseLead(id) {
+    a.busy = true; a.error = ""; render();
+    try {
+      var lead = await api("GET", "/api/leads/" + id);
+      if (S.assistant !== a) return;
+      a.lead = lead;
+      a.company = lead.company; a.industry = lead.industry || ""; a.country = lead.country || "";
+      a.stage = lead.stage; a.product = lead.lines && lead.lines.length ? lead.lines[0].product_name : "";
+      a.pain_points = ""; a.outputs = []; a.matches = []; a.searched = false;
+    } catch (error) { if (S.assistant === a) a.error = error.message; }
+    if (S.assistant === a) { a.busy = false; render(); }
+  }
+  async function search() {
+    if (a.busy) return;
+    a.busy = true; a.error = ""; render();
+    try {
+      var result = await api("GET", "/api/leads?" + new URLSearchParams({ q: a.query, page: "1", page_size: "20" }).toString());
+      if (S.assistant === a) { a.matches = result.items; a.searched = true; }
+    } catch (error) { if (S.assistant === a) a.error = error.message; }
+    if (S.assistant === a) { a.busy = false; render(); }
+  }
+  async function generate(event) {
+    event.preventDefault();
+    if (a.busy || !a.lead) return;
+    a.busy = true; a.error = ""; a.outputs = []; render();
+    try {
+      var result = await api("POST", "/api/leads/" + a.lead.id + "/sales-assistant", {
+        kind: a.kind, company: a.company, industry: a.industry, product: a.product,
+        country: a.country, stage: a.stage, pain_points: a.pain_points
+      });
+      if (S.assistant !== a) return;
+      a.outputs = result.outputs;
+      try {
+        var usage = await api("GET", "/api/sales-assistant/usage");
+        if (S.assistant !== a) return;
+        a.usage = usage.total;
+        if (S.form && S.form.id === a.lead.id) {
+          var updated = await api("GET", "/api/leads/" + a.lead.id);
+          if (S.assistant !== a) return;
+          if (S.form && S.form.id === a.lead.id) S.form.activities = updated.activities;
+        }
+      } catch (error) { if (S.assistant === a) a.error = "Draft saved, but refresh failed: " + error.message; }
+    } catch (error) { if (S.assistant === a) a.error = error.message; }
+    if (S.assistant === a) { a.busy = false; render(); }
+  }
+  function input(title, key, required, max) {
+    return label(title, el("input", { type: "text", value: a[key], required: required, maxlength: String(max),
+      onInput: function (event) { a[key] = event.target.value; } }));
+  }
+  var launch = el("button", { class: "primary assistant-launch", type: "button", "aria-expanded": String(a.open),
+    "aria-controls": "sales-assistant-panel", onClick: function () {
+      a.open = !a.open; render();
+      if (a.open) {
+        refreshUsage();
+        if (S.form && S.form.id && (!a.lead || a.lead.id !== S.form.id)) chooseLead(S.form.id);
+      }
+    } }, a.open ? "Close Sales Assistant" : "Sales Assistant");
+  if (!a.open) return el("div", { class: "assistant-widget" }, launch);
+  return el("div", { class: "assistant-widget" },
+    el("section", { class: "assistant-panel card", id: "sales-assistant-panel", "aria-label": "Sales Assistant" },
+      el("h2", {}, "Sales Assistant"),
+      el("p", { class: "muted" }, "Local templates, not AI-generated. Review and edit before using. Nothing is sent."),
+      a.usage !== null ? el("p", {}, "Drafts generated for accessible leads: " + a.usage) : null,
+      a.error ? el("p", { class: "error", role: "alert" }, a.error) : null,
+      label("Find a lead", el("input", { type: "search", value: a.query, placeholder: "Company or contact",
+        onInput: function (event) { a.query = event.target.value; } })),
+      el("button", { type: "button", disabled: a.busy, onClick: search }, "Search leads"),
+      a.searched ? el("div", { class: "assistant-results" }, a.matches.length ? a.matches.map(function (lead) {
+        return el("button", { type: "button", disabled: a.busy, onClick: function () { return chooseLead(lead.id); } },
+          lead.company + " · " + lead.owner_name);
+      }) : el("p", {}, "No accessible leads found.")) : null,
+      a.lead ? el("form", { onSubmit: generate },
+        el("p", {}, "Selected lead: ", el("strong", {}, a.lead.company)),
+        label("Draft type", el("select", { value: a.kind, onChange: function (event) { a.kind = event.target.value; } }, options([
+          { value: "elevator_pitch", label: "Elevator pitch" },
+          { value: "introduction_email", label: "Introduction email" },
+          { value: "followup_email", label: "Follow-up email" },
+          { value: "proposal_reminder", label: "Proposal reminder" },
+          { value: "meeting_request", label: "Meeting request" },
+          { value: "whatsapp", label: "WhatsApp message" }
+        ]))),
+        input("Company", "company", true, 200), input("Industry", "industry", false, 200),
+        input("Product", "product", true, 200), input("Country", "country", false, 100),
+        label("Lead stage", el("select", { value: a.stage, onChange: function (event) { a.stage = event.target.value; } }, options(STAGES))),
+        label("Pain points", el("textarea", { rows: "3", required: true, maxlength: "500",
+          onInput: function (event) { a.pain_points = event.target.value; } }, a.pain_points)),
+        el("button", { type: "submit", class: "primary", disabled: a.busy }, a.busy ? "Generating..." : "Generate and save draft")) :
+        el("p", {}, "Select a saved lead to create a draft and store it in its activity history."),
+      a.outputs.length ? el("div", { class: "assistant-output" }, a.outputs.map(function (output) {
+        return el("section", {}, el("h3", {}, output.label), el("p", {}, output.text));
+      })) : null),
+    launch);
 }
 
 function viewBody() {
@@ -1091,6 +1433,9 @@ function viewBody() {
     case "followups": return followupsView();
     case "calendar": return calendarView();
     case "notifications": return notificationsView();
+    case "coaching": return coachingView();
+    case "market": return marketView();
+    case "copilot": return copilotView();
     case "form": return formView();
     case "products": return productsView();
     case "reports": return reportsView();
@@ -1252,7 +1597,7 @@ function performanceDashboardView() {
 
 function calendarView() {
   var labels = { followup: "Follow-up", closing: "Expected close", call: "Call",
-    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review" };
+    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", market_followup: "Market follow-up" };
   function move(direction) {
     var date = new Date(S.calendarDate + "T00:00:00Z");
     if (S.calendarView === "month" || S.calendarView === "agenda") {
@@ -1283,7 +1628,9 @@ function calendarView() {
     });
     function eventNode(event) {
       var time = event.all_day ? "All day" : event.due_at.slice(11, 16) + " UTC";
-      return el("li", {}, el("button", { class: "calendar-event", onClick: function () { return openMyDayLead(event.lead_id); } },
+      return el("li", {}, el("button", { class: "calendar-event", onClick: function () {
+        return event.type === "market_followup" ? go("market") : openMyDayLead(event.lead_id);
+      } },
         time + " · " + labels[event.type] + " · " + event.company + " (" + event.owner + ")"));
     }
     if (S.calendarView === "month" || S.calendarView === "week") {
@@ -1334,6 +1681,240 @@ function notificationsView() {
         item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
           onClick: function () { return markReminderRead(item.id); } }, "Mark read"));
       })) : el("p", {}, "No active reminders.")) : null);
+}
+
+function copilotView() {
+  var c = copilotState(), result = c.result;
+  var prompt = el("textarea", { rows: "2", maxlength: "500", placeholder: "Try: Show overdue leads",
+    onInput: function (event) { c.prompt = event.target.value; } }, c.prompt);
+  var results = null;
+  if (result) {
+    results = el("section", { class: "card copilot-result", "aria-live": "polite" },
+      el("p", {}, el("strong", {}, "You: "), c.prompt), el("p", {}, el("strong", {}, "Copilot: "), result.message),
+      result.leads ? el("div", {},
+        el("p", {}, "Showing " + result.leads.length + " of " + result.total + " accessible leads."),
+        result.leads.length ? el("ul", {}, result.leads.map(function (lead) {
+          return el("li", {}, el("button", { class: "quiet", onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
+            " · " + lead.stage + " · " + money(lead.value) +
+            (lead.next_followup ? " · Follow-up " + lead.next_followup : "") +
+            (lead.expected_close_date ? " · Expected close " + lead.expected_close_date : ""));
+        })) : el("p", {}, "No matching leads.")) : null,
+      result.calls ? (result.calls.length ? el("ul", {}, result.calls.map(function (event) {
+        return el("li", {}, el("button", { class: "quiet", onClick: function () { return openMyDayLead(event.lead_id); } }, event.company),
+          " · " + (event.all_day ? "All day" : event.due_at.slice(11, 16) + " UTC") + " · " + event.owner);
+      })) : el("p", {}, "No scheduled calls today.")) : null);
+  }
+  var pending = c.pending;
+  var choose = pending ? el("section", { class: "card" }, el("h3", {}, "Choose a lead"),
+    label("Search open leads", el("input", { type: "search", value: c.query, placeholder: "Company or contact",
+      onInput: function (event) { c.query = event.target.value; } })),
+    el("button", { disabled: c.busy, onClick: searchCopilotLeads }, "Search open leads"),
+    c.searched ? el("div", {}, el("p", {}, "Showing " + c.matches.length + " of " + c.matchTotal + " accessible open leads."),
+      c.matches.length ? el("div", { class: "assistant-results" }, c.matches.map(function (lead) {
+        return el("button", { disabled: c.busy, onClick: function () { pending.lead = lead; render(); } },
+          lead.company + " · " + lead.owner_name);
+      })) : el("p", {}, "No matching open leads.")) : null,
+    pending.lead ? el("div", { class: "copilot-confirm" }, el("h4", {}, "Review change"),
+      el("p", {}, "Lead: " + pending.lead.company),
+      el("p", {}, "Existing follow-up: " + (pending.lead.next_followup || "none") + ". New follow-up: " + pending.due + " UTC."),
+      pending.lead.next_followup ? el("p", {}, "This will replace the existing follow-up date.") : null,
+      el("button", { class: "primary", disabled: c.busy, onClick: confirmCopilotFollowup }, "Confirm follow-up")) : null,
+    el("button", { disabled: c.busy, onClick: function () { c.pending = null; render(); } }, "Cancel")) : null;
+  return el("div", { class: "copilot" }, el("h2", {}, "Sales Copilot"),
+    el("p", { class: "copilot-intro" }, "Local command matching, not an AI model. Prompts are stored in your private history; do not enter sensitive information."),
+    c.error ? el("p", { class: "error", role: "alert" }, c.error) : null,
+    el("form", { class: "card", onSubmit: function (event) { event.preventDefault(); return runCopilot(c.prompt); } },
+      label("Ask Sales Copilot", prompt), el("button", { class: "primary", type: "submit", disabled: c.busy }, c.busy ? "Working..." : "Send")),
+    results, choose,
+    c.recommendation ? el("div", { class: "card" }, el("strong", {}, "Suggested next step: "),
+      el("button", { disabled: c.busy, onClick: function () { return runCopilot(COPILOT_COMMANDS[c.recommendation]); } }, COPILOT_COMMANDS[c.recommendation])) : null,
+    el("details", { class: "card", open: true }, el("summary", {}, "Supported commands"),
+      el("div", { class: "copilot-suggestions" }, Object.keys(COPILOT_COMMANDS).map(function (intent) {
+        return el("button", { disabled: c.busy, onClick: function () { return runCopilot(COPILOT_COMMANDS[intent]); } }, COPILOT_COMMANDS[intent]);
+      }))),
+    el("details", { class: "card" }, el("summary", {}, "Prompt history and feedback"),
+      c.history ? el("div", {}, el("p", {}, c.history.total + " recorded prompts. Showing the latest " + c.history.limit + "."),
+        c.history.by_intent && c.history.by_intent.length ? el("p", {}, "Usage: " + c.history.by_intent.map(function (row) {
+          return (COPILOT_COMMANDS[row.intent] || "Unsupported") + " " + row.count;
+        }).join(" · ")) : null,
+        c.history.items.length ? el("ul", { class: "copilot-history" }, c.history.items.map(function (item) {
+          return el("li", {}, el("strong", {}, item.prompt),
+            el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC · " + item.outcome +
+              (item.feedback ? " · " + item.feedback.replace("_", " ") : "")),
+            item.recommendation ? el("small", {}, "Suggested: " + (COPILOT_COMMANDS[item.recommendation] || item.recommendation)) : null,
+            el("button", { disabled: c.busy, onClick: function () { return copilotFeedback(item.id, "helpful"); } }, "Helpful"),
+            el("button", { disabled: c.busy, onClick: function () { return copilotFeedback(item.id, "not_helpful"); } }, "Not helpful"));
+        })) : el("p", {}, "No prompts recorded yet.")) : el("p", {}, "History has not loaded.")));
+}
+
+function marketView() {
+  var kinds = [{ value: "news", label: "Industry news" }, { value: "event", label: "Events" },
+    { value: "conference", label: "Conferences" }, { value: "exhibition", label: "Exhibitions" },
+    { value: "tender", label: "Government tenders" }, { value: "procurement", label: "Procurement opportunities" }];
+  var sources = [
+    { title: "GITEX", kind: "exhibition", source_url: "https://www.gitex.com/" },
+    { title: "Big 5 Global", kind: "exhibition", source_url: "https://www.big5global.com/" },
+    { title: "ADIPEC", kind: "conference", source_url: "https://www.adipec.com/" },
+    { title: "Arab Health / WHX Dubai", kind: "exhibition", source_url: "https://www.arabhealthonline.com/" },
+    { title: "UAE federal procurement portal", kind: "tender", source_url: "https://procurement.gov.ae/page.aspx/ar/usr/login" }
+  ];
+  var draft = S.marketDraft, filters = S.marketFilters, data = S.market;
+  function field(state, key, title, type, required) {
+    return label(title, el("input", { type: type || "text", value: state[key], required: required || null,
+      onInput: function (event) { state[key] = event.target.value; } }));
+  }
+  var kindSelect = el("select", { value: draft.kind, onChange: function (event) { draft.kind = event.target.value; } }, options(kinds));
+  var create = el("form", { onSubmit: async function (event) {
+    event.preventDefault();
+    var saved = await marketAction("POST", "/api/market/items", draft, "Market item added to your workspace.");
+    if (saved) {
+      S.marketDraft = { kind: "news", title: "", summary: "", source_url: "", industry: "", country: "", territory: "", product_category: "", event_date: "" };
+      render();
+    }
+  } }, el("div", { class: "market-fields" }, label("Type", kindSelect), field(draft, "title", "Title", "text", true),
+    field(draft, "source_url", "HTTPS source URL", "url", true), field(draft, "summary", "Summary"),
+    field(draft, "industry", "Industry"), field(draft, "country", "Country"), field(draft, "territory", "Territory"),
+    field(draft, "product_category", "Product category"), field(draft, "event_date", "Event or deadline date", "date")),
+    el("button", { type: "submit", class: "primary", disabled: S.marketSaving }, "Add market item"));
+  var filterForm = el("form", { onSubmit: function (event) { event.preventDefault(); loadMarket(1); } },
+    el("div", { class: "market-fields" }, label("Type", el("select", { value: filters.kind,
+      onChange: function (event) { filters.kind = event.target.value; } }, options([{ value: "", label: "All types" }].concat(kinds)))),
+    field(filters, "industry", "Industry"), field(filters, "country", "Country"),
+    field(filters, "territory", "Territory"), field(filters, "product_category", "Product category")),
+    el("label", { class: "market-checkbox" }, el("input", { type: "checkbox", checked: filters.bookmarked,
+      onChange: function (event) { filters.bookmarked = event.target.checked; } }), " Bookmarked only"),
+    el("button", { type: "submit", disabled: S.marketLoading }, "Apply filters"),
+    el("p", { class: "muted" }, "Text filters match whole values, ignoring case."));
+  function itemCard(item) {
+    var date = el("input", { type: "date", required: true, "aria-label": "Follow-up date for " + item.title });
+    var note = el("input", { type: "text", maxlength: "500", placeholder: "Optional note", "aria-label": "Follow-up note for " + item.title });
+    var labelText = kinds.filter(function (kind) { return kind.value === item.kind; })[0];
+    return el("article", { class: "card market-item" },
+      el("h3", {}, item.title), el("p", { class: "muted" }, (labelText ? labelText.label : item.kind) +
+        (item.origin === "manual" ? " · Manually curated" : " · Source: " + item.origin) +
+        (item.event_date ? " · Date: " + item.event_date : "")),
+      item.summary ? el("p", {}, item.summary) : null,
+      el("p", {}, [item.industry, item.country, item.territory, item.product_category].filter(Boolean).join(" · ") || "No classification provided"),
+      el("a", { href: item.source_url, target: "_blank", rel: "noopener noreferrer" }, "Open source"),
+      el("div", { class: "market-actions" },
+        el("button", { disabled: S.marketSaving, onClick: function () {
+          return marketAction(item.bookmarked ? "DELETE" : "PUT", "/api/market/items/" + item.id + "/bookmark", undefined,
+            item.bookmarked ? "Bookmark removed." : "Bookmarked.");
+        } }, item.bookmarked ? "Remove bookmark" : "Bookmark"),
+        el("button", { onClick: async function () {
+          try {
+            if (!navigator.clipboard) throw new Error("Clipboard unavailable; open the source and copy its address.");
+            await navigator.clipboard.writeText(item.source_url); S.msg = "Source link copied."; S.marketError = "";
+          } catch (error) { S.marketError = "Could not copy link: " + error.message; }
+          render();
+        } }, "Copy link to share"),
+        ["event", "conference", "exhibition"].includes(item.kind) ? el("button", { onClick: function () { return marketLead(item); } }, "Create lead from event") : null),
+      el("details", {}, el("summary", {}, "Create follow-up"), el("form", { onSubmit: function (event) {
+        event.preventDefault();
+        return marketAction("POST", "/api/market/items/" + item.id + "/followups",
+          { due_date: date.value, note: note.value }, "Market follow-up created.");
+      } }, el("div", { class: "market-fields" }, label("Due date (UTC)", date), label("Note", note)),
+      el("button", { type: "submit", disabled: S.marketSaving }, "Save follow-up"))));
+  }
+  return el("div", { class: "market" }, el("h2", {}, "Market Intelligence Center"),
+    el("p", { class: "market-intro" }, "Workspace-curated intelligence. No live feed is connected; verify dates and details at the source."),
+    S.marketError ? el("div", { class: "card", role: "alert" }, el("p", { class: "error" }, S.marketError),
+      !data ? el("button", { onClick: function () { loadMarket(S.marketPage); } }, "Retry") : null) : null,
+    el("details", { class: "card" }, el("summary", {}, "UAE source shortcuts"),
+      el("p", {}, "These links are starting points, not verified upcoming events or tender announcements. Procurement access may require registration."),
+      el("ul", {}, sources.map(function (source) {
+        return el("li", {}, el("a", { href: source.source_url, target: "_blank", rel: "noopener noreferrer" }, source.title), " ",
+          el("button", { onClick: function () {
+            S.marketDraft = { kind: source.kind, title: source.title, summary: "", source_url: source.source_url,
+              industry: "", country: "United Arab Emirates", territory: "", product_category: "", event_date: "" };
+            S.marketError = ""; S.msg = "Source copied into the add form; verify and add details."; render();
+          } }, "Use source"));
+      }))),
+    el("details", { class: "card", open: true }, el("summary", {}, "Add market intelligence"), create),
+    el("section", { class: "card" }, el("h3", {}, "Filter intelligence"), filterForm),
+    el("section", { class: "card" }, el("h3", {}, "My market follow-ups"),
+      S.marketFollowups.length ? el("ul", { class: "market-followups" }, S.marketFollowups.map(function (followup) {
+        return el("li", {}, el("span", {}, followup.due_date + " · " + followup.title + (followup.note ? " · " + followup.note : "")),
+          el("button", { disabled: S.marketSaving, onClick: function () {
+            return marketAction("PATCH", "/api/market/followups/" + followup.id, {}, "Market follow-up completed.");
+          } }, "Complete"));
+      })) : el("p", {}, "No open market follow-ups."),
+      el("p", { class: "muted" }, "Showing up to 100. Follow-ups also appear on your calendar; no notification is sent.")),
+    el("h3", {}, "Workspace intelligence"), S.marketLoading ? el("p", {}, "Loading intelligence...") : null,
+    data && data.items.length ? data.items.map(itemCard) : data ? el("p", {}, "No matching items. Add one or adjust your filters.") : null,
+    data && data.pages > 1 ? el("div", { class: "market-actions" },
+      el("button", { disabled: data.page <= 1, onClick: function () { loadMarket(data.page - 1); } }, "Previous"),
+      el("span", {}, "Page " + data.page + " of " + data.pages),
+      el("button", { disabled: data.page >= data.pages, onClick: function () { loadMarket(data.page + 1); } }, "Next")) : null);
+}
+
+function coachingView() {
+  var metrics = { calls: "Calls made", meetings: "Meetings", followups: "Follow-ups", tasks: "Tasks completed", pipeline: "Pipeline activity" };
+  var periodNames = { day: "Today", week: "This week", month: "This month" };
+  var dailyTips = ["Choose one meaningful next step for every active conversation.", "Start with the conversations that need your attention most.",
+    "Close each conversation by agreeing on a clear next step.", "Listen for the customer's priorities before suggesting a solution."];
+  var tips = [
+    ["Sales tip of the day", dailyTips[Math.floor(Date.now() / 86400000) % dailyTips.length]],
+    ["Cold calling tip", "Ask permission to share a brief reason for your call."],
+    ["Negotiation tip", "Explore the customer's priorities before discussing concessions."],
+    ["Objection handling tip", "Clarify the concern in your own words before responding."],
+    ["Closing tip", "Agree on the decision process and the next step together."]
+  ];
+  var data = S.coaching;
+  var error = S.coachingError ? el("div", { class: "card" }, el("p", { class: "error", role: "alert" }, S.coachingError),
+    !data ? el("button", { onClick: loadCoaching }, "Retry") : null) : null;
+  if (!data) return el("div", {}, el("h2", {}, "Sales Coaching Center"), error,
+    S.coachingLoading ? el("p", {}, "Loading coaching...") : null);
+  var daily = data.periods.day;
+  var achievements = Object.keys(metrics).filter(function (metric) { return daily.counts[metric] >= daily.targets[metric]; });
+  var goalEditor = el("form", { onSubmit: saveCoachingGoals },
+    ["day", "week", "month"].map(function (period) {
+      return el("fieldset", { class: "coaching-goal-fields" }, el("legend", {}, periodNames[period]),
+        Object.keys(metrics).map(function (metric) {
+          return label(metrics[metric], el("input", { type: "number", min: "1", max: "10000", step: "1", required: true,
+            value: S.coachingGoals[period][metric], onInput: function (event) {
+              S.coachingGoals[period][metric] = event.target.value === "" ? "" : Number(event.target.value);
+            } }));
+        }));
+    }),
+    el("button", { type: "submit", class: "primary", disabled: S.coachingSaving }, S.coachingSaving ? "Saving..." : "Save personal goals"));
+  return el("div", { class: "coaching" }, el("h2", {}, "Sales Coaching Center"),
+    el("p", { class: "coaching-intro" }, "Build momentum one conversation at a time. Progress resets on UTC calendar boundaries."),
+    error,
+    el("section", { class: "card coaching-score" }, el("div", {}, el("h3", {}, "Today's productivity score"),
+      el("strong", {}, data.score + " / 100"), el("p", {}, "Progress toward your own daily goals, not an employee evaluation.")),
+      el("progress", { value: data.score, max: "100", "aria-label": "Today's productivity score" })),
+    el("section", {}, el("h3", {}, "Today's activity"),
+      el("div", { class: "coaching-metrics" }, Object.keys(metrics).map(function (metric) {
+        return el("div", { class: "card coaching-metric" }, el("span", {}, metrics[metric]),
+          el("strong", {}, String(daily.counts[metric])), el("small", {}, "Goal " + daily.targets[metric]));
+      }))),
+    el("div", { class: "coaching-columns" },
+      el("section", { class: "card" }, el("h3", {}, "Your goals"),
+        ["day", "week", "month"].map(function (period) {
+          var progress = data.periods[period];
+          return el("div", { class: "coaching-period" }, el("h4", {}, periodNames[period]),
+            el("small", {}, progress.from + " to " + progress.to + " UTC"),
+            el("ul", {}, Object.keys(metrics).map(function (metric) {
+              return el("li", {}, el("span", {}, metrics[metric]), el("strong", {}, progress.counts[metric] + " / " + progress.targets[metric]));
+            })));
+        }),
+        el("details", {}, el("summary", {}, "Edit personal goals"), el("p", {}, "Set whole-number targets from 1 to 10,000."), goalEditor)),
+      el("div", {}, el("section", { class: "card" }, el("h3", {}, "Achievements today"),
+        achievements.length ? el("ul", {}, achievements.map(function (metric) { return el("li", {}, metrics[metric] + " goal reached"); })) :
+          el("p", {}, "Your first goal is within reach. Each completed activity moves you forward.")),
+      el("section", { class: "card" }, el("h3", {}, "Sales team ranking"),
+        el("p", {}, "Scores reflect each person's own goals, so they are not directly comparable."),
+        data.ranking.length ? el("ol", { class: "coaching-ranking" }, data.ranking.map(function (member) {
+          return el("li", {}, el("span", {}, "#" + member.rank + " " + member.name + (member.id === S.me.id ? " (you)" : "")),
+            el("strong", {}, member.score + " / 100"));
+        })) : el("p", {}, "No active sales executives in this team."),
+        el("p", { class: "muted" }, "Executives see their manager's team; managers see their direct team; admins see their workspace. Only aggregate scores are shared.")))),
+    el("section", { class: "card" }, el("h3", {}, "Coaching tips"),
+      el("div", { class: "coaching-tips" }, tips.map(function (tip) { return el("div", {}, el("h4", {}, tip[0]), el("p", {}, tip[1])); }))),
+    el("details", { class: "card" }, el("summary", {}, "How progress is calculated"),
+      el("p", {}, "Each of the five daily metrics contributes up to 20 points based on your personal target. Weekly goals start Monday. Calls and meetings are logged activities; follow-ups are completed follow-ups; tasks are My Day completions other than follow-ups; pipeline activity is lead creation and updates."),
+      el("p", {}, "Only activity on currently accessible leads is included. Team scores count activity on leads currently owned by each executive. Drafts and scheduled activities are not completed work.")));
 }
 
 function myDayView() {
@@ -1742,6 +2323,7 @@ function saveLead() {
     body.postal_code = f.postal_code;
   }
   body.customer_record_id = f.customer_record_id ? Number(f.customer_record_id) : null;
+  if (f.market_item_id) body.market_item_id = f.market_item_id;
   if (canAssignLeads()) body.owner_id = Number(f.owner_id);
   submitLead(body);
 }
@@ -1775,7 +2357,9 @@ function activitiesNode() {
     }
   }, "Add");
   var items = S.form.activities.map(function (a) {
-    return el("li", {}, el("strong", {}, a.type), " ", a.note, " ", el("small", {}, a.user_name + ", " + a.created_at.slice(0, 16).replace("T", " ")));
+    return el("li", {}, el("strong", {}, a.type === "assistant_draft" ? "Assistant draft" : a.type), " ",
+      el("span", { class: a.type === "assistant_draft" ? "assistant-draft-text" : "" }, a.note), " ",
+      el("small", {}, a.user_name + ", " + a.created_at.slice(0, 16).replace("T", " ")));
   });
   return el("div", {}, el("h3", {}, "Activity"), el("div", { class: "row" }, type, note, btn), el("ul", { class: "timeline" }, items));
 }

@@ -93,6 +93,47 @@ tr.click:hover { background: #f1f5ff; }
 .my-day-actions input { max-width: 220px; }
 .my-day details summary, .sales-performance > summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
 .my-day details { border-top: 1px solid #e6e9ee; }
+.coaching-intro { color: #5b6572; margin: 0 0 16px; }
+.coaching-score { background: #e8eefc; display: grid; gap: 12px; }
+.coaching-score strong { font-size: 32px; color: #1d4ed8; }
+.coaching-score p { margin: 4px 0; }
+.coaching-score progress { width: 100%; height: 16px; accent-color: #1d4ed8; }
+.coaching-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.coaching-metric { margin: 0; display: flex; flex-direction: column; }
+.coaching-metric strong { font-size: 25px; }
+.coaching-metric span, .coaching-metric small, .coaching-period small { color: #5b6572; }
+.coaching-columns { display: grid; gap: 0 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+.coaching-period { border-top: 1px solid #e6e9ee; padding: 10px 0; }
+.coaching-period h4, .coaching-tips h4 { margin: 0; }
+.coaching-period ul, .coaching-ranking { list-style: none; padding: 0; margin: 8px 0; }
+.coaching-period li, .coaching-ranking li { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.coaching-ranking li span { overflow-wrap: anywhere; min-width: 0; }
+.coaching details summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.coaching-goal-fields { border: 1px solid #dde1e6; border-radius: 6px; margin: 0 0 12px; display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+.coaching-goal-fields label { margin: 0; }
+.coaching-tips { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.coaching-tips p { margin: 4px 0 0; }
+.market-intro { color: #5b6572; margin: 0 0 16px; }
+.market details summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.market-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; }
+.market-fields label { min-width: 0; }
+.market-checkbox { display: flex; align-items: center; gap: 6px; }
+.market-checkbox input { width: auto; }
+.market-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.market-item h3 { overflow-wrap: anywhere; }
+.market-item p, .market-followups span { overflow-wrap: anywhere; }
+.market-followups { list-style: none; padding: 0; }
+.market-followups li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #e6e9ee; }
+.copilot-intro { color: #5b6572; margin: 0 0 16px; }
+.copilot textarea { resize: vertical; }
+.copilot details summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.copilot-suggestions { display: flex; flex-wrap: wrap; gap: 8px; }
+.copilot-result li, .copilot-history li { overflow-wrap: anywhere; }
+.copilot-confirm { border-top: 1px solid #dde1e6; margin-top: 12px; padding-top: 12px; }
+.copilot-confirm button, .copilot-history button { margin: 4px 8px 4px 0; }
+.copilot-history { padding-left: 20px; }
+.copilot-history li { padding: 8px 0; }
+.copilot-history small { display: block; color: #5b6572; }
 .calendar-modes { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(135px, 1fr)); overflow-x: auto; border: 1px solid #dde1e6; }
 .calendar-day { min-height: 100px; padding: 8px; border: 1px solid #e6e9ee; overflow-wrap: anywhere; }
@@ -101,6 +142,13 @@ tr.click:hover { background: #f1f5ff; }
 .reminder-list { list-style: none; padding: 0; }
 .reminder-list li { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid #e6e9ee; }
 .reminder-list small { display: block; color: #5b6572; }
+.assistant-widget { position: fixed; right: 16px; bottom: 16px; z-index: 20; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.assistant-panel { width: min(440px, calc(100vw - 32px)); max-height: min(75vh, 760px); overflow-y: auto; box-shadow: 0 8px 30px rgba(0,0,0,.2); }
+.assistant-panel label { display: block; margin: 8px 0; }
+.assistant-panel input, .assistant-panel select, .assistant-panel textarea { width: 100%; }
+.assistant-results { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+.assistant-output p, .assistant-draft-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.assistant-launch { min-height: 44px; }
 @media (max-width: 700px) { .my-day-actions button, .my-day-actions a { min-height: 44px; display: inline-flex; align-items: center; } }
 @media (max-width: 700px) { .manager-quick-actions .btn, .manager-quick-actions button { min-height: 44px; } }
 @media (max-width: 700px) { .platform-timeline li { flex-wrap: wrap; gap: 6px 12px; } .platform-timeline time { flex-basis: 100%; } }

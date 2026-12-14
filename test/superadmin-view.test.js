@@ -30,6 +30,126 @@ function findAll(element, predicate) {
   );
 }
 
+test("copilot uses scoped APIs and requires confirmation before changing a follow-up", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const lead = { id: 8, company: "Example", owner_name: "Alex", stage: "New", value: 100, next_followup: "2026-03-16" };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method, body: options.body });
+      return { ok: true, status: 200, json: async function () {
+        if (url.startsWith("/api/leads?")) return { items: [lead], total: 1 };
+        if (url === "/api/copilot/context") return { today: "2026-03-15", tomorrow: "2026-03-16" };
+        if (url === "/api/copilot/history" && options.method === "GET") return { items: [], total: 0, limit: 25 };
+        if (url === "/api/copilot/history" && options.method === "POST") return { id: 42 };
+        return { ok: true };
+      } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Alex", role: "sales" };
+  context.S.config.features = { AI_COPILOT: true };
+  context.S.view = "copilot";
+  assert.equal(context.copilotIntent("Show overdue leads"), "overdue");
+  assert.equal(context.copilotIntent("Show today's calls"), "calls");
+  assert.equal(context.copilotIntent("Show opportunities closing this month"), "closing_month");
+  assert.equal(context.copilotIntent("Show high-value leads"), "high_value");
+  assert.equal(context.copilotIntent("Show inactive prospects"), "inactive");
+  assert.equal(context.copilotIntent("Do not create follow-up tomorrow"), "unsupported");
+  await context.runCopilot("Create follow-up tomorrow");
+  await context.searchCopilotLeads();
+  assert.equal(requests.filter(function (request) { return request.method === "PATCH" && request.url.startsWith("/api/leads/"); }).length, 0);
+  const choice = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Example · Alex"; })[0];
+  choice.events.click();
+  assert.match(root.textContent, /replace the existing follow-up date/);
+  const confirm = findAll(root, function (node) { return node.tag === "button" && node.textContent === "Confirm follow-up"; })[0];
+  await confirm.events.click();
+  const update = requests.find(function (request) { return request.method === "PATCH" && request.url === "/api/leads/8"; });
+  assert.equal(JSON.parse(update.body).expected_next_followup, "2026-03-16");
+  assert.equal(JSON.parse(update.body).require_open, true);
+  assert.match(root.textContent, /Follow-up saved for Example/);
+});
+
+test("market intelligence displays curated items and creates personal follow-ups", async function () {
+  const root = new Element("root");
+  const requests = [];
+  const item = { id: 8, kind: "event", origin: "manual", title: "Test event", source_url: "https://example.test/event",
+    industry: "Energy", country: "UAE", territory: "", product_category: "", event_date: null, bookmarked: 0 };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method, body: options.body });
+      return { ok: true, status: 200, json: async function () {
+        if (url.startsWith("/api/market/items?")) return { items: [item], page: 1, pages: 1, total: 1 };
+        if (url === "/api/market/followups") return { items: [] };
+        return { id: 1 };
+      } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Alex", role: "sales" };
+  context.S.view = "market";
+  await context.loadMarket(1);
+  assert.match(root.textContent, /Test event/);
+  assert.match(root.textContent, /Create lead from event/);
+  const followupForm = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Save follow-up"); })[0];
+  const date = findAll(followupForm, function (node) { return node.tag === "input" && node.attributes.type === "date"; })[0];
+  date.value = "2026-03-16";
+  await followupForm.events.submit({ preventDefault: function () {} });
+  const posted = requests.find(function (request) { return request.method === "POST"; });
+  assert.equal(posted.url, "/api/market/items/8/followups");
+  assert.equal(JSON.parse(posted.body).due_date, "2026-03-16");
+  assert.match(root.textContent, /Market follow-up created/);
+});
+
+test("coaching displays progress and saves edited personal goals", async function () {
+  const root = new Element("root");
+  const targets = { calls: 10, meetings: 2, followups: 5, tasks: 5, pipeline: 5 };
+  const counts = { calls: 1, meetings: 0, followups: 0, tasks: 0, pipeline: 0 };
+  const report = { score: 2, periods: Object.fromEntries(["day", "week", "month"].map(function (period) {
+    return [period, { from: "2026-03-01", to: "2026-03-04", targets: Object.assign({}, targets), counts: counts }];
+  })), ranking: [{ id: 2, name: "Alex", score: 2, rank: 1 }] };
+  let saved;
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      if (options.method === "PUT") saved = JSON.parse(options.body);
+      return { ok: true, status: 200, json: async function () { return report; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Alex", role: "sales" };
+  context.S.view = "coaching";
+  await context.loadCoaching();
+  assert.match(root.textContent, /Today's productivity score2 \/ 100/);
+  assert.match(root.textContent, /Sales team ranking/);
+  const input = findAll(root, function (node) { return node.tag === "input" && node.attributes.type === "number"; })[0];
+  input.events.input({ target: { value: "7" } });
+  const form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Save personal goals"); })[0];
+  await form.events.submit({ preventDefault: function () {} });
+  assert.equal(saved.goals.day.calls, 7);
+  assert.match(root.textContent, /Coaching goals saved/);
+});
+
 test("Superadmin overview refreshes workspace metrics and reports failed loads", async function () {
   const root = new Element("root");
   let tenants = [
@@ -519,6 +639,55 @@ test("sales can select a recommended prospect and review duplicate warnings", as
   assert.match(root.textContent, /Convert prospect to lead/);
   await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Check for duplicates"; })[0].events.click();
   assert.match(root.textContent, /Potential duplicates.*Example Corp.*company/);
+});
+
+test("floating assistant selects a lead and saves a local draft", async function () {
+  const root = new Element("root");
+  let flag = "enabled";
+  let saved = null;
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      let data;
+      if (url === "/api/sales-assistant/usage") data = { total: saved ? 1 : 0 };
+      else if (url.startsWith("/api/leads?")) data = { items: [{ id: 8, company: "Example", owner_name: "Sales" }] };
+      else if (url === "/api/leads/8") data = { id: 8, company: "Example", industry: "Retail", stage: "New", country: "US", lines: [{ product_name: "Service" }] };
+      else if (url === "/api/leads/8/sales-assistant") { saved = JSON.parse(options.body); data = { outputs: [{ label: "WhatsApp draft", text: "Hello Example" }] }; }
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, headers: { get: function (name) { return name === "X-LeadOx-AI-Copilot" ? flag : null; } },
+        json: async function () { return data; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 3, name: "Sales", email: "sales@example.test", role: "sales" };
+  context.S.config = { currency: "$", features: { AI_COPILOT: true } };
+  context.S.view = "account";
+  context.render();
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Sales Assistant"; })[0].events.click();
+  await new Promise(setImmediate);
+  assert.match(root.textContent, /Local templates, not AI-generated/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Search leads"; })[0].events.click();
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Example · Sales"; })[0].events.click();
+  const panel = findAll(root, function (node) { return node.attributes.id === "sales-assistant-panel"; })[0];
+  const selects = findAll(panel, function (node) { return node.tag === "select"; });
+  selects[0].events.change({ target: { value: "whatsapp" } });
+  findAll(panel, function (node) { return node.tag === "textarea"; })[0].events.input({ target: { value: "slow reporting" } });
+  await findAll(panel, function (node) { return node.tag === "form"; })[0].events.submit({ preventDefault: function () {} });
+  assert.equal(saved.kind, "whatsapp");
+  assert.equal(saved.product, "Service");
+  assert.equal(saved.pain_points, "slow reporting");
+  assert.match(root.textContent, /WhatsApp draftHello Example/);
+  assert.match(root.textContent, /Drafts generated for accessible leads: 1/);
+  flag = "disabled";
+  await context.api("GET", "/api/sales-assistant/usage");
+  assert.doesNotMatch(root.textContent, /Sales Assistant/);
+  assert.equal(context.S.assistant, null);
 });
 
 test("forecasting is removed from tenant views when the server disables it", async function () {

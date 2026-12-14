@@ -8,6 +8,8 @@ const rateLimit = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
 const nodemailer = require("nodemailer");
 const { createReminderService } = require("./reminders");
+const { KINDS: ASSISTANT_KINDS, generateDraft } = require("./sales-assistant");
+const { createCoachingService, METRICS: COACHING_METRICS, PERIODS: COACHING_PERIODS } = require("./coaching");
 const Database = require("better-sqlite3");
 const ExcelJS = require("exceljs");
 
@@ -285,6 +287,53 @@ db.exec([
   "  created_at TEXT NOT NULL",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_activities_lead_type_created ON activities(lead_id, type, created_at);",
+  "CREATE INDEX IF NOT EXISTS idx_activities_actor_created ON activities(user_id, created_at, lead_id);",
+  "CREATE TABLE IF NOT EXISTS market_items (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('news','event','conference','exhibition','tender','procurement')),",
+  "  title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL,",
+  "  industry TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '', territory TEXT NOT NULL DEFAULT '',",
+  "  product_category TEXT NOT NULL DEFAULT '', event_date TEXT,",
+  "  origin TEXT NOT NULL DEFAULT 'manual', external_id TEXT,",
+  "  created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_market_items_tenant_created ON market_items(tenant_id, created_at DESC, id DESC);",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_market_items_external ON market_items(tenant_id, origin, external_id) WHERE external_id IS NOT NULL;",
+  "CREATE TABLE IF NOT EXISTS market_bookmarks (",
+  "  item_id INTEGER NOT NULL REFERENCES market_items(id) ON DELETE CASCADE,",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (item_id,user_id)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS market_followups (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES market_items(id) ON DELETE CASCADE,",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, due_date TEXT NOT NULL,",
+  "  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, completed_at TEXT",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_market_followups_user_due ON market_followups(user_id, completed_at, due_date);",
+  "CREATE TABLE IF NOT EXISTS market_item_leads (",
+  "  item_id INTEGER NOT NULL REFERENCES market_items(id), lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY (item_id,lead_id)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS coaching_goals (",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,",
+  "  period TEXT NOT NULL CHECK (period IN ('day','week','month')),",
+  "  metric TEXT NOT NULL CHECK (metric IN ('calls','meetings','followups','tasks','pipeline')),",
+  "  target INTEGER NOT NULL CHECK (typeof(target) = 'integer' AND target BETWEEN 1 AND 10000),",
+  "  PRIMARY KEY (user_id, period, metric)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS sales_assistant_usage (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  activity_id INTEGER NOT NULL UNIQUE REFERENCES activities(id) ON DELETE CASCADE,",
+  "  kind TEXT NOT NULL, provider TEXT NOT NULL, created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_sales_assistant_usage_tenant_lead ON sales_assistant_usage(tenant_id, lead_id, created_at);",
+  "CREATE TABLE IF NOT EXISTS copilot_history (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, prompt TEXT NOT NULL,",
+  "  intent TEXT NOT NULL, outcome TEXT NOT NULL, recommendation TEXT NOT NULL DEFAULT '',",
+  "  feedback TEXT CHECK (feedback IS NULL OR feedback IN ('helpful','not_helpful')), created_at TEXT NOT NULL",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_copilot_history_user ON copilot_history(tenant_id, user_id, id DESC);",
   "CREATE TABLE IF NOT EXISTS lead_stage_history (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
   "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
@@ -300,6 +349,7 @@ db.exec([
   "  completed_by INTEGER REFERENCES users(id)",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_followup_completions_lead ON followup_completions(lead_id, completed_at);",
+  "CREATE INDEX IF NOT EXISTS idx_followup_completions_actor_created ON followup_completions(completed_by, completed_at, lead_id);",
   "CREATE TABLE IF NOT EXISTS my_day_events (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
   "  assigned_to INTEGER NOT NULL REFERENCES users(id),",
@@ -597,6 +647,7 @@ db.exec([
 
 function now() { return new Date().toISOString(); }
 const reminders = createReminderService(db, { openStages: OPEN_STAGES, transport: smtpTransport, from: smtpFrom });
+const coaching = createCoachingService(db, userScope);
 
 const FEATURE_CATALOG = Object.freeze([
   { code: "AI_COPILOT", name: "AI Copilot", description: "Future AI assistant capabilities.", category: "AI", defaultEnabled: 0 },
@@ -862,6 +913,7 @@ function auth(req, res, next) {
   req.tokenHash = sha(token);
   if (user.role !== "superadmin") {
     res.setHeader("X-LeadOx-Forecasting", featureEnabled(user.tenant_id, "FORECASTING") ? "enabled" : "disabled");
+    res.setHeader("X-LeadOx-AI-Copilot", featureEnabled(user.tenant_id, "AI_COPILOT") ? "enabled" : "disabled");
   }
   next();
 }
@@ -891,7 +943,7 @@ function sessionInfo(u) {
       currency: CURRENCY,
       max_discount: MAX_DISCOUNT,
       territory_management_enabled: TERRITORY_MANAGEMENT_ENABLED,
-      features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING") }
+      features: u.role === "superadmin" ? {} : { FORECASTING: featureEnabled(u.tenant_id, "FORECASTING"), AI_COPILOT: featureEnabled(u.tenant_id, "AI_COPILOT") }
     }
   };
 }
@@ -1728,6 +1780,25 @@ function listLeads(user, query) {
     if (query.open_only !== "true" && query.open_only !== "false") throw new HttpError(400, "open_only must be true or false");
     if (query.open_only === "true") conditions.push("l.stage IN (" + OPEN_STAGE_SQL + ")");
   }
+  const insight = query.insight;
+  if (insight !== undefined) {
+    if (!["overdue", "closing_month", "high_value", "inactive"].includes(insight)) throw new HttpError(400, "Unknown lead insight");
+    const today = now().slice(0, 10);
+    conditions.push("l.stage IN (" + OPEN_STAGE_SQL + ")");
+    if (insight === "overdue") { conditions.push("l.next_followup < ?"); params.push(today); }
+    if (insight === "closing_month") {
+      const monthStart = today.slice(0, 7) + "-01";
+      const nextMonth = new Date(Date.parse(monthStart + "T00:00:00Z"));
+      nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+      conditions.push("l.expected_close_date >= ? AND l.expected_close_date < ?");
+      params.push(monthStart, nextMonth.toISOString().slice(0, 10));
+    }
+    if (insight === "high_value") conditions.push("EXISTS (SELECT 1 FROM lead_lines v WHERE v.lead_id = l.id AND v.qty * v.unit_price > 0)");
+    if (insight === "inactive") {
+      conditions.push("l.updated_at < ?");
+      params.push(new Date(Date.now() - 14 * 86400000).toISOString());
+    }
+  }
 
   const page = positiveInt(query.page, 1, "Page", 1000000);
   const pageSize = positiveInt(query.page_size, 25, "Page size", 100);
@@ -1736,7 +1807,7 @@ function listLeads(user, query) {
   }
   const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
   const total = db.prepare("SELECT COUNT(*) AS count FROM leads l" + whereSql).get(...params).count;
-  const orderSql = query.sort === "followup"
+  const orderSql = insight === "high_value" ? " ORDER BY value DESC, l.id DESC" : query.sort === "followup"
     ? " ORDER BY CASE WHEN l.next_followup IS NULL THEN 1 ELSE 0 END, l.next_followup, l.id DESC"
     : " ORDER BY l.updated_at DESC, l.id DESC";
   const leads = db.prepare(
@@ -1911,7 +1982,7 @@ function managerDashboard(user) {
   const base = "WITH scoped AS (SELECT l.*, " +
     "COALESCE((SELECT SUM(ll.qty * ll.unit_price) FROM lead_lines ll WHERE ll.lead_id = l.id), 0) AS value, " +
     "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type IN ('call','email','meeting')) AS last_contact, " +
-    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id) AS last_activity " +
+    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type <> 'assistant_draft') AS last_activity " +
     "FROM leads l WHERE " + visibility.sql + ") ";
   const open = "stage IN (" + OPEN_STAGE_SQL + ")";
   const totals = db.prepare(base +
@@ -2858,6 +2929,13 @@ app.get("/api/calendar", auth, h(function (req, res) {
     events.push({ id: "event:" + event.id, type: event.kind, lead_id: event.lead_id, company: event.company,
       owner: event.owner_name, due_at: event.due_at, all_day: event.due_at.length === 10 });
   });
+  db.prepare(
+    "SELECT f.id, f.due_date, m.title FROM market_followups f JOIN market_items m ON m.id = f.item_id " +
+    "WHERE f.user_id = ? AND m.tenant_id = ? AND f.completed_at IS NULL AND f.due_date BETWEEN ? AND ?"
+  ).all(req.user.id, req.user.tenant_id, from, to).forEach(function (event) {
+    events.push({ id: "market:" + event.id, type: "market_followup", lead_id: null, company: event.title,
+      owner: req.user.name, due_at: event.due_date, all_day: true });
+  });
   events.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.id.localeCompare(b.id); });
   res.json({ from: from, to: to, timezone: "UTC", events: events });
 }));
@@ -2909,7 +2987,7 @@ function myDayTasks(user) {
   const leads = db.prepare(
     "SELECT l.id, l.company, l.phone, l.email, l.next_followup, l.expected_close_date, l.updated_at, " +
     "COALESCE((SELECT SUM(qty * unit_price) FROM lead_lines WHERE lead_id = l.id), 0) AS value, " +
-    "(SELECT MAX(created_at) FROM activities WHERE lead_id = l.id AND NOT (type = 'task' AND note LIKE 'My Day %')) AS last_activity " +
+    "(SELECT MAX(created_at) FROM activities WHERE lead_id = l.id AND type <> 'assistant_draft' AND NOT (type = 'task' AND note LIKE 'My Day %')) AS last_activity " +
     "FROM leads l WHERE l.tenant_id = ? AND l.owner_id = ? AND l.stage IN (" + OPEN_STAGE_SQL + ")"
   ).all(user.tenant_id, user.id);
   const byId = new Map(leads.map(function (lead) { return [lead.id, lead]; }));
@@ -3042,6 +3120,107 @@ app.get("/api/manager/dashboard", auth, h(function (req, res) {
   if (req.user.role !== "manager") throw new HttpError(403, "Sales managers only");
   res.json(managerDashboard(req.user));
 }));
+const MARKET_KINDS = ["news", "event", "conference", "exhibition", "tender", "procurement"];
+function marketItem(user, id) {
+  const item = db.prepare("SELECT * FROM market_items WHERE id = ? AND tenant_id = ?").get(id, user.tenant_id);
+  if (!item) throw new HttpError(404, "Market item not found");
+  return item;
+}
+
+app.get("/api/market/items", auth, h(function (req, res) {
+  const page = positiveInt(req.query.page, 1, "Page", 1000000);
+  const pageSize = positiveInt(req.query.page_size, 25, "Page size", 100);
+  const where = ["m.tenant_id = ?"], params = [req.user.tenant_id];
+  ["kind", "industry", "country", "territory", "product_category"].forEach(function (key) {
+    const value = str(req.query[key], 100);
+    if (value) { where.push("m." + key + " = ? COLLATE NOCASE"); params.push(value); }
+  });
+  if (req.query.bookmarked !== undefined && !["true", "false"].includes(req.query.bookmarked)) throw new HttpError(400, "Invalid bookmark filter");
+  if (req.query.bookmarked === "true") {
+    where.push("EXISTS (SELECT 1 FROM market_bookmarks b WHERE b.item_id = m.id AND b.user_id = ?)");
+    params.push(req.user.id);
+  }
+  const clause = where.join(" AND ");
+  const total = db.prepare("SELECT COUNT(*) AS n FROM market_items m WHERE " + clause).get(...params).n;
+  const items = db.prepare(
+    "SELECT m.id, m.kind, m.title, m.summary, m.source_url, m.industry, m.country, m.territory, m.product_category, m.event_date, " +
+    "m.origin, m.created_at, EXISTS (SELECT 1 FROM market_bookmarks b WHERE b.item_id = m.id AND b.user_id = ?) AS bookmarked " +
+    "FROM market_items m WHERE " + clause + " ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?"
+  ).all(req.user.id, ...params, pageSize, (page - 1) * pageSize);
+  res.json({ items: items, total: total, page: page, pages: Math.ceil(total / pageSize) });
+}));
+
+app.post("/api/market/items", auth, h(function (req, res) {
+  const b = bodyObject(req);
+  if (!MARKET_KINDS.includes(b.kind)) throw new HttpError(400, "Select a valid market item type");
+  const title = str(b.title, 200);
+  if (!title) throw new HttpError(400, "Title is required");
+  if (typeof b.source_url !== "string" || b.source_url.length > 2048) throw new HttpError(400, "A valid HTTPS source URL is required");
+  let url;
+  try { url = new URL(b.source_url.trim()); } catch (error) { throw new HttpError(400, "A valid HTTPS source URL is required"); }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password) throw new HttpError(400, "A valid HTTPS source URL is required");
+  const date = dateOrNull(b.event_date);
+  const result = db.prepare(
+    "INSERT INTO market_items (tenant_id,kind,title,summary,source_url,industry,country,territory,product_category,event_date,created_by,created_at) " +
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+  ).run(req.user.tenant_id, b.kind, title, str(b.summary, 1000), url.href, str(b.industry, 100), str(b.country, 100),
+    str(b.territory, 100), str(b.product_category, 100), date, req.user.id, now());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+}));
+
+app.put("/api/market/items/:id/bookmark", auth, h(function (req, res) {
+  marketItem(req.user, idParam(req));
+  db.prepare("INSERT OR IGNORE INTO market_bookmarks (item_id,user_id,created_at) VALUES (?,?,?)").run(idParam(req), req.user.id, now());
+  res.json({ bookmarked: true });
+}));
+app.delete("/api/market/items/:id/bookmark", auth, h(function (req, res) {
+  marketItem(req.user, idParam(req));
+  db.prepare("DELETE FROM market_bookmarks WHERE item_id = ? AND user_id = ?").run(idParam(req), req.user.id);
+  res.json({ bookmarked: false });
+}));
+
+app.get("/api/market/followups", auth, h(function (req, res) {
+  const items = db.prepare(
+    "SELECT f.id, f.item_id, f.due_date, f.note, m.title FROM market_followups f " +
+    "JOIN market_items m ON m.id = f.item_id WHERE f.user_id = ? AND m.tenant_id = ? AND f.completed_at IS NULL " +
+    "ORDER BY f.due_date, f.id LIMIT 100"
+  ).all(req.user.id, req.user.tenant_id);
+  res.json({ items: items, limit: 100 });
+}));
+app.post("/api/market/items/:id/followups", auth, h(function (req, res) {
+  marketItem(req.user, idParam(req));
+  const b = bodyObject(req), due = dateOrNull(b.due_date);
+  if (!due) throw new HttpError(400, "Follow-up date is required");
+  const result = db.prepare("INSERT INTO market_followups (item_id,user_id,due_date,note,created_at) VALUES (?,?,?,?,?)")
+    .run(idParam(req), req.user.id, due, str(b.note, 500), now());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+}));
+app.patch("/api/market/followups/:id", auth, h(function (req, res) {
+  const result = db.prepare(
+    "UPDATE market_followups SET completed_at = ? WHERE id = ? AND user_id = ? AND completed_at IS NULL " +
+    "AND item_id IN (SELECT id FROM market_items WHERE tenant_id = ?)"
+  ).run(now(), idParam(req), req.user.id, req.user.tenant_id);
+  if (!result.changes) throw new HttpError(404, "Follow-up not found");
+  res.json({ ok: true });
+}));
+
+app.get("/api/coaching", auth, h(function (req, res) {
+  res.json(coaching.report(req.user));
+}));
+app.put("/api/coaching/goals", auth, h(function (req, res) {
+  const body = bodyObject(req);
+  const goals = body.goals;
+  if (!goals || typeof goals !== "object" || Array.isArray(goals)) throw new HttpError(400, "Provide all coaching goals");
+  COACHING_PERIODS.forEach(function (period) {
+    if (!goals[period] || typeof goals[period] !== "object" || Array.isArray(goals[period])) throw new HttpError(400, "Provide all coaching goals");
+    COACHING_METRICS.forEach(function (metric) {
+      const target = goals[period][metric];
+      if (!Number.isSafeInteger(target) || target < 1 || target > 10000) throw new HttpError(400, "Each goal must be a whole number from 1 to 10000");
+    });
+  });
+  coaching.saveGoals(req.user, goals);
+  res.json(coaching.report(req.user));
+}));
 app.get("/api/forecast", auth, h(function (req, res) {
   if (!featureEnabled(req.user.tenant_id, "FORECASTING")) {
     throw new HttpError(403, "Forecasting is not enabled for this workspace", { code: "FEATURE_DISABLED", feature: "FORECASTING" });
@@ -3147,8 +3326,113 @@ app.get("/api/leads/:id", auth, h(function (req, res) {
   res.json(lead);
 }));
 
+function requireSalesAssistant(user) {
+  if (!featureEnabled(user.tenant_id, "AI_COPILOT")) {
+    throw new HttpError(403, "Sales Assistant is not enabled for this workspace", { code: "FEATURE_DISABLED", feature: "AI_COPILOT" });
+  }
+}
+
+const COPILOT_INTENTS = ["overdue", "calls", "closing_month", "create_followup", "high_value", "inactive", "unsupported"];
+const COPILOT_RECOMMENDATIONS = ["", "overdue", "calls", "closing_month", "create_followup", "high_value", "inactive"];
+function copilotDates() {
+  const today = now().slice(0, 10);
+  return { today: today, tomorrow: new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10) };
+}
+app.get("/api/copilot/context", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  res.json(copilotDates());
+}));
+app.get("/api/copilot/history", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  const items = db.prepare("SELECT id, prompt, intent, outcome, recommendation, feedback, created_at FROM copilot_history " +
+    "WHERE tenant_id = ? AND user_id = ? ORDER BY id DESC LIMIT 25").all(req.user.tenant_id, req.user.id);
+  const usage = db.prepare("SELECT intent, COUNT(*) AS count FROM copilot_history WHERE tenant_id = ? AND user_id = ? GROUP BY intent ORDER BY intent")
+    .all(req.user.tenant_id, req.user.id);
+  res.json({ items: items, total: usage.reduce(function (sum, row) { return sum + row.count; }, 0), by_intent: usage, limit: 25 });
+}));
+app.post("/api/copilot/history", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  const b = bodyObject(req);
+  if (typeof b.prompt !== "string" || !b.prompt.trim() || b.prompt.trim().length > 500) throw new HttpError(400, "Prompt must contain 1 to 500 characters");
+  if (!COPILOT_INTENTS.includes(b.intent) || !["shown", "needs_confirmation", "failed", "unsupported"].includes(b.outcome) ||
+      !COPILOT_RECOMMENDATIONS.includes(b.recommendation)) throw new HttpError(400, "Invalid command record");
+  if ((b.outcome === "needs_confirmation" && b.intent !== "create_followup") ||
+      (b.outcome === "unsupported" && b.intent !== "unsupported")) throw new HttpError(400, "Invalid command outcome");
+  const result = db.prepare("INSERT INTO copilot_history (tenant_id,user_id,prompt,intent,outcome,recommendation,created_at) VALUES (?,?,?,?,?,?,?)")
+    .run(req.user.tenant_id, req.user.id, b.prompt.trim(), b.intent, b.outcome, b.recommendation, now());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+}));
+app.patch("/api/copilot/history/:id", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  const id = idParam(req), b = bodyObject(req);
+  const entry = db.prepare("SELECT intent,outcome FROM copilot_history WHERE id = ? AND tenant_id = ? AND user_id = ?")
+    .get(id, req.user.tenant_id, req.user.id);
+  if (!entry) throw new HttpError(404, "Command record not found");
+  if (b.feedback === undefined && b.outcome === undefined) throw new HttpError(400, "Provide feedback or an outcome");
+  if (b.feedback !== undefined && !["helpful", "not_helpful"].includes(b.feedback)) throw new HttpError(400, "Invalid feedback");
+  if (b.outcome !== undefined && (entry.intent !== "create_followup" || entry.outcome !== "needs_confirmation" ||
+      !["completed", "failed"].includes(b.outcome))) throw new HttpError(400, "Invalid outcome change");
+  db.prepare("UPDATE copilot_history SET feedback = COALESCE(?, feedback), outcome = COALESCE(?, outcome) WHERE id = ? AND tenant_id = ? AND user_id = ?")
+    .run(b.feedback === undefined ? null : b.feedback, b.outcome === undefined ? null : b.outcome, id, req.user.tenant_id, req.user.id);
+  res.json({ ok: true });
+}));
+
+app.get("/api/sales-assistant/usage", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  const scope = userScope(req.user, "l");
+  const rows = db.prepare("SELECT u.kind, COUNT(*) AS count FROM sales_assistant_usage u " +
+    "JOIN leads l ON l.id = u.lead_id AND l.tenant_id = u.tenant_id WHERE " + scope.sql +
+    " GROUP BY u.kind ORDER BY u.kind").all(...scope.params);
+  res.json({ total: rows.reduce(function (sum, row) { return sum + row.count; }, 0), by_kind: rows });
+}));
+
+app.post("/api/leads/:id/sales-assistant", auth, h(function (req, res) {
+  requireSalesAssistant(req.user);
+  const lead = fetchLeads(req.user, idParam(req))[0];
+  if (!lead) throw new HttpError(404, "Lead not found");
+  const body = bodyObject(req);
+  if (!ASSISTANT_KINDS.includes(body.kind)) throw new HttpError(400, "Select a valid draft type");
+  function field(name, fallback, max, required) {
+    const raw = body[name] === undefined ? fallback : body[name];
+    if (typeof raw !== "string" || raw.trim().length > max || (required && !raw.trim())) {
+      throw new HttpError(400, name + " must be " + (required ? "nonempty and " : "") + "at most " + max + " characters");
+    }
+    return raw.trim();
+  }
+  const input = {
+    company: field("company", lead.company, 200, true),
+    industry: field("industry", lead.industry, 200, false),
+    product: field("product", "", 200, true),
+    country: field("country", lead.country, 100, false),
+    stage: field("stage", lead.stage, 30, true),
+    pain_points: field("pain_points", "", 500, true)
+  };
+  if (!STAGES.includes(input.stage)) throw new HttpError(400, "Select a valid lead stage");
+  const outputs = generateDraft(body.kind, input);
+  const stamp = now();
+  let activityId;
+  try {
+    activityId = db.transaction(function () {
+      const result = db.prepare("INSERT INTO activities (lead_id, user_id, type, note, created_at) VALUES (?, ?, 'assistant_draft', ?, ?)")
+        .run(lead.id, req.user.id, outputs.map(function (item) { return item.label + "\n" + item.text; }).join("\n\n"), stamp);
+      db.prepare("INSERT INTO sales_assistant_usage (tenant_id, user_id, lead_id, activity_id, kind, provider, created_at) VALUES (?, ?, ?, ?, ?, 'local-template', ?)")
+        .run(req.user.tenant_id, req.user.id, lead.id, result.lastInsertRowid, body.kind, stamp);
+      return Number(result.lastInsertRowid);
+    })();
+  } catch (error) {
+    throw new Error("Unable to save assistant draft and usage", { cause: error });
+  }
+  res.status(201).json({ provider: "local-template", activity_id: activityId, outputs: outputs });
+}));
+
 app.post("/api/leads", auth, h(function (req, res) {
   const b = bodyObject(req);
+  let marketSource = null;
+  if (b.market_item_id !== undefined && b.market_item_id !== null) {
+    if (!Number.isSafeInteger(b.market_item_id) || b.market_item_id <= 0) throw new HttpError(400, "Invalid market item");
+    marketSource = marketItem(req.user, b.market_item_id);
+    if (!["event", "conference", "exhibition"].includes(marketSource.kind)) throw new HttpError(400, "Select an event, conference or exhibition");
+  }
   const f = readLeadFields(b, null);
   const ownerId = b.owner_id !== undefined ? checkOwner(b.owner_id, req.user) : req.user.id;
   const customerRecordId = customerRecordIdFor(b.customer_record_id, req.user, ownerId, null);
@@ -3169,6 +3453,11 @@ app.post("/api/leads", auth, h(function (req, res) {
       territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
     insertLines(info.lastInsertRowid, lines);
     logActivity(info.lastInsertRowid, req.user.id, "note", "Lead created");
+    if (marketSource) {
+      db.prepare("INSERT INTO market_item_leads (item_id,lead_id,created_by,created_at) VALUES (?,?,?,?)")
+        .run(marketSource.id, info.lastInsertRowid, req.user.id, stamp);
+      logActivity(info.lastInsertRowid, req.user.id, "note", "Market event source: " + marketSource.title);
+    }
     recordStageTransition(info.lastInsertRowid, null, f.stage, req.user.id, stamp);
     recordManagerAssignment(info.lastInsertRowid, ownerId, req.user, stamp);
     logManagerDiscountApprovals(info.lastInsertRowid, req.user.id, lines);
@@ -3182,6 +3471,28 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const cur = db.prepare("SELECT * FROM leads WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
   if (!cur || !canAccessLead(req.user, cur.owner_id)) throw new HttpError(404, "Lead not found");
   const b = bodyObject(req);
+  if (b.copilot !== undefined && b.copilot !== true) throw new HttpError(400, "Invalid Copilot request");
+  if (b.copilot === true) {
+    requireSalesAssistant(req.user);
+    if (Object.keys(b).some(function (key) { return !["copilot", "next_followup", "expected_next_followup", "require_open"].includes(key); }) ||
+        !Object.prototype.hasOwnProperty.call(b, "expected_next_followup") || b.require_open !== true) {
+      throw new HttpError(400, "Invalid Copilot follow-up request");
+    }
+    const expected = b.expected_next_followup;
+    if (expected !== null && (typeof expected !== "string" || !dateOrNull(expected))) throw new HttpError(400, "Invalid expected follow-up date");
+    const due = dateOrNull(b.next_followup);
+    if (!due) throw new HttpError(400, "A follow-up date is required");
+    db.transaction(function () {
+      if (due !== copilotDates().tomorrow) throw new HttpError(409, "The UTC date changed; run the command again");
+      const scope = userScope(req.user, "leads");
+      const changed = db.prepare("UPDATE leads SET next_followup = ?, updated_at = ? WHERE id = ? AND tenant_id = ? " +
+        "AND owner_id = ? AND next_followup IS ? AND stage IN (" + OPEN_STAGE_SQL + ") AND " + scope.sql)
+        .run(due, now(), id, req.user.tenant_id, cur.owner_id, expected, ...scope.params);
+      if (!changed.changes) throw new HttpError(409, "Lead or follow-up changed; review it again");
+      logActivity(id, req.user.id, "lead_update", "Lead updated");
+    })();
+    return res.json(fetchLeads(req.user, id)[0]);
+  }
   const f = readLeadFields(b, cur);
   let ownerId = cur.owner_id;
   if (b.owner_id !== undefined) ownerId = checkOwner(b.owner_id, req.user);

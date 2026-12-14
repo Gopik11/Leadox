@@ -294,6 +294,39 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   });
   assert.equal(managerLogin.status, 200);
   const managerCookie = managerLogin.headers.get("set-cookie").split(";")[0];
+  const personalMarketItem = await request("/api/market/items", "POST", {
+    kind: "news", title: "Team market update", source_url: "https://example.test/news"
+  }, cookie);
+  assert.equal(personalMarketItem.status, 201);
+  const personalMarketId = (await json(personalMarketItem)).id;
+  assert.equal((await request("/api/market/items/" + personalMarketId + "/bookmark", "PUT", undefined, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/market/items?bookmarked=true", "GET", undefined, managerCookie))).total, 0);
+  assert.equal((await json(await request("/api/market/items?bookmarked=true", "GET", undefined, salesCookie))).total, 1);
+  const personalMarketFollowup = await request("/api/market/items/" + personalMarketId + "/followups", "POST",
+    { due_date: "2026-03-16" }, salesCookie);
+  assert.equal(personalMarketFollowup.status, 201);
+  const personalMarketFollowupId = (await json(personalMarketFollowup)).id;
+  assert.equal((await json(await request("/api/market/followups", "GET", undefined, managerCookie))).items.length, 0);
+  assert.equal((await request("/api/market/followups/" + personalMarketFollowupId, "PATCH", {}, managerCookie)).status, 404);
+  assert.equal((await request("/api/market/followups/" + personalMarketFollowupId, "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await request("/api/leads", "POST", { company: "Not an event", market_item_id: personalMarketId,
+    lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] }, salesCookie)).status, 400);
+  assert.equal((await request("/api/market/items/" + personalMarketId + "/bookmark", "DELETE", undefined, salesCookie)).status, 200);
+  assert.equal((await request("/api/coaching")).status, 401);
+  const coachingBefore = await json(await request("/api/coaching", "GET", undefined, salesCookie));
+  assert.ok(coachingBefore.ranking.some(function (member) { return member.id === salesUser.id; }));
+  assert.ok(!coachingBefore.ranking.some(function (member) { return member.id === outsider.id; }));
+  const personalGoals = Object.fromEntries(["day", "week", "month"].map(function (period) {
+    return [period, { calls: 2, meetings: 2, followups: 2, tasks: 2, pipeline: 2 }];
+  }));
+  assert.equal((await request("/api/coaching/goals", "PUT", { goals: personalGoals }, salesCookie)).status, 200);
+  const invalidGoals = structuredClone(personalGoals);
+  invalidGoals.month.calls = 0;
+  assert.equal((await request("/api/coaching/goals", "PUT", { goals: invalidGoals }, salesCookie)).status, 400);
+  const coachingAfter = await json(await request("/api/coaching", "GET", undefined, salesCookie));
+  assert.equal(coachingAfter.periods.month.targets.calls, 2);
+  const managerCoaching = await json(await request("/api/coaching", "GET", undefined, managerCookie));
+  assert.notEqual(managerCoaching.periods.day.targets.calls, 2);
   assert.equal((await request("/api/superadmin/activity", "GET", undefined, managerCookie)).status, 403);
   assert.equal((await request("/api/superadmin/features", "GET", undefined, managerCookie)).status, 403);
   const team = await json(await request("/api/team", "GET", undefined, managerCookie));
@@ -1101,6 +1134,7 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   const superMe = await json(await request("/api/me", "GET", undefined, superCookie));
   assert.equal(superMe.user.role, "superadmin");
   assert.equal((await request("/api/leads", "GET", undefined, superCookie)).status, 403);
+  assert.equal((await request("/api/coaching", "GET", undefined, superCookie)).status, 403);
 
   const createdTenantResponse = await request("/api/superadmin/tenants", "POST", {
     name: "Northwind Workspace",
@@ -1161,6 +1195,42 @@ test("isolates tenant data, provisions one-time tenant admin access, and suspend
   }, defaultCookie);
   assert.equal(defaultProductResponse.status, 201);
   const defaultProduct = await json(defaultProductResponse);
+  assert.equal((await request("/api/market/items")).status, 401);
+  assert.equal((await request("/api/market/items", "GET", undefined, superCookie)).status, 403);
+  assert.equal((await request("/api/market/items", "POST", {
+    kind: "event", title: "Unsafe", source_url: "javascript:alert(1)"
+  }, defaultCookie)).status, 400);
+  const marketCreate = await request("/api/market/items", "POST", {
+    kind: "exhibition", title: "Sample trade exhibition", source_url: "https://example.test/event",
+    industry: "Energy", country: "United Arab Emirates", territory: "Abu Dhabi", product_category: "Services", event_date: "2026-03-15"
+  }, defaultCookie);
+  assert.equal(marketCreate.status, 201);
+  const marketId = (await json(marketCreate)).id;
+  const marketPath = "/api/market/items/" + marketId;
+  assert.equal((await json(await request("/api/market/items?industry=energy&country=United%20Arab%20Emirates&territory=Abu%20Dhabi&product_category=Services", "GET", undefined, defaultCookie))).total, 1);
+  assert.equal((await json(await request("/api/market/items?industry=other", "GET", undefined, defaultCookie))).total, 0);
+  assert.equal((await json(await request("/api/market/items", "GET", undefined, tenantCookie))).total, 0);
+  assert.equal((await request(marketPath + "/bookmark", "PUT", undefined, tenantCookie)).status, 404);
+  assert.equal((await request(marketPath + "/bookmark", "PUT", undefined, defaultCookie)).status, 200);
+  assert.equal((await json(await request("/api/market/items?bookmarked=true", "GET", undefined, defaultCookie))).total, 1);
+  const followupResponse = await request(marketPath + "/followups", "POST", { due_date: "2026-03-16", note: "Review source" }, defaultCookie);
+  assert.equal(followupResponse.status, 201);
+  const marketFollowupId = (await json(followupResponse)).id;
+  assert.equal((await json(await request("/api/market/followups", "GET", undefined, tenantCookie))).items.length, 0);
+  assert.equal((await request("/api/market/followups/" + marketFollowupId, "PATCH", {}, tenantCookie)).status, 404);
+  const marketCalendar = await json(await request("/api/calendar?from=2026-03-01&to=2026-03-31", "GET", undefined, defaultCookie));
+  assert.ok(marketCalendar.events.some(function (event) { return event.type === "market_followup" && event.id === "market:" + marketFollowupId; }));
+  const linkedLead = await request("/api/leads", "POST", { company: "Market Event Prospect", market_item_id: marketId,
+    lines: [{ product_id: defaultProduct.id, qty: 1, unit_price: 100 }] }, defaultCookie);
+  assert.equal(linkedLead.status, 201);
+  const linkedLeadId = (await json(linkedLead)).id;
+  const inspectMarketDb = new Database(dbPath, { readonly: true });
+  try {
+    assert.equal(inspectMarketDb.prepare("SELECT COUNT(*) AS n FROM market_item_leads WHERE item_id = ? AND lead_id = ?").get(marketId, linkedLeadId).n, 1);
+  } finally { inspectMarketDb.close(); }
+  assert.equal((await request("/api/leads", "POST", { company: "Cross-tenant Market Prospect", market_item_id: marketId }, tenantCookie)).status, 404);
+  assert.equal((await request("/api/market/followups/" + marketFollowupId, "PATCH", {}, defaultCookie)).status, 200);
+  assert.equal((await json(await request("/api/market/followups", "GET", undefined, defaultCookie))).items.length, 0);
 
   const tenantProductResponse = await request("/api/products", "POST", {
     code: sharedCode, name: "Northwind Tenant Product", price: 175
@@ -1774,6 +1844,113 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   assert.equal((await request("/api/forecast?period=month", "GET", undefined, betaCookie)).status, 200);
   const alphaMe = await json(await request("/api/me", "GET", undefined, alphaCookie));
   assert.equal(alphaMe.config.features.FORECASTING, false);
+  assert.equal(alphaMe.config.features.AI_COPILOT, true);
+  const alphaProduct = await json(await request("/api/products", "POST", {
+    code: "ASSISTANT", name: "Sample service", price: 100, active: true
+  }, alphaCookie));
+  const alphaLead = await json(await request("/api/leads", "POST", {
+    company: "Assistant Example", industry: "Retail", country: "UAE",
+    lines: [{ product_id: alphaProduct.id, qty: 1, unit_price: 100 }]
+  }, alphaCookie));
+  const betaProduct = await json(await request("/api/products", "POST", { code: "BETA-ASSISTANT", name: "Beta service", price: 100 }, betaCookie));
+  const betaLead = await json(await request("/api/leads", "POST", { company: "Beta Assistant Lead",
+    lines: [{ product_id: betaProduct.id, qty: 1, unit_price: 100 }] }, betaCookie));
+  const salesCreate = await request("/api/users", "POST", {
+    name: "Assistant Sales", email: "assistant-sales@example.test", role: "sales", password: "assistant-test-password"
+  }, alphaCookie);
+  assert.equal(salesCreate.status, 201);
+  const assistantSales = await json(salesCreate);
+  const sessionDb = new Database(dbPath);
+  const token = crypto.randomBytes(32).toString("hex");
+  sessionDb.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+    .run(crypto.createHash("sha256").update(token).digest("hex"), assistantSales.id, Date.now() + 3600000);
+  sessionDb.close();
+  const assistantSalesCookie = "sid=" + token;
+  assert.equal((await request("/api/copilot/history")).status, 401);
+  assert.equal((await request("/api/copilot/history", "GET", undefined, superCookie)).status, 403);
+  assert.equal((await request("/api/copilot/history", "GET", undefined, betaCookie)).status, 403);
+  const commandRecord = { prompt: "Create follow-up tomorrow", intent: "create_followup", outcome: "needs_confirmation", recommendation: "overdue" };
+  assert.equal((await request("/api/copilot/history", "POST", Object.assign({}, commandRecord, { prompt: "x".repeat(501) }), alphaCookie)).status, 400);
+  const commandResponse = await request("/api/copilot/history", "POST", commandRecord, alphaCookie);
+  assert.equal(commandResponse.status, 201);
+  const commandId = (await json(commandResponse)).id;
+  assert.equal((await json(await request("/api/copilot/history", "GET", undefined, assistantSalesCookie))).total, 0);
+  assert.equal((await request("/api/copilot/history/" + commandId, "PATCH", { feedback: "helpful" }, assistantSalesCookie)).status, 404);
+  assert.equal((await request("/api/copilot/history/" + commandId, "PATCH", { feedback: "helpful", outcome: "completed" }, alphaCookie)).status, 200);
+  const commandHistory = await json(await request("/api/copilot/history", "GET", undefined, alphaCookie));
+  assert.equal(commandHistory.total, 1);
+  assert.equal(commandHistory.items[0].feedback, "helpful");
+  assert.equal(commandHistory.items[0].outcome, "completed");
+  assert.equal((await request("/api/copilot/history/" + commandId, "PATCH", { outcome: "completed" }, alphaCookie)).status, 400);
+  const lowerValueLead = await json(await request("/api/leads", "POST", {
+    company: "Lower Value Prospect", lines: [{ product_id: alphaProduct.id, qty: 1, unit_price: 50 }]
+  }, alphaCookie));
+  const today = new Date();
+  const yesterday = new Date(today.getTime() - 86400000).toISOString().slice(0, 10);
+  const monthStart = today.toISOString().slice(0, 7) + "-01";
+  const tomorrow = new Date(Date.parse(today.toISOString().slice(0, 10) + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", { next_followup: yesterday, expected_close_date: monthStart }, alphaCookie)).status, 200);
+  const copilotDb = new Database(dbPath);
+  copilotDb.prepare("UPDATE leads SET updated_at = ? WHERE id = ?").run(new Date(today.getTime() - 15 * 86400000).toISOString(), alphaLead.id);
+  copilotDb.close();
+  for (const insight of ["overdue", "closing_month", "high_value", "inactive"]) {
+    const scoped = await json(await request("/api/leads?insight=" + insight, "GET", undefined, alphaCookie));
+    assert.ok(scoped.items.some(function (lead) { return lead.id === alphaLead.id; }), insight);
+    assert.ok(!scoped.items.some(function (lead) { return lead.id === betaLead.id; }), insight);
+    assert.equal((await json(await request("/api/leads?insight=" + insight, "GET", undefined, assistantSalesCookie))).total, 0);
+  }
+  const valueRanking = await json(await request("/api/leads?insight=high_value", "GET", undefined, alphaCookie));
+  assert.deepEqual(valueRanking.items.map(function (lead) { return lead.id; }), [alphaLead.id, lowerValueLead.id]);
+  assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
+    copilot: true, next_followup: tomorrow, expected_next_followup: null, require_open: true
+  }, alphaCookie)).status, 409);
+  assert.equal((await json(await request("/api/leads/" + alphaLead.id, "GET", undefined, alphaCookie))).next_followup, yesterday);
+  assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
+    copilot: true, next_followup: monthStart, expected_next_followup: yesterday, require_open: true
+  }, alphaCookie)).status, 409);
+  assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
+    copilot: true, next_followup: tomorrow, expected_next_followup: yesterday, require_open: true
+  }, alphaCookie)).status, 200);
+  const draftUrl = "/api/leads/" + alphaLead.id + "/sales-assistant";
+  const draftInput = { kind: "elevator_pitch", product: "Sample service", pain_points: "manual reporting" };
+  assert.equal((await request(draftUrl, "POST", draftInput)).status, 401);
+  assert.equal((await request(draftUrl, "POST", draftInput, superCookie)).status, 403);
+  assert.equal((await request(draftUrl, "POST", draftInput, betaCookie)).status, 403);
+  assert.equal((await request(draftUrl, "POST", draftInput, assistantSalesCookie)).status, 404);
+  assert.equal((await request("/api/leads/" + betaLead.id + "/sales-assistant", "POST", draftInput, alphaCookie)).status, 404);
+  assert.equal((await json(await request("/api/sales-assistant/usage", "GET", undefined, assistantSalesCookie))).total, 0);
+  assert.equal((await request(draftUrl, "POST", { kind: "other", product: "x", pain_points: "y" }, alphaCookie)).status, 400);
+  assert.equal((await request(draftUrl, "POST", { kind: "elevator_pitch", product: "", pain_points: "y" }, alphaCookie)).status, 400);
+  const pitchResponse = await request(draftUrl, "POST", draftInput, alphaCookie);
+  assert.equal(pitchResponse.status, 201);
+  const pitch = await json(pitchResponse);
+  assert.equal(pitch.provider, "local-template");
+  assert.deepEqual(pitch.outputs.map(function (item) { return item.label; }), ["30-second pitch", "60-second pitch"]);
+  assert.ok(pitch.outputs[0].text.split(/\s+/).length >= 55 && pitch.outputs[0].text.split(/\s+/).length <= 85);
+  assert.ok(pitch.outputs[1].text.split(/\s+/).length >= 110 && pitch.outputs[1].text.split(/\s+/).length <= 155);
+  for (const kind of ["introduction_email", "followup_email", "proposal_reminder", "meeting_request", "whatsapp"]) {
+    const response = await request(draftUrl, "POST", { kind: kind, product: "Sample service", pain_points: "manual reporting" }, alphaCookie);
+    assert.equal(response.status, 201);
+    const draft = await json(response);
+    assert.ok(draft.outputs.every(function (output) { return output.text.includes("manual reporting"); }));
+    if (kind === "meeting_request") assert.ok(draft.outputs.some(function (output) { return output.label === "Meeting opener"; }));
+  }
+  const savedLead = await json(await request("/api/leads/" + alphaLead.id, "GET", undefined, alphaCookie));
+  const savedDraft = savedLead.activities.find(function (activity) { return activity.id === pitch.activity_id; });
+  assert.equal(savedDraft.type, "assistant_draft");
+  assert.ok(savedDraft.note.includes(pitch.outputs[0].text));
+  assert.ok(savedDraft.note.includes(pitch.outputs[1].text));
+  assert.equal((await json(await request("/api/sales-assistant/usage", "GET", undefined, alphaCookie))).total, 6);
+  const assistantDb = new Database(dbPath);
+  try {
+    const before = assistantDb.prepare("SELECT COUNT(*) AS n FROM activities WHERE lead_id = ?").get(alphaLead.id).n;
+    assistantDb.exec("CREATE TRIGGER test_assistant_usage_failure BEFORE INSERT ON sales_assistant_usage BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    assert.equal((await request(draftUrl, "POST", draftInput, alphaCookie)).status, 500);
+    assert.equal(assistantDb.prepare("SELECT COUNT(*) AS n FROM activities WHERE lead_id = ?").get(alphaLead.id).n, before);
+  } finally {
+    assistantDb.exec("DROP TRIGGER IF EXISTS test_assistant_usage_failure");
+    assistantDb.close();
+  }
   const target = await json(await request("/api/targets/" + new Date().getFullYear(), "GET", undefined, alphaCookie));
   assert.equal(target.totals.weighted_forecast, null);
   assert.ok(target.months.every(function (month) { return month.weighted_forecast === null; }));
@@ -1801,8 +1978,14 @@ test("manages inherited tenant features with atomic audit, activity, and forecas
   assert.deepEqual(await json(await request(url, "PATCH", { features: [
     { code: "AI_COPILOT", enabled: null }, { code: "FORECASTING", enabled: null }
   ] }, superCookie)), { updated: 2 });
+  assert.equal((await request("/api/copilot/history", "GET", undefined, alphaCookie)).status, 403);
+  assert.equal((await request("/api/leads/" + alphaLead.id, "PATCH", {
+    copilot: true, next_followup: tomorrow, expected_next_followup: tomorrow, require_open: true
+  }, alphaCookie)).status, 403);
   const reset = await json(await request(url, "GET", undefined, superCookie));
   assert.equal(reset.features.find(function (item) { return item.code === "AI_COPILOT"; }).enabled, false);
+  assert.equal((await request(draftUrl, "POST", draftInput, alphaCookie)).status, 403);
+  assert.equal((await request("/api/sales-assistant/usage", "GET", undefined, alphaCookie)).status, 403);
   assert.equal(reset.features.find(function (item) { return item.code === "FORECASTING"; }).source, "default");
   const resetAudit = reset.history.items.find(function (item) { return item.feature_code === "AI_COPILOT"; });
   assert.equal(resetAudit.action, "feature_disabled");

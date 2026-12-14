@@ -7,7 +7,7 @@ function createReminderService(db, options) {
   const leadsQuery = db.prepare(
     "SELECT l.id, l.created_at, l.updated_at, l.next_followup, l.expected_close_date, " +
     "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type IN ('call','email','meeting')) AS last_contact, " +
-    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND NOT (a.type = 'task' AND a.note LIKE 'My Day %')) AS last_activity " +
+    "(SELECT MAX(a.created_at) FROM activities a WHERE a.lead_id = l.id AND a.type <> 'assistant_draft' AND NOT (a.type = 'task' AND a.note LIKE 'My Day %')) AS last_activity " +
     "FROM leads l WHERE l.tenant_id = ? AND l.owner_id = ? AND l.stage IN (" + stages + ")"
   );
   const proposalsQuery = db.prepare(
