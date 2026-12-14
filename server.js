@@ -6,6 +6,8 @@ const express = require("express");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
+const nodemailer = require("nodemailer");
+const { createReminderService } = require("./reminders");
 const Database = require("better-sqlite3");
 const ExcelJS = require("exceljs");
 
@@ -36,6 +38,24 @@ if (territorySetting !== "true" && territorySetting !== "false") {
   throw new Error("TERRITORY_MANAGEMENT_ENABLED must be true or false");
 }
 const TERRITORY_MANAGEMENT_ENABLED = territorySetting === "true";
+const smtpSetting = (process.env.SMTP_ENABLED || "false").trim().toLowerCase();
+if (!["true", "false"].includes(smtpSetting)) throw new Error("SMTP_ENABLED must be true or false");
+let smtpTransport = null;
+let smtpFrom = null;
+if (smtpSetting === "true") {
+  const host = (process.env.SMTP_HOST || "").trim();
+  const port = envNumber("SMTP_PORT", 587, function (n) { return Number.isInteger(n) && n > 0 && n <= 65535; }, "a valid TCP port");
+  const user = process.env.SMTP_USER || "";
+  const pass = process.env.SMTP_PASSWORD || "";
+  smtpFrom = (process.env.SMTP_FROM || "").trim();
+  if (!host || /[\s\r\n]/.test(host) || !user || !pass || !/^[^@\s<>]+@[^@\s<>]+$/.test(smtpFrom)) {
+    throw new Error("SMTP_ENABLED requires SMTP_HOST, SMTP_USER, SMTP_PASSWORD and a valid SMTP_FROM");
+  }
+  smtpTransport = nodemailer.createTransport({
+    host: host, port: port, secure: port === 465, requireTLS: port !== 465,
+    auth: { user: user, pass: pass }, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 30000
+  });
+}
 if (CURRENCY.trim().length === 0 || CURRENCY.length > 8) {
   throw new Error("CURRENCY_SYMBOL must contain between 1 and 8 characters");
 }
@@ -60,6 +80,7 @@ const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new Database(DB_PATH);
+db.function("phone_digits", { deterministic: true }, function (value) { return String(value || "").replace(/\D/g, ""); });
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = OFF");
 
@@ -184,6 +205,10 @@ db.exec([
   "  contact TEXT NOT NULL DEFAULT '',",
   "  email TEXT NOT NULL DEFAULT '',",
   "  phone TEXT NOT NULL DEFAULT '',",
+  "  industry TEXT NOT NULL DEFAULT '',",
+  "  website TEXT NOT NULL DEFAULT '',",
+  "  estimated_value REAL CHECK (estimated_value IS NULL OR estimated_value >= 0),",
+  "  assigned_to INTEGER REFERENCES users(id) ON DELETE SET NULL,",
   "  record_type TEXT NOT NULL DEFAULT 'Suspect' CHECK (record_type IN ('Suspect','Customer')),",
   "  country TEXT NOT NULL DEFAULT '',",
   "  region TEXT NOT NULL DEFAULT '',",
@@ -218,6 +243,8 @@ db.exec([
   "  contact TEXT NOT NULL DEFAULT '',",
   "  email TEXT NOT NULL DEFAULT '',",
   "  phone TEXT NOT NULL DEFAULT '',",
+  "  industry TEXT NOT NULL DEFAULT '',",
+  "  website TEXT NOT NULL DEFAULT '',",
   "  source TEXT NOT NULL DEFAULT '',",
   "  stage TEXT NOT NULL DEFAULT 'New',",
   "  owner_id INTEGER NOT NULL REFERENCES users(id),",
@@ -273,6 +300,34 @@ db.exec([
   "  completed_by INTEGER REFERENCES users(id)",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_followup_completions_lead ON followup_completions(lead_id, completed_at);",
+  "CREATE TABLE IF NOT EXISTS my_day_events (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  assigned_to INTEGER NOT NULL REFERENCES users(id),",
+  "  kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment')),",
+  "  due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
+  "  completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);",
+  "CREATE TABLE IF NOT EXISTS my_day_reminders (",
+  "  lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  user_id INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('closing','inactivity')),",
+  "  source TEXT NOT NULL, due_at TEXT, completed_at TEXT,",
+  "  PRIMARY KEY (lead_id, user_id, kind, source)",
+  ");",
+  "CREATE TABLE IF NOT EXISTS notification_preferences (",
+  "  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,",
+  "  email_enabled INTEGER NOT NULL DEFAULT 0 CHECK (email_enabled IN (0,1))",
+  ");",
+  "CREATE TABLE IF NOT EXISTS reminder_notifications (",
+  "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
+  "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+  "  kind TEXT NOT NULL, occurrence TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT, resolved_at TEXT,",
+  "  email_status TEXT NOT NULL CHECK (email_status IN ('off','pending','sending','sent','failed')),",
+  "  email_attempts INTEGER NOT NULL DEFAULT 0, email_next_attempt TEXT, email_lease_until TEXT, email_lease_token TEXT,",
+  "  UNIQUE (user_id, kind, occurrence)",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_reminder_notifications_user ON reminder_notifications(user_id, resolved_at, created_at DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_reminder_notifications_delivery ON reminder_notifications(email_status, email_next_attempt, email_lease_until);",
   "CREATE TABLE IF NOT EXISTS manager_forecast_snapshots (",
   "  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL REFERENCES tenants(id),",
   "  manager_id INTEGER NOT NULL REFERENCES users(id), period TEXT NOT NULL CHECK (period IN ('month','quarter')),",
@@ -320,6 +375,19 @@ function tableSql(table) {
 }
 
 const migration = db.transaction(function () {
+  if (tableSql("my_day_events").indexOf("'demo'") < 0) {
+    db.exec([
+      "CREATE TABLE my_day_events_new (",
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,",
+      "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','demo','proposal','assignment')),",
+      "due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id),",
+      "completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT);",
+      "INSERT INTO my_day_events_new SELECT id, lead_id, assigned_to, kind, due_at, source_date, created_at, created_by, completed_at, completed_by, cancelled_at FROM my_day_events;",
+      "DROP TABLE my_day_events;",
+      "ALTER TABLE my_day_events_new RENAME TO my_day_events;",
+      "CREATE INDEX idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);"
+    ].join("\n"));
+  }
   if (tableSql("platform_audit_log").indexOf("'subscription_created'") < 0) {
     const auditColumns = tableColumns("platform_audit_log");
     const oldColumn = function (column, fallback) { return auditColumns.indexOf(column) >= 0 ? column : fallback; };
@@ -351,6 +419,8 @@ const migration = db.transaction(function () {
   addColumn("leads", leadColumns, "postal_code", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "territory_id", "INTEGER REFERENCES territories(id) ON DELETE SET NULL");
   addColumn("leads", leadColumns, "customer_record_id", "INTEGER REFERENCES customer_records(id) ON DELETE SET NULL");
+  addColumn("leads", leadColumns, "industry", "TEXT NOT NULL DEFAULT ''");
+  addColumn("leads", leadColumns, "website", "TEXT NOT NULL DEFAULT ''");
   addColumn("leads", leadColumns, "expected_close_date", "TEXT");
   addColumn("leads", leadColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
 
@@ -368,6 +438,10 @@ const migration = db.transaction(function () {
   addColumn("products", productColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
   let customerColumns = tableColumns("customer_records");
   addColumn("customer_records", customerColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
+  addColumn("customer_records", customerColumns, "industry", "TEXT NOT NULL DEFAULT ''");
+  addColumn("customer_records", customerColumns, "website", "TEXT NOT NULL DEFAULT ''");
+  addColumn("customer_records", customerColumns, "estimated_value", "REAL");
+  addColumn("customer_records", customerColumns, "assigned_to", "INTEGER REFERENCES users(id) ON DELETE SET NULL");
   let targetColumns = tableColumns("annual_targets");
   addColumn("annual_targets", targetColumns, "weight_source", "TEXT NOT NULL DEFAULT 'historical'");
   addColumn("annual_targets", targetColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
@@ -463,7 +537,10 @@ db.exec([
   "CREATE INDEX IF NOT EXISTS idx_targets_tenant_year ON annual_targets(tenant_id, year);",
   "CREATE INDEX IF NOT EXISTS idx_customer_records_manager ON customer_records(manager_id, active, company);",
   "CREATE INDEX IF NOT EXISTS idx_customer_records_tenant_manager ON customer_records(tenant_id, manager_id, active, company);",
-  "CREATE INDEX IF NOT EXISTS idx_leads_customer_record ON leads(customer_record_id);"
+  "CREATE INDEX IF NOT EXISTS idx_customer_records_recommendations ON customer_records(tenant_id, manager_id, active, record_type, estimated_value);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_customer_record ON leads(customer_record_id);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_tenant_company_lookup ON leads(tenant_id, company COLLATE NOCASE);",
+  "CREATE INDEX IF NOT EXISTS idx_leads_tenant_email_lookup ON leads(tenant_id, email COLLATE NOCASE);"
 ].join("\n"));
 db.exec([
   "CREATE TRIGGER IF NOT EXISTS tenant_users_boundary_insert BEFORE INSERT ON users",
@@ -519,6 +596,7 @@ db.exec([
 ].join("\n"));
 
 function now() { return new Date().toISOString(); }
+const reminders = createReminderService(db, { openStages: OPEN_STAGES, transport: smtpTransport, from: smtpFrom });
 
 const FEATURE_CATALOG = Object.freeze([
   { code: "AI_COPILOT", name: "AI Copilot", description: "Future AI assistant capabilities.", category: "AI", defaultEnabled: 0 },
@@ -1348,9 +1426,9 @@ app.get("/api/customer-records", auth, h(function (req, res) {
   }
   const q = str(req.query.q, 200);
   if (q) {
-    const pattern = "%" + q + "%";
-    conditions.push("(c.company LIKE ? OR c.contact LIKE ? OR c.email LIKE ? OR c.phone LIKE ? OR c.notes LIKE ? OR c.city LIKE ?)");
-    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+    const pattern = "%" + q.replace(/[\\%_]/g, "\\$&") + "%";
+    conditions.push("(c.company LIKE ? ESCAPE '\\' OR c.contact LIKE ? ESCAPE '\\' OR c.email LIKE ? ESCAPE '\\' OR c.phone LIKE ? ESCAPE '\\' OR c.notes LIKE ? ESCAPE '\\' OR c.city LIKE ? ESCAPE '\\' OR c.industry LIKE ? ESCAPE '\\' OR c.country LIKE ? ESCAPE '\\')");
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
   }
   const activeOnly = req.query.active_only === undefined ? true : req.query.active_only === "true";
   if (req.query.active_only !== undefined && req.query.active_only !== "true" && req.query.active_only !== "false") {
@@ -1359,7 +1437,6 @@ app.get("/api/customer-records", auth, h(function (req, res) {
   if (activeOnly) conditions.push("c.active = 1");
   const page = positiveInt(req.query.page, 1, "Page", 1000000);
   const pageSize = positiveInt(req.query.page_size, 100, "Page size", 100);
-  const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
   let linkedLeadScope = " AND l.tenant_id = c.tenant_id";
   const linkedLeadParams = [];
   if (req.user.role === "sales") {
@@ -1369,14 +1446,28 @@ app.get("/api/customer-records", auth, h(function (req, res) {
     linkedLeadScope += " AND (l.owner_id = ? OR l.owner_id IN (SELECT id FROM users WHERE tenant_id = c.tenant_id AND manager_id = ?))";
     linkedLeadParams.push(req.user.id, req.user.id);
   }
+  const recommendation = req.query.recommendation;
+  if (recommendation !== undefined && !["recent", "value", "unassigned"].includes(recommendation)) throw new HttpError(400, "Invalid recommendation");
+  if (recommendation) conditions.push("c.record_type = 'Suspect'");
+  if (recommendation === "value") conditions.push("c.estimated_value IS NOT NULL");
+  if (recommendation === "unassigned") conditions.push("NOT EXISTS (SELECT 1 FROM users assignee WHERE assignee.id = c.assigned_to " +
+    "AND assignee.tenant_id = c.tenant_id AND assignee.manager_id = c.manager_id AND assignee.role = 'sales' AND assignee.active = 1)");
+  if (recommendation === "recent") {
+    conditions.push("EXISTS (SELECT 1 FROM leads l JOIN activities a ON a.lead_id = l.id AND a.type IN ('call','email','meeting') WHERE l.customer_record_id = c.id" + linkedLeadScope + ")");
+    params.push(...linkedLeadParams);
+  }
+  const whereSql = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
+  const order = recommendation === "recent" ? "last_contact DESC, c.id DESC" :
+    recommendation === "value" ? "c.estimated_value DESC, c.id DESC" : "c.active DESC, c.company COLLATE NOCASE, c.id";
   const total = db.prepare("SELECT COUNT(*) AS count FROM customer_records c" + whereSql).get(...params).count;
   const items = db.prepare(
     "SELECT c.id, c.manager_id, c.company, c.contact, c.email, c.phone, c.record_type, c.country, c.region, c.city, " +
-    "c.postal_code, c.notes, c.active, c.created_at, c.updated_at, m.name AS manager_name, " +
-    "(SELECT COUNT(*) FROM leads l WHERE l.customer_record_id = c.id" + linkedLeadScope + ") AS linked_leads " +
+    "c.postal_code, c.notes, c.active, c.created_at, c.updated_at, c.industry, c.website, c.estimated_value, c.assigned_to, m.name AS manager_name, " +
+    "(SELECT COUNT(*) FROM leads l WHERE l.customer_record_id = c.id" + linkedLeadScope + ") AS linked_leads, " +
+    "(SELECT MAX(a.created_at) FROM leads l JOIN activities a ON a.lead_id = l.id AND a.type IN ('call','email','meeting') WHERE l.customer_record_id = c.id" + linkedLeadScope + ") AS last_contact " +
     "FROM customer_records c JOIN users m ON m.id = c.manager_id AND m.tenant_id = c.tenant_id" + whereSql +
-    " ORDER BY c.active DESC, c.company COLLATE NOCASE, c.id LIMIT ? OFFSET ?"
-  ).all(...linkedLeadParams, ...params, pageSize, (page - 1) * pageSize);
+    " ORDER BY " + order + " LIMIT ? OFFSET ?"
+  ).all(...linkedLeadParams, ...linkedLeadParams, ...params, pageSize, (page - 1) * pageSize);
   res.json({ items: items, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) });
 }));
 
@@ -1411,7 +1502,7 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
         if (headerIndexes.has(name)) throw new HttpError(400, "The Customers worksheet contains duplicate column headers");
         headerIndexes.set(name, columnNumber);
       });
-      const requiredHeaders = CUSTOMER_HEADERS.map(function (header) { return header.toLocaleLowerCase("en-US"); });
+      const requiredHeaders = CUSTOMER_HEADERS.slice(0, 12).map(function (header) { return header.toLocaleLowerCase("en-US"); });
       if (requiredHeaders.some(function (header) { return !headerIndexes.has(header); })) {
         throw new HttpError(400, "The Customers worksheet headers do not match the downloaded template");
       }
@@ -1420,11 +1511,11 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
       const seenIds = new Set();
       const seenIdentities = new Set();
       const insert = db.prepare(
-        "INSERT INTO customer_records (tenant_id, manager_id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active, created_at, updated_at, updated_by) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO customer_records (tenant_id, manager_id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active, industry, website, estimated_value, assigned_to, created_at, updated_at, updated_by) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       );
       const update = db.prepare(
-        "UPDATE customer_records SET company = ?, contact = ?, email = ?, phone = ?, record_type = ?, country = ?, region = ?, city = ?, postal_code = ?, notes = ?, active = ?, updated_at = ?, updated_by = ? " +
+        "UPDATE customer_records SET company = ?, contact = ?, email = ?, phone = ?, record_type = ?, country = ?, region = ?, city = ?, postal_code = ?, notes = ?, active = ?, industry = ?, website = ?, estimated_value = ?, assigned_to = ?, updated_at = ?, updated_by = ? " +
         "WHERE id = ? AND manager_id = ? AND tenant_id = ?"
       );
       for (let rowNumber = 2; rowNumber <= worksheet.rowCount; rowNumber += 1) {
@@ -1432,7 +1523,8 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
         try {
           const values = {};
           CUSTOMER_HEADERS.forEach(function (header) {
-            values[header] = customerImportCell(row, headerIndexes.get(header.toLocaleLowerCase("en-US")), rowNumber);
+            const column = headerIndexes.get(header.toLocaleLowerCase("en-US"));
+            values[header] = column ? customerImportCell(row, column, rowNumber) : "";
           });
           if (CUSTOMER_HEADERS.every(function (header) { return values[header] === ""; })) continue;
           const idText = values["Customer ID"];
@@ -1454,15 +1546,30 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
           record.id = recordId;
           const current = existingCustomerRecord(req.user.tenant_id, managerId, record);
           if (recordId && !current) throw new Error("Customer ID was not found in this manager's list");
+          const has = function (header) { return headerIndexes.has(header.toLocaleLowerCase("en-US")); };
+          const industry = has("Industry") ? str(values.Industry, 200) : (current ? current.industry : "");
+          const website = has("Website") ? str(values.Website, 300) : (current ? current.website : "");
+          let estimated = current ? current.estimated_value : null;
+          if (has("Estimated Value")) {
+            estimated = values["Estimated Value"] === "" ? null : Number(values["Estimated Value"]);
+            if (estimated !== null && (!Number.isFinite(estimated) || estimated < 0)) throw new Error("Estimated Value must be a non-negative number or blank");
+          }
+          let assigned = current ? current.assigned_to : null;
+          if (has("Assigned Sales User ID")) {
+            assigned = values["Assigned Sales User ID"] === "" ? null : Number(values["Assigned Sales User ID"]);
+            if (assigned !== null && (!Number.isSafeInteger(assigned) || !db.prepare(
+              "SELECT id FROM users WHERE id = ? AND tenant_id = ? AND manager_id = ? AND role = 'sales' AND active = 1"
+            ).get(assigned, req.user.tenant_id, managerId))) throw new Error("Assigned Sales User ID must be an active Sales Executive in this manager's team");
+          }
           const stamp = now();
           if (current) {
             update.run(record.company, record.contact, record.email, record.phone, record.record_type, record.country,
-              record.region, record.city, record.postal_code, record.notes, record.active, stamp, req.user.id,
+              record.region, record.city, record.postal_code, record.notes, record.active, industry, website, estimated, assigned, stamp, req.user.id,
               current.id, managerId, req.user.tenant_id);
             result.updated += 1;
           } else {
             insert.run(req.user.tenant_id, managerId, record.company, record.contact, record.email, record.phone, record.record_type, record.country,
-              record.region, record.city, record.postal_code, record.notes, record.active, stamp, stamp, req.user.id);
+              record.region, record.city, record.postal_code, record.notes, record.active, industry, website, estimated, assigned, stamp, stamp, req.user.id);
             result.created += 1;
           }
         } catch (error) {
@@ -1474,6 +1581,19 @@ app.post("/api/customer-records/import.xlsx", auth, managerOrAdmin, customerImpo
       res.json(result);
     } catch (error) { next(error); }
   });
+
+app.get("/api/customer-records/:id/history", auth, h(function (req, res) {
+  const record = db.prepare("SELECT * FROM customer_records WHERE id = ? AND tenant_id = ?").get(idParam(req), req.user.tenant_id);
+  if (!record || !customerRecordVisible(record, req.user)) throw new HttpError(404, "Customer record not found");
+  const scope = userScope(req.user, "l");
+  const leads = db.prepare("SELECT l.id, l.company, l.stage, l.created_at, u.name AS owner_name FROM leads l " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id WHERE l.customer_record_id = ? AND " + scope.sql +
+    " ORDER BY l.id DESC LIMIT 20").all(record.id, ...scope.params);
+  const activities = db.prepare("SELECT a.id, a.lead_id, a.type, a.note, a.created_at FROM activities a JOIN leads l ON l.id = a.lead_id " +
+    "WHERE l.customer_record_id = ? AND " + scope.sql + " ORDER BY a.created_at DESC, a.id DESC LIMIT 20")
+    .all(record.id, ...scope.params);
+  res.json({ leads: leads, activities: activities });
+}));
 
 app.get("/api/customer-records/:id", auth, h(function (req, res) {
   const record = db.prepare("SELECT * FROM customer_records WHERE id = ? AND tenant_id = ?").get(idParam(req), req.user.tenant_id);
@@ -1938,6 +2058,19 @@ function recordStageTransition(leadId, fromStage, toStage, actorId, timestamp) {
   }
 }
 
+function recordManagerAssignment(leadId, ownerId, actor, timestamp) {
+  if (actor.role !== "manager" || actor.id === ownerId) return;
+  const owner = db.prepare("SELECT role FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, actor.tenant_id);
+  if (owner && owner.role === "sales") {
+    try {
+      db.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, created_at, created_by) VALUES (?, ?, 'assignment', ?, ?, ?)")
+        .run(leadId, ownerId, timestamp.slice(0, 10), timestamp, actor.id);
+    } catch (error) {
+      throw new Error("Unable to record manager assignment", { cause: error });
+    }
+  }
+}
+
 function logManagerDiscountApprovals(leadId, userId, lines) {
   const getProduct = db.prepare(
     "SELECT p.name, p.price FROM products p JOIN leads l ON l.id = ? AND l.tenant_id = p.tenant_id WHERE p.id = ?"
@@ -1961,6 +2094,8 @@ function readLeadFields(b, cur) {
     contact: pick("contact", 200),
     email: pick("email", 200),
     phone: pick("phone", 60),
+    industry: pick("industry", 200),
+    website: pick("website", 300),
     source: pick("source", 60),
     note: pick("note", 2000),
     lost_reason: pick("lost_reason", 200)
@@ -2039,7 +2174,8 @@ function checkOwner(v, actor) {
 
 const CUSTOMER_HEADERS = [
   "Customer ID", "Company", "Contact", "Email", "Phone", "Record Type",
-  "Country", "Region", "City", "Postal Code", "Notes", "Active"
+  "Country", "Region", "City", "Postal Code", "Notes", "Active",
+  "Industry", "Website", "Estimated Value", "Assigned Sales User ID"
 ];
 
 function customerManagerIdFor(user, value, required) {
@@ -2155,7 +2291,7 @@ function customerFieldsFromRow(row) {
 async function customerWorkbook(managerId, tenantId) {
   const manager = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(managerId, tenantId);
   const records = db.prepare(
-    "SELECT id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active " +
+    "SELECT id, company, contact, email, phone, record_type, country, region, city, postal_code, notes, active, industry, website, estimated_value, assigned_to " +
     "FROM customer_records WHERE tenant_id = ? AND manager_id = ? ORDER BY company COLLATE NOCASE, id"
   ).all(tenantId, managerId);
   const workbook = new ExcelJS.Workbook();
@@ -2169,6 +2305,7 @@ async function customerWorkbook(managerId, tenantId) {
     ["Keep Customer ID for existing rows to update them. Leave it blank for a new record."],
     ["Uploads merge records. Rows omitted from a workbook are preserved; set Active to No to deactivate a record."],
     ["Record Type must be Suspect or Customer. Active must be Yes or No."],
+    ["Assigned Sales User ID must be blank or an active team member listed on the Sales users sheet. Estimated Value is optional and non-negative."],
     ["Maximum upload size: 5 MB. Maximum data rows: 5,000."]
   ]);
   instructions.getRow(1).font = { bold: true, size: 16, color: { argb: "FF1D4ED8" } };
@@ -2187,12 +2324,16 @@ async function customerWorkbook(managerId, tenantId) {
     { header: CUSTOMER_HEADERS[8], key: "city", width: 22 },
     { header: CUSTOMER_HEADERS[9], key: "postal_code", width: 16 },
     { header: CUSTOMER_HEADERS[10], key: "notes", width: 40 },
-    { header: CUSTOMER_HEADERS[11], key: "active", width: 12 }
+    { header: CUSTOMER_HEADERS[11], key: "active", width: 12 },
+    { header: CUSTOMER_HEADERS[12], key: "industry", width: 24 },
+    { header: CUSTOMER_HEADERS[13], key: "website", width: 32 },
+    { header: CUSTOMER_HEADERS[14], key: "estimated_value", width: 18 },
+    { header: CUSTOMER_HEADERS[15], key: "assigned_to", width: 24 }
   ];
   customers.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
   customers.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1D4ED8" } };
   customers.views = [{ state: "frozen", ySplit: 1 }];
-  customers.autoFilter = { from: "A1", to: "L1" };
+  customers.autoFilter = { from: "A1", to: "P1" };
   customers.dataValidations.add("F2:F5001", { type: "list", allowBlank: true, formulae: ['"Suspect,Customer"'] });
   customers.dataValidations.add("L2:L5001", { type: "list", allowBlank: true, formulae: ['"Yes,No"'] });
   records.forEach(function (record) {
@@ -2208,9 +2349,15 @@ async function customerWorkbook(managerId, tenantId) {
       city: record.city,
       postal_code: record.postal_code,
       notes: record.notes,
-      active: record.active ? "Yes" : "No"
+      active: record.active ? "Yes" : "No",
+      industry: record.industry, website: record.website,
+      estimated_value: record.estimated_value, assigned_to: record.assigned_to
     });
   });
+  const salesUsers = workbook.addWorksheet("Sales users");
+  salesUsers.columns = [{ header: "User ID", key: "id", width: 14 }, { header: "Name", key: "name", width: 30 }];
+  db.prepare("SELECT id, name FROM users WHERE tenant_id = ? AND manager_id = ? AND role = 'sales' AND active = 1 ORDER BY name")
+    .all(tenantId, managerId).forEach(function (user) { salesUsers.addRow(user); });
   return workbook.xlsx.writeBuffer();
 }
 
@@ -2677,6 +2824,220 @@ app.put("/api/targets/:year", auth, adminOnly, h(function (req, res) {
 app.get("/api/leads", auth, h(function (req, res) { res.json(listLeads(req.user, req.query)); }));
 
 app.get("/api/overview", auth, h(function (req, res) { res.json(overview(req.user)); }));
+
+app.get("/api/calendar", auth, h(function (req, res) {
+  const from = dateOrNull(req.query.from);
+  const to = dateOrNull(req.query.to);
+  if (!from || !to || from > to || Date.parse(to) - Date.parse(from) > 92 * 86400000) {
+    throw new HttpError(400, "Provide a valid UTC date range of at most 93 days");
+  }
+  const scope = userScope(req.user, "l");
+  const events = [];
+  const leads = db.prepare(
+    "SELECT l.id, l.company, l.next_followup, l.expected_close_date, u.name AS owner_name " +
+    "FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") AND " +
+    "((l.next_followup BETWEEN ? AND ?) OR (l.expected_close_date BETWEEN ? AND ?))"
+  ).all(...scope.params, from, to, from, to);
+  leads.forEach(function (lead) {
+    [["followup", lead.next_followup], ["closing", lead.expected_close_date]].forEach(function (item) {
+      if (item[1] && item[1] >= from && item[1] <= to) {
+        events.push({ id: item[0] + ":" + lead.id, type: item[0], lead_id: lead.id, company: lead.company,
+          owner: lead.owner_name, due_at: item[1], all_day: true });
+      }
+    });
+  });
+  db.prepare(
+    "SELECT e.id, e.kind, e.due_at, l.id AS lead_id, l.company, u.name AS owner_name " +
+    "FROM my_day_events e JOIN leads l ON l.id = e.lead_id AND e.assigned_to = l.owner_id " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
+    "WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") " +
+    "AND e.kind IN ('call','meeting','demo','proposal') AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
+    "AND substr(e.due_at,1,10) >= ? AND substr(e.due_at,1,10) <= ?"
+  ).all(...scope.params, from, to).forEach(function (event) {
+    events.push({ id: "event:" + event.id, type: event.kind, lead_id: event.lead_id, company: event.company,
+      owner: event.owner_name, due_at: event.due_at, all_day: event.due_at.length === 10 });
+  });
+  events.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.id.localeCompare(b.id); });
+  res.json({ from: from, to: to, timezone: "UTC", events: events });
+}));
+
+app.get("/api/notifications", auth, h(function (req, res) {
+  reminders.syncUser(req.user);
+  const notifications = db.prepare(
+    "SELECT n.id, n.kind, n.created_at, n.read_at, n.email_status, l.id AS lead_id, l.company " +
+    "FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id AND l.owner_id = n.user_id " +
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL ORDER BY n.created_at DESC, n.id DESC LIMIT 100"
+  ).all(req.user.tenant_id, req.user.id);
+  const unread = db.prepare(
+    "SELECT COUNT(*) AS count FROM reminder_notifications n JOIN leads l " +
+    "ON l.id = n.lead_id AND l.tenant_id = n.tenant_id AND l.owner_id = n.user_id " +
+    "WHERE n.tenant_id = ? AND n.user_id = ? AND n.resolved_at IS NULL AND n.read_at IS NULL"
+  ).get(req.user.tenant_id, req.user.id).count;
+  const pref = db.prepare("SELECT email_enabled FROM notification_preferences WHERE user_id = ?").get(req.user.id);
+  res.json({ items: notifications, unread_count: unread, email_enabled: Boolean(pref && pref.email_enabled), smtp_configured: Boolean(smtpTransport), limit: 100 });
+}));
+
+app.patch("/api/notifications/preferences", auth, h(function (req, res) {
+  const enabled = bodyObject(req).email_enabled;
+  if (typeof enabled !== "boolean") throw new HttpError(400, "email_enabled must be a boolean");
+  if (enabled && !smtpTransport) throw new HttpError(409, "Email reminders are not configured on this server");
+  db.transaction(function () {
+    db.prepare("INSERT INTO notification_preferences (user_id, email_enabled) VALUES (?, ?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET email_enabled = excluded.email_enabled").run(req.user.id, enabled ? 1 : 0);
+    if (!enabled) db.prepare("UPDATE reminder_notifications SET email_status = 'off', email_lease_until = NULL, email_lease_token = NULL " +
+      "WHERE user_id = ? AND email_status IN ('pending','sending')").run(req.user.id);
+  })();
+  res.json({ email_enabled: enabled, smtp_configured: Boolean(smtpTransport) });
+}));
+
+app.patch("/api/notifications/:id/read", auth, h(function (req, res) {
+  const id = idParam(req);
+  reminders.syncUser(req.user);
+  const result = db.prepare(
+    "UPDATE reminder_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ? AND tenant_id = ? AND user_id = ? AND resolved_at IS NULL " +
+    "AND EXISTS (SELECT 1 FROM leads l WHERE l.id = reminder_notifications.lead_id AND l.tenant_id = ? AND l.owner_id = ?)"
+  ).run(now(), id, req.user.tenant_id, req.user.id, req.user.tenant_id, req.user.id);
+  if (!result.changes) throw new HttpError(404, "Notification not found");
+  res.json({ ok: true });
+}));
+
+function myDayTasks(user) {
+  const today = now().slice(0, 10);
+  const tomorrow = new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  const closeLimit = new Date(Date.parse(today + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
+  const leads = db.prepare(
+    "SELECT l.id, l.company, l.phone, l.email, l.next_followup, l.expected_close_date, l.updated_at, " +
+    "COALESCE((SELECT SUM(qty * unit_price) FROM lead_lines WHERE lead_id = l.id), 0) AS value, " +
+    "(SELECT MAX(created_at) FROM activities WHERE lead_id = l.id AND NOT (type = 'task' AND note LIKE 'My Day %')) AS last_activity " +
+    "FROM leads l WHERE l.tenant_id = ? AND l.owner_id = ? AND l.stage IN (" + OPEN_STAGE_SQL + ")"
+  ).all(user.tenant_id, user.id);
+  const byId = new Map(leads.map(function (lead) { return [lead.id, lead]; }));
+  const states = db.prepare(
+    "SELECT r.* FROM my_day_reminders r JOIN leads l ON l.id = r.lead_id " +
+    "WHERE l.tenant_id = ? AND l.owner_id = ? AND r.user_id = ?"
+  ).all(user.tenant_id, user.id, user.id);
+  const stateMap = new Map(states.map(function (s) { return [s.kind + ":" + s.lead_id + ":" + s.source, s]; }));
+  const tasks = [];
+  function add(kind, lead, source, due, eventId) {
+    const key = kind + ":" + lead.id + ":" + source;
+    const state = stateMap.get(key);
+    if (state && state.completed_at) return;
+    if (state && state.due_at) due = state.due_at;
+    const cutoff = kind === "closing" ? closeLimit : today;
+    if (due.slice(0, 10) > cutoff) return;
+    tasks.push({ key: key, kind: kind, lead_id: lead.id, company: lead.company, phone: lead.phone,
+      email: lead.email, value: lead.value, due_at: due, event_id: eventId || null,
+      priority: due.slice(0, 10) < today ? "High" : kind === "closing" ? "Medium" : "Normal" });
+  }
+  leads.forEach(function (lead) {
+    if (lead.next_followup) add("followup", lead, lead.next_followup, lead.next_followup);
+    if (lead.expected_close_date) add("closing", lead, lead.expected_close_date, lead.expected_close_date);
+    const last = lead.last_activity && lead.last_activity > lead.updated_at ? lead.last_activity : lead.updated_at;
+    const due = new Date(Date.parse(last) + 7 * 86400000).toISOString().slice(0, 10);
+    add("inactivity", lead, last, due);
+  });
+  db.prepare(
+    "SELECT e.* FROM my_day_events e JOIN leads l ON l.id = e.lead_id " +
+    "WHERE l.tenant_id = ? AND l.owner_id = ? AND e.assigned_to = ? AND e.completed_at IS NULL AND e.cancelled_at IS NULL AND e.due_at < ?"
+  ).all(user.tenant_id, user.id, user.id, tomorrow).forEach(function (event) {
+    const lead = byId.get(event.lead_id);
+    if (lead) add(event.kind, lead, String(event.id), event.due_at, event.id);
+  });
+  tasks.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.company.localeCompare(b.company) || a.key.localeCompare(b.key); });
+  return { today: today, tasks: tasks,
+    high_value: leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5)
+      .map(function (lead) { return { id: lead.id, company: lead.company, value: lead.value }; }),
+    whatsapp_enabled: featureEnabled(user.tenant_id, "WHATSAPP") };
+}
+
+function utcSchedule(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ||
+      !Number.isFinite(Date.parse(value + ":00.000Z")) ||
+      new Date(value + ":00.000Z").toISOString().slice(0, 16) !== value) {
+    throw new HttpError(400, "Enter a valid UTC date and time");
+  }
+  return value + ":00.000Z";
+}
+
+app.get("/api/my-day", auth, h(function (req, res) {
+  if (req.user.role !== "sales") throw new HttpError(403, "Sales executives only");
+  res.json(myDayTasks(req.user));
+}));
+
+app.post("/api/leads/:id/my-day-events", auth, h(function (req, res) {
+  const id = idParam(req);
+  const b = bodyObject(req);
+  if (["call", "meeting", "demo", "proposal"].indexOf(b.kind) < 0) throw new HttpError(400, "Unknown event type");
+  const lead = db.prepare("SELECT l.id, l.owner_id, l.stage, u.role AS owner_role FROM leads l " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id WHERE l.id = ? AND l.tenant_id = ?").get(id, req.user.tenant_id);
+  if (!lead || !canAccessLead(req.user, lead.owner_id)) throw new HttpError(404, "Lead not found");
+  if (OPEN_STAGES.indexOf(lead.stage) < 0) throw new HttpError(409, "The lead is closed");
+  if (lead.owner_role !== "sales") throw new HttpError(400, "Assign the lead to a Sales Executive before scheduling My Day events");
+  let due;
+  if (b.kind === "proposal") {
+    const sent = dateOrNull(b.sent_date);
+    if (!sent || sent > now().slice(0, 10)) throw new HttpError(400, "Enter a proposal sent date that is not in the future");
+    due = new Date(Date.parse(sent + "T00:00:00Z") + 3 * 86400000).toISOString().slice(0, 10);
+  } else due = utcSchedule(b.due_at);
+  const stamp = now();
+  const note = b.kind === "proposal" ? "Proposal sent on " + b.sent_date : "Scheduled " + b.kind + " for " + due + " UTC";
+  const result = db.transaction(function () {
+    let item;
+    try {
+      item = db.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, source_date, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, lead.owner_id, b.kind, due, b.kind === "proposal" ? b.sent_date : null, stamp, req.user.id);
+    } catch (error) {
+      throw new Error("Unable to record My Day event", { cause: error });
+    }
+    logActivity(id, req.user.id, "note", note);
+    return item;
+  })();
+  res.status(201).json({ id: Number(result.lastInsertRowid), due_at: due, created_at: stamp, note: note });
+}));
+
+app.post("/api/my-day/actions", auth, h(function (req, res) {
+  if (req.user.role !== "sales") throw new HttpError(403, "Sales executives only");
+  const b = bodyObject(req);
+  if (typeof b.key !== "string" || !["complete", "reschedule"].includes(b.action)) throw new HttpError(400, "Invalid task action");
+  db.transaction(function () {
+    const task = myDayTasks(req.user).tasks.find(function (item) { return item.key === b.key; });
+    if (!task) throw new HttpError(409, "This task is no longer available; refresh My Day");
+    const stamp = now();
+    let due;
+    if (b.action === "reschedule") {
+      due = task.kind === "call" || task.kind === "meeting" || task.kind === "demo" ? utcSchedule(b.due_at) : dateOrNull(b.due_at);
+      if (!due) throw new HttpError(400, "A new date is required");
+    }
+    if (task.event_id) {
+      if (b.action === "complete") {
+        db.prepare("UPDATE my_day_events SET completed_at = ?, completed_by = ? WHERE id = ?").run(stamp, req.user.id, task.event_id);
+      } else db.prepare("UPDATE my_day_events SET due_at = ? WHERE id = ?").run(due, task.event_id);
+    } else if (task.kind === "followup") {
+      if (b.action === "complete") {
+        try {
+          db.prepare("INSERT INTO followup_completions (lead_id, due_date, completed_at, completed_by) VALUES (?, ?, ?, ?)")
+            .run(task.lead_id, task.due_at, stamp, req.user.id);
+        } catch (error) {
+          throw new Error("Unable to record follow-up completion", { cause: error });
+        }
+        db.prepare("UPDATE leads SET next_followup = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?")
+          .run(stamp, task.lead_id, req.user.tenant_id);
+      } else {
+        db.prepare("UPDATE leads SET next_followup = ?, updated_at = ? WHERE id = ? AND tenant_id = ?")
+          .run(due, stamp, task.lead_id, req.user.tenant_id);
+      }
+    } else {
+      const source = task.key.slice((task.kind + ":" + task.lead_id + ":").length);
+      db.prepare("INSERT INTO my_day_reminders (lead_id, user_id, kind, source, due_at, completed_at) VALUES (?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(lead_id, user_id, kind, source) DO UPDATE SET due_at = excluded.due_at, completed_at = excluded.completed_at")
+        .run(task.lead_id, req.user.id, task.kind, source, due || null, b.action === "complete" ? stamp : null);
+    }
+    logActivity(task.lead_id, req.user.id, "task", "My Day " + task.kind + " " + (b.action === "complete" ? "completed" : "rescheduled"));
+  })();
+  res.json({ ok: true });
+}));
+
 app.get("/api/manager/dashboard", auth, h(function (req, res) {
   if (req.user.role !== "manager") throw new HttpError(403, "Sales managers only");
   res.json(managerDashboard(req.user));
@@ -2706,6 +3067,76 @@ app.post("/api/manager/forecast-snapshots", auth, h(function (req, res) {
   res.status(201).json({ id: Number(result.lastInsertRowid), captured_at: timestamp });
 }));
 
+function similarCompany(a, b) {
+  a = a.trim().toLowerCase().replace(/\s+/g, " ");
+  b = b.trim().toLowerCase().replace(/\s+/g, " ");
+  if (a.length < 4 || b.length < 4 || a.slice(0, 3) !== b.slice(0, 3)) return false;
+  const max = Math.min(2, Math.floor(Math.max(a.length, b.length) * 0.2));
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, function (_, i) { return i; });
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(row[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length] <= max;
+}
+
+function findLeadDuplicates(user, input) {
+  const company = str(input.company, 200);
+  const email = str(input.email, 200);
+  const phone = str(input.phone, 60).replace(/\D/g, "");
+  const scope = userScope(user, "l");
+  const conditions = [], params = [];
+  if (company) {
+    conditions.push("l.company = ? COLLATE NOCASE");
+    params.push(company);
+    if (company.length >= 4) {
+      conditions.push("l.company LIKE ? ESCAPE '\\'");
+      params.push(company.slice(0, 3).replace(/[\\%_]/g, "\\$&") + "%");
+    }
+  }
+  if (email) { conditions.push("l.email = ? COLLATE NOCASE"); params.push(email); }
+  if (phone) {
+    conditions.push("phone_digits(l.phone) = ?");
+    params.push(phone);
+  }
+  if (!conditions.length) return { matches: [], truncated: false };
+  const rank = "(? <> '' AND X.company = ? COLLATE NOCASE) OR (? <> '' AND X.email = ? COLLATE NOCASE) OR (? <> '' AND phone_digits(X.phone) = ?)";
+  const rankParams = [company, company, email, email, phone, phone];
+  const rows = db.prepare("SELECT l.id, l.company, l.email, l.phone, l.stage, u.name AS owner_name FROM leads l " +
+    "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id WHERE " + scope.sql + " AND (" +
+    conditions.join(" OR ") + ") ORDER BY (" + rank.replace(/X\./g, "l.") + ") DESC, l.id DESC LIMIT 201")
+    .all(...scope.params, ...params, ...rankParams);
+  const customerId = input.customer_record_id ? Number(input.customer_record_id) : null;
+  if (customerId !== null && (!Number.isSafeInteger(customerId) || customerId <= 0)) throw new HttpError(400, "Invalid customer record");
+  const managerId = user.role === "manager" ? user.id : user.role === "sales" ? user.manager_id : null;
+  const customerScope = user.role === "admin" ? "c.tenant_id = ?" : "c.tenant_id = ? AND c.manager_id = ?";
+  const customerParams = user.role === "admin" ? [user.tenant_id] : [user.tenant_id, managerId];
+  const customers = db.prepare("SELECT c.id, c.company, c.email, c.phone, c.record_type AS stage, u.name AS owner_name FROM customer_records c " +
+    "JOIN users u ON u.id = c.manager_id AND u.tenant_id = c.tenant_id WHERE " + customerScope +
+    " AND c.active = 1 AND (? IS NULL OR c.id <> ?) AND (" +
+    conditions.map(function (condition) { return condition.replace(/l\./g, "c."); }).join(" OR ") +
+    ") ORDER BY (" + rank.replace(/X\./g, "c.") + ") DESC, c.id DESC LIMIT 201")
+    .all(...customerParams, customerId, customerId, ...params, ...rankParams);
+  const matches = [];
+  function collect(row, type) {
+    const reasons = [];
+    if (company && row.company.toLowerCase() === company.toLowerCase()) reasons.push("company");
+    else if (company && similarCompany(company, row.company)) reasons.push("similar company");
+    if (email && row.email.toLowerCase() === email.toLowerCase()) reasons.push("email");
+    if (phone && row.phone.replace(/\D/g, "") === phone) reasons.push("phone");
+    if (reasons.length) matches.push({ id: row.id, type: type, company: row.company, owner_name: row.owner_name, stage: row.stage, reasons: reasons });
+  }
+  rows.slice(0, 200).forEach(function (row) { collect(row, "lead"); });
+  customers.slice(0, 200).forEach(function (row) { collect(row, "prospect"); });
+  return { matches: matches.slice(0, 20), truncated: rows.length > 200 || customers.length > 200 || matches.length > 20 };
+}
+
+app.get("/api/leads/duplicates", auth, h(function (req, res) {
+  res.json(findLeadDuplicates(req.user, req.query));
+}));
+
 app.get("/api/leads/:id", auth, h(function (req, res) {
   const lead = fetchLeads(req.user, idParam(req))[0];
   if (!lead) throw new HttpError(404, "Lead not found");
@@ -2725,23 +3156,21 @@ app.post("/api/leads", auth, h(function (req, res) {
   const territoryMatch = matchTerritory(f, req.user.tenant_id);
   const territoryId = territoryMatch.territory ? territoryMatch.territory.id : null;
   if (!b.force) {
-    const dup = db.prepare(
-      "SELECT l.company, u.name AS owner_name FROM leads l JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id " +
-      "WHERE l.tenant_id = ? AND (lower(l.company) = lower(?) OR (? <> '' AND lower(l.email) = lower(?))) LIMIT 1"
-    ).get(req.user.tenant_id, f.company, f.email, f.email);
-    if (dup) throw new HttpError(409, "A lead for " + dup.company + " already exists (owner: " + dup.owner_name + ").", { duplicate: true });
+    const dup = findLeadDuplicates(req.user, Object.assign({}, f, { customer_record_id: customerRecordId }));
+    if (dup.matches.length) throw new HttpError(409, "A potentially duplicate lead or prospect is visible to you.", { duplicate: true });
   }
   const stamp = now();
   const closedAt = f.stage === "Won" || f.stage === "Lost" ? stamp : null;
   const id = db.transaction(function () {
     const info = db.prepare(
-      "INSERT INTO leads (tenant_id, company, contact, email, phone, source, stage, owner_id, country, region, city, postal_code, territory_id, customer_record_id, next_followup, expected_close_date, note, lost_reason, created_at, updated_at, closed_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).run(req.user.tenant_id, f.company, f.contact, f.email, f.phone, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
+      "INSERT INTO leads (tenant_id, company, contact, email, phone, industry, website, source, stage, owner_id, country, region, city, postal_code, territory_id, customer_record_id, next_followup, expected_close_date, note, lost_reason, created_at, updated_at, closed_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(req.user.tenant_id, f.company, f.contact, f.email, f.phone, f.industry, f.website, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
       territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, stamp, closedAt);
     insertLines(info.lastInsertRowid, lines);
     logActivity(info.lastInsertRowid, req.user.id, "note", "Lead created");
     recordStageTransition(info.lastInsertRowid, null, f.stage, req.user.id, stamp);
+    recordManagerAssignment(info.lastInsertRowid, ownerId, req.user, stamp);
     logManagerDiscountApprovals(info.lastInsertRowid, req.user.id, lines);
     return info.lastInsertRowid;
   })();
@@ -2772,8 +3201,8 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const closedAt = closing ? (cur.closed_at && cur.stage === f.stage ? cur.closed_at : stamp) : null;
   db.transaction(function () {
     db.prepare(
-      "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
-    ).run(f.company, f.contact, f.email, f.phone, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
+      "UPDATE leads SET company = ?, contact = ?, email = ?, phone = ?, industry = ?, website = ?, source = ?, stage = ?, owner_id = ?, country = ?, region = ?, city = ?, postal_code = ?, territory_id = ?, customer_record_id = ?, next_followup = ?, expected_close_date = ?, note = ?, lost_reason = ?, updated_at = ?, closed_at = ? WHERE id = ? AND tenant_id = ?"
+    ).run(f.company, f.contact, f.email, f.phone, f.industry, f.website, f.source, f.stage, ownerId, f.country, f.region, f.city, f.postal_code,
       territoryId, customerRecordId, f.next_followup, f.expected_close_date, f.note, f.lost_reason, stamp, closedAt, id, req.user.tenant_id);
     if (lines) {
       db.prepare("DELETE FROM lead_lines WHERE lead_id = ?").run(id);
@@ -2785,7 +3214,11 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
       recordStageTransition(id, cur.stage, f.stage, req.user.id, stamp);
     }
     if (changed) logActivity(id, req.user.id, "lead_update", "Lead updated");
+    if (ownerId !== cur.owner_id || closing) {
+      db.prepare("UPDATE my_day_events SET cancelled_at = ? WHERE lead_id = ? AND completed_at IS NULL AND cancelled_at IS NULL").run(stamp, id);
+    }
     if (ownerId !== cur.owner_id) {
+      recordManagerAssignment(id, ownerId, req.user, stamp);
       const o = db.prepare("SELECT name FROM users WHERE id = ? AND tenant_id = ?").get(ownerId, req.user.tenant_id);
       logActivity(id, req.user.id, "note", "Lead reassigned to " + o.name);
     }
@@ -2987,6 +3420,28 @@ app.use(function (err, req, res, next) {
 });
 
 setInterval(function () { db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now()); }, 3600 * 1000);
+
+let remindersRunning = false;
+async function runReminders() {
+  if (remindersRunning) return;
+  remindersRunning = true;
+  try {
+    const users = db.prepare(
+      "SELECT u.id, u.tenant_id FROM users u JOIN tenants t ON t.id = u.tenant_id " +
+      "WHERE u.active = 1 AND u.must_change_password = 0 AND t.status = 'active' AND " +
+      "(EXISTS (SELECT 1 FROM leads l WHERE l.tenant_id = u.tenant_id AND l.owner_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + ")) " +
+      "OR EXISTS (SELECT 1 FROM reminder_notifications n WHERE n.user_id = u.id AND n.resolved_at IS NULL))"
+    ).all();
+    users.forEach(function (user) { reminders.syncUser(user); });
+    await reminders.deliverPending();
+  } catch (error) {
+    console.error("[reminders] Reminder processing failed:", error);
+  } finally {
+    remindersRunning = false;
+  }
+}
+setTimeout(runReminders, 10000);
+setInterval(runReminders, 60000);
 
 app.listen(PORT, "127.0.0.1", function () {
   console.log("LeadOx is listening on 127.0.0.1:" + PORT);

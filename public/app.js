@@ -19,6 +19,11 @@ var S = {
   products: [], leads: [], leadsTotal: 0, leadsPage: 1, leadsPageSize: 25,
   followups: [], followupsTotal: 0, followupsPage: 1, overview: null, forecast: null, forecastPeriod: "month", users: [], teamUsers: [],
   managerDashboard: null, managerDashboardError: "", managerDashboardLoading: false, managerFollowupSaving: null, managerSnapshotSaving: false,
+  myDay: null, myDayError: "", myDayLoading: false, myDaySaving: false,
+  myDaySearchOpen: false, myDaySearch: "", myDaySearchResults: null,
+  calendar: null, calendarError: "", calendarLoading: false, calendarView: "month",
+  calendarDate: new Date().toISOString().slice(0, 10),
+  notifications: null, notificationsError: "", notificationsLoading: false, notificationsSaving: false,
   managerTeamSort: "revenue",
   territories: [], targetSummary: null, targetYear: new Date().getFullYear(), targetForm: null, territoryForm: null,
   customerRecords: [], customerData: null, customerPage: 1, customerSearch: "", registryManagerId: null,
@@ -53,6 +58,10 @@ var subscriptionOverviewVersion = 0;
 var subscriptionWorkspaceVersion = 0;
 var subscriptionSaveVersion = 0;
 var managerDashboardVersion = 0;
+var myDayVersion = 0;
+var calendarVersion = 0;
+var notificationsVersion = 0;
+var notificationsBadge = null;
 var PLATFORM_ACTIVITY_EVENTS = [
   ["WORKSPACE_CREATED", "Workspace created"],
   ["WORKSPACE_SUSPENDED", "Workspace suspended"],
@@ -238,10 +247,116 @@ async function loadAll() {
   var customerData = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100");
   S.customerRecords = customerData.items;
   if (S.me.role === "manager") await loadManagerDashboard();
+  if (S.me.role === "sales") await loadMyDay();
+  await loadNotifications();
   if (S.me.role === "admin") {
     var firstManager = S.users.filter(function (user) { return user.role === "manager" && user.active; })[0];
     S.registryManagerId = firstManager ? firstManager.id : null;
   }
+}
+
+async function loadMyDay() {
+  var version = ++myDayVersion;
+  S.myDayLoading = true; S.myDayError = "";
+  try {
+    var data = await api("GET", "/api/my-day");
+    if (version !== myDayVersion) return;
+    S.myDay = data;
+  } catch (error) {
+    if (version !== myDayVersion) return;
+    S.myDay = null; S.myDayError = error.message;
+  }
+  S.myDayLoading = false;
+  render();
+}
+
+async function myDayAction(task, action, due) {
+  if (S.myDaySaving) return;
+  S.myDaySaving = true; S.err = ""; render();
+  try {
+    await api("POST", "/api/my-day/actions", { key: task.key, action: action, due_at: due });
+    S.overview = await api("GET", "/api/overview");
+    await loadMyDay();
+    S.msg = action === "complete" ? "Task completed." : "Task rescheduled.";
+  } catch (error) { S.err = error.message; }
+  S.myDaySaving = false; render();
+}
+
+async function openMyDayLead(id) {
+  try { await openForm(await api("GET", "/api/leads/" + id)); }
+  catch (error) { S.err = error.message; render(); }
+}
+
+function calendarRange() {
+  var d = new Date(S.calendarDate + "T00:00:00Z");
+  var start = new Date(d.getTime()), end = new Date(d.getTime());
+  if (S.calendarView === "week") start.setUTCDate(start.getUTCDate() - (start.getUTCDay() + 6) % 7);
+  if (S.calendarView === "month" || S.calendarView === "agenda") {
+    start.setUTCDate(1);
+    if (S.calendarView === "month") start.setUTCDate(start.getUTCDate() - (start.getUTCDay() + 6) % 7);
+  }
+  end = new Date(start.getTime());
+  if (S.calendarView === "week") end.setUTCDate(end.getUTCDate() + 6);
+  if (S.calendarView === "month") end.setUTCDate(end.getUTCDate() + 41);
+  if (S.calendarView === "agenda") { end.setUTCMonth(end.getUTCMonth() + 1); end.setUTCDate(0); }
+  return { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) };
+}
+
+async function loadCalendar() {
+  var version = ++calendarVersion;
+  var range = calendarRange();
+  S.calendarLoading = true; S.calendarError = ""; S.calendar = null; render();
+  try {
+    var data = await api("GET", "/api/calendar?from=" + range.from + "&to=" + range.to);
+    if (version !== calendarVersion) return;
+    S.calendar = data;
+  } catch (error) {
+    if (version !== calendarVersion) return;
+    S.calendarError = error.message;
+  }
+  S.calendarLoading = false; render();
+}
+
+function updateNotificationsBadge() {
+  if (!notificationsBadge) return;
+  var count = S.notifications ? S.notifications.unread_count : 0;
+  notificationsBadge.textContent = "Reminders" + (S.notificationsError ? " (!)" : count ? " (" + count + ")" : "");
+}
+
+async function loadNotifications() {
+  var version = ++notificationsVersion;
+  S.notificationsLoading = true; S.notificationsError = "";
+  try {
+    var data = await api("GET", "/api/notifications");
+    if (version !== notificationsVersion) return;
+    S.notifications = data;
+  } catch (error) {
+    if (version !== notificationsVersion) return;
+    S.notifications = null; S.notificationsError = error.message;
+  }
+  S.notificationsLoading = false;
+  if (S.view === "notifications") render(); else updateNotificationsBadge();
+}
+
+async function updateReminderPreference(enabled) {
+  if (S.notificationsSaving) return;
+  S.notificationsSaving = true; S.err = ""; render();
+  try {
+    await api("PATCH", "/api/notifications/preferences", { email_enabled: enabled });
+    await loadNotifications();
+    S.msg = enabled ? "Email reminders enabled for future alerts." : "Email reminders disabled.";
+  } catch (error) { S.err = error.message; }
+  S.notificationsSaving = false; render();
+}
+
+async function markReminderRead(id) {
+  if (S.notificationsSaving) return;
+  S.notificationsSaving = true; S.err = ""; render();
+  try {
+    await api("PATCH", "/api/notifications/" + id + "/read", {});
+    await loadNotifications();
+  } catch (error) { S.err = error.message; }
+  S.notificationsSaving = false; render();
 }
 
 async function loadManagerDashboard() {
@@ -282,6 +397,9 @@ async function captureManagerForecast() {
 }
 
 async function boot() {
+  setInterval(function () {
+    if (S.me && S.me.role !== "superadmin" && !S.me.must_change_password) loadNotifications();
+  }, 60000);
   try {
     var r = await api("GET", "/api/me");
     S.me = r.user; S.config = r.config;
@@ -501,6 +619,9 @@ function go(view) {
   render();
   if (view === "reports") loadReport();
   if (view === "dashboard" && S.me.role === "manager") loadManagerDashboard();
+  if (view === "dashboard" && S.me.role === "sales") loadMyDay();
+  if (view === "calendar") loadCalendar();
+  if (view === "notifications") loadNotifications();
   if (view === "followups") {
     loadFollowupPage(1).then(render).catch(function (e) { S.err = e.message; render(); });
   }
@@ -512,7 +633,7 @@ async function logout() {
     await api("POST", "/api/logout");
     auditLogVersion++; platformActivityVersion++; featureCatalogVersion++; featureWorkspaceVersion++; featureSaveVersion++;
     subscriptionOverviewVersion++; subscriptionWorkspaceVersion++; subscriptionSaveVersion++;
-    managerDashboardVersion++;
+    managerDashboardVersion++; myDayVersion++; calendarVersion++; notificationsVersion++;
     S.me = null; S.err = ""; S.auditLogOpen = false; S.auditLog = null;
     S.auditLogError = ""; S.tenantCreated = null; S.platformActivity = null;
     S.platformActivityError = ""; S.platformActivityFilters = { from: "", to: "", workspace_id: "", event_type: "" };
@@ -521,6 +642,9 @@ async function logout() {
     S.subscriptionOverview = null; S.subscriptionPlans = []; S.subscriptionWorkspace = null; S.subscriptionWorkspaceId = null;
     S.subscriptionDraft = null; S.subscriptionSaving = false; S.subscriptionMessage = "";
     S.managerDashboard = null; S.managerDashboardError = ""; S.managerFollowupSaving = null; S.managerSnapshotSaving = false;
+    S.myDay = null; S.myDayError = ""; S.myDaySaving = false;
+    S.myDaySearchOpen = false; S.myDaySearch = ""; S.myDaySearchResults = null;
+    S.calendar = null; S.calendarError = ""; S.notifications = null; S.notificationsError = ""; S.notificationsSaving = false;
     render();
   } catch (e) {
     S.err = "Could not sign out: " + e.message;
@@ -937,6 +1061,7 @@ function superadminView() {
 
 function appView() {
   var items = [["dashboard", "Dashboard"], ["leads", "Leads"], ["followups", "Follow-ups"], ["products", "Product master"]];
+  items.push(["calendar", "Calendar"], ["notifications", "Reminders"]);
   if (S.me.role === "admin") {
     items.push(["reports", "Reports"], ["targets", "Targets"], ["users", "Users"]);
     if (S.config.territory_management_enabled) items.push(["territories", "Territories"]);
@@ -944,7 +1069,9 @@ function appView() {
   if (S.me.role === "manager") items.push(["reports", "Reports"], ["team", "Team"]);
   if (S.me.role === "admin" || S.me.role === "manager") items.push(["customers", "Suspects & customers"]);
   var nav = el("nav", {}, items.map(function (it) {
-    return el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
+    var button = el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
+    if (it[0] === "notifications") { notificationsBadge = button; updateNotificationsBadge(); }
+    return button;
   }));
   var head = el("header", {},
     el("strong", {}, "LeadOx"), nav, el("span", { class: "grow" }),
@@ -962,6 +1089,8 @@ function viewBody() {
   switch (S.view) {
     case "leads": return leadsView();
     case "followups": return followupsView();
+    case "calendar": return calendarView();
+    case "notifications": return notificationsView();
     case "form": return formView();
     case "products": return productsView();
     case "reports": return reportsView();
@@ -1059,6 +1188,13 @@ function targetSummaryView() {
 
 function dashboardView() {
   if (S.me.role === "manager") return managerDashboardView();
+  if (S.me.role === "sales") return el("div", {},
+    myDayView(),
+    el("details", { class: "card sales-performance" }, el("summary", {}, "Sales Performance"), performanceDashboardView()));
+  return performanceDashboardView();
+}
+
+function performanceDashboardView() {
   var d = S.overview;
   if (!d) return el("p", {}, "Loading dashboard...");
   var t = d.totals;
@@ -1112,6 +1248,185 @@ function dashboardView() {
       d.next_followups.length ? table(["Date", "Company", "Stage", "Value"],
         d.next_followups.map(function (l) { return [dueTag(l), l.company, l.stage, money(l.value)]; }), [3],
         function (i) { openForm(d.next_followups[i]); }) : el("p", {}, "No open follow-ups.")));
+}
+
+function calendarView() {
+  var labels = { followup: "Follow-up", closing: "Expected close", call: "Call",
+    meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review" };
+  function move(direction) {
+    var date = new Date(S.calendarDate + "T00:00:00Z");
+    if (S.calendarView === "month" || S.calendarView === "agenda") {
+      date.setUTCDate(1); date.setUTCMonth(date.getUTCMonth() + direction);
+    } else date.setUTCDate(date.getUTCDate() + direction * (S.calendarView === "week" ? 7 : 1));
+    S.calendarDate = date.toISOString().slice(0, 10); loadCalendar();
+  }
+  var range = calendarRange();
+  var picker = el("input", { type: "date", value: S.calendarDate, onChange: function (event) {
+    if (event.target.value) { S.calendarDate = event.target.value; loadCalendar(); }
+  } });
+  var controls = el("div", { class: "row" }, label("Date (UTC)", picker),
+    el("button", { onClick: function () { move(-1); } }, "Previous"),
+    el("button", { onClick: function () { S.calendarDate = new Date().toISOString().slice(0, 10); loadCalendar(); } }, "Today"),
+    el("button", { onClick: function () { move(1); } }, "Next"));
+  var modes = el("div", { class: "calendar-modes" }, ["day", "week", "month", "agenda"].map(function (mode) {
+    return el("button", { class: S.calendarView === mode ? "primary" : "", onClick: function () {
+      S.calendarView = mode; loadCalendar();
+    } }, mode.charAt(0).toUpperCase() + mode.slice(1));
+  }));
+  var content = null;
+  if (S.calendar) {
+    var byDate = Object.create(null);
+    S.calendar.events.forEach(function (event) {
+      var date = event.due_at.slice(0, 10);
+      if (!byDate[date]) byDate[date] = [];
+      byDate[date].push(event);
+    });
+    function eventNode(event) {
+      var time = event.all_day ? "All day" : event.due_at.slice(11, 16) + " UTC";
+      return el("li", {}, el("button", { class: "calendar-event", onClick: function () { return openMyDayLead(event.lead_id); } },
+        time + " · " + labels[event.type] + " · " + event.company + " (" + event.owner + ")"));
+    }
+    if (S.calendarView === "month" || S.calendarView === "week") {
+      var start = new Date(range.from + "T00:00:00Z");
+      var days = S.calendarView === "month" ? 42 : 7;
+      content = el("div", { class: "calendar-grid", "aria-label": S.calendarView + " calendar" },
+        Array.from({ length: days }, function (_, index) {
+          var day = new Date(start.getTime() + index * 86400000).toISOString().slice(0, 10);
+          return el("section", { class: "calendar-day" }, el("strong", {}, day),
+            byDate[day] ? el("ul", {}, byDate[day].map(eventNode)) : null);
+        }));
+    } else {
+      content = S.calendar.events.length ? el("ol", { class: "calendar-agenda" }, S.calendar.events.map(function (event) {
+        return el("li", {}, el("strong", {}, event.due_at.slice(0, 10)), el("ul", {}, eventNode(event)));
+      })) : el("p", {}, "No events in this period.");
+    }
+  }
+  return el("div", {}, el("h2", {}, "Calendar"),
+    el("p", { class: "muted" }, "UTC · visibility follows your existing lead permissions. Date-only events are all day."),
+    el("div", { class: "card" }, controls, modes, el("p", {}, range.from + " to " + range.to),
+      S.calendarLoading ? el("p", {}, "Loading calendar...") : null,
+      S.calendarError ? el("div", {}, el("p", { class: "error" }, "Calendar could not be loaded: " + S.calendarError),
+        el("button", { onClick: loadCalendar }, "Retry calendar")) : null, content));
+}
+
+function notificationsView() {
+  var labels = { not_contacted: "Customer not contacted", proposal: "Proposal pending", missed_followup: "Follow-up missed",
+    closing: "Expected close approaching", inactive: "Deal inactive" };
+  var data = S.notifications;
+  return el("div", {}, el("h2", {}, "Reminder Center"),
+    el("p", { class: "muted" }, "Alerts are generated for your own open leads. Emails contain no customer details."),
+    S.notificationsError ? el("div", { class: "card" }, el("p", { class: "error" }, "Reminders could not be loaded: " + S.notificationsError),
+      el("button", { onClick: loadNotifications }, "Retry reminders")) : null,
+    S.notificationsLoading && !data ? el("p", {}, "Loading reminders...") : null,
+    data ? el("section", { class: "card" }, el("h3", {}, "Email reminders"),
+      el("p", {}, data.smtp_configured ? (data.email_enabled ? "Enabled for future alerts." : "Disabled.") : "Email delivery is not configured by the administrator."),
+      el("button", { disabled: S.notificationsSaving || (!data.smtp_configured && !data.email_enabled),
+        onClick: function () { return updateReminderPreference(!data.email_enabled); } },
+      data.email_enabled ? "Disable email reminders" : "Enable email reminders"),
+      el("p", { class: "muted" }, "In-app reminders remain available. No WhatsApp notifications or calendar integrations are active.")) : null,
+    data ? el("section", { class: "card" }, el("div", { class: "row" }, el("h3", {}, "Active reminders"),
+      el("button", { onClick: loadNotifications }, "Refresh reminders")),
+      el("p", { class: "muted" }, "Showing up to " + data.limit + " current alerts; resolved alerts are hidden."),
+      data.items.length ? el("ul", { class: "reminder-list" }, data.items.map(function (item) {
+        return el("li", {}, el("div", {}, el("strong", {}, labels[item.kind] || item.kind),
+          " · ", el("button", { class: "quiet", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company),
+          el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC · Email: " + item.email_status)),
+        item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
+          onClick: function () { return markReminderRead(item.id); } }, "Mark read"));
+      })) : el("p", {}, "No active reminders.")) : null);
+}
+
+function myDayView() {
+  var d = S.myDay;
+  var labels = { followup: "Follow-up", call: "Scheduled call", meeting: "Meeting", demo: "Demonstration",
+    proposal: "Proposal follow-up", closing: "Closing opportunity", inactivity: "Lead without activity", assignment: "Manager assignment" };
+  function quick(intent) {
+    go("leads");
+    S.msg = intent === "call" ? "Select a lead, then log a call in Activity." :
+      intent === "meeting" ? "Select a lead, then schedule a meeting in My Day scheduling." :
+      "Select a lead and set its next follow-up date.";
+    render();
+  }
+  var customerSearch = el("input", { type: "search", value: S.myDaySearch, placeholder: "Customer or contact",
+    onInput: function (event) { S.myDaySearch = event.target.value; } });
+  var searchForm = S.myDaySearchOpen ? el("form", { onSubmit: async function (event) {
+    event.preventDefault();
+    try {
+      S.myDaySearchResults = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=25&q=" + encodeURIComponent(S.myDaySearch));
+      S.err = "";
+    } catch (error) { S.myDaySearchResults = null; S.err = error.message; }
+    render();
+  } }, label("Search your manager's customer registry", customerSearch), el("button", { type: "submit" }, "Search"),
+  S.myDaySearchResults ? el("div", {},
+    el("p", {}, S.myDaySearchResults.total + " results; showing up to 25."),
+    S.myDaySearchResults.items.length ? table(["Customer", "Contact", "Email", "Phone"], S.myDaySearchResults.items.map(function (record) {
+      return [record.company, record.contact || "—", record.email || "—", record.phone || "—"];
+    })) : el("p", {}, "No matching customers.")) : null) : null;
+  function dateText(due) {
+    return due.length > 10 ? due.slice(0, 16).replace("T", " ") + " UTC" : due + " (time not set)";
+  }
+  function taskRow(task) {
+    var timed = task.kind === "call" || task.kind === "meeting" || task.kind === "demo";
+    var due = el("input", { type: timed ? "datetime-local" : "date", "aria-label": "Reschedule " + labels[task.kind] + " for " + task.company });
+    var phone = (task.phone || "").replace(/[^0-9+]/g, "");
+    var whatsapp = (task.phone || "").replace(/\D/g, "");
+    var actions = el("div", { class: "my-day-actions" },
+      el("button", { type: "button", onClick: function () { return openMyDayLead(task.lead_id); } }, "Open"),
+      phone ? el("a", { href: "tel:" + encodeURIComponent(phone) }, "Call") : null,
+      d.whatsapp_enabled && whatsapp ? el("a", { href: "https://wa.me/" + whatsapp, target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
+      task.email ? el("a", { href: "mailto:" + encodeURIComponent(task.email) }, "Email") : null,
+      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "complete"); } }, "Complete"),
+      due,
+      el("button", { type: "button", disabled: S.myDaySaving, onClick: function () { return myDayAction(task, "reschedule", due.value); } }, "Reschedule"));
+    return [task.priority, task.company, dateText(task.due_at), labels[task.kind], actions];
+  }
+  if (!d) return el("section", { class: "card" }, el("h2", {}, "My Day"),
+    S.myDayError ? el("div", {}, el("p", { class: "error" }, "My Day could not be loaded: " + S.myDayError),
+      el("button", { onClick: loadMyDay }, "Retry")) : el("p", {}, "Loading My Day..."));
+  var groups = [
+    ["Overdue Follow-Ups", d.tasks.filter(function (t) { return t.kind === "followup" && t.due_at.slice(0, 10) < d.today; })],
+    ["Today's Follow-Ups", d.tasks.filter(function (t) { return t.kind === "followup" && t.due_at.slice(0, 10) === d.today; })],
+    ["Scheduled Calls", d.tasks.filter(function (t) { return t.kind === "call"; })],
+    ["Meetings", d.tasks.filter(function (t) { return t.kind === "meeting"; })],
+    ["Demonstrations", d.tasks.filter(function (t) { return t.kind === "demo"; })],
+    ["Proposal Follow-Ups", d.tasks.filter(function (t) { return t.kind === "proposal"; })],
+    ["Closing Opportunities", d.tasks.filter(function (t) { return t.kind === "closing"; })],
+    ["Lead Inactivity", d.tasks.filter(function (t) { return t.kind === "inactivity"; })],
+    ["Manager Assignments", d.tasks.filter(function (t) { return t.kind === "assignment"; })]
+  ];
+  var agenda = d.tasks.filter(function (t) { return t.due_at.slice(0, 10) === d.today; }).sort(function (a, b) {
+    return (a.due_at.length === 10) - (b.due_at.length === 10) || a.due_at.localeCompare(b.due_at);
+  });
+  return el("div", { class: "my-day" },
+    el("h2", {}, "My Day"),
+    el("p", { class: "muted" }, "Dates and scheduled times are UTC. Date-only reminders do not have a time."),
+    el("section", { class: "card", "aria-label": "Quick actions" }, el("h3", {}, "Quick Actions"),
+      el("div", { class: "my-day-actions" },
+        el("button", { onClick: function () { openForm(null); } }, "Create Lead"),
+        el("button", { onClick: function () { quick("call"); } }, "Log Call"),
+        el("button", { onClick: function () { quick("followup"); } }, "Schedule Follow-Up"),
+        el("button", { onClick: function () { quick("meeting"); } }, "Create Meeting"),
+        el("button", { onClick: function () { S.myDaySearchOpen = !S.myDaySearchOpen; render(); } }, "Search Customer")),
+      searchForm),
+    el("section", { class: "card", "aria-label": "Attention center" }, el("h3", {}, "Attention Center"),
+      el("div", { class: "grid" },
+        el("div", { class: "metric" }, el("strong", {}, groups[0][1].length), el("span", {}, "Overdue follow-ups")),
+        el("div", { class: "metric" }, el("strong", {}, groups[7][1].length), el("span", {}, "Leads without activity for 7 days")),
+        el("div", { class: "metric" }, el("strong", {}, groups[6][1].length), el("span", {}, "Upcoming closures")),
+        el("div", { class: "metric" }, el("strong", {}, d.high_value.length), el("span", {}, "Highest-value open opportunities"))),
+      d.high_value.length ? el("ul", {}, d.high_value.map(function (l) {
+        return el("li", {}, el("button", { onClick: function () { return openMyDayLead(l.id); } }, l.company), " " + money(l.value));
+      })) : null),
+    el("section", { class: "card", "aria-label": "Today's agenda" }, el("h3", {}, "Today's Agenda"),
+      agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {}, dateText(t.due_at) + " · " + labels[t.kind] + " · " + t.company); })) :
+        el("p", {}, "No tasks due today.")),
+    el("section", { class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Tasks"),
+      el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
+      groups.map(function (group) {
+        return el("details", { open: group[1].length > 0 },
+          el("summary", {}, group[0] + " (" + group[1].length + ")"),
+          group[1].length ? table(["Priority", "Customer", "Due (UTC)", "Action", "Quick actions"], group[1].map(taskRow)) : el("p", {}, "None."));
+      })));
 }
 
 function managerDashboardView() {
@@ -1351,11 +1666,27 @@ function addLine() {
   S.form.lines.push({ product_id: p ? p.id : "", qty: 1, unit_price: p ? p.price : 0 });
 }
 
+async function loadProspectRecommendations(form) {
+  var owner = S.me.role === "admin" ? S.users.filter(function (user) { return user.id === Number(form.owner_id); })[0] : null;
+  var managerId = owner && (owner.role === "manager" ? owner.id : owner.role === "sales" ? owner.manager_id : null);
+  var suffix = managerId ? "&manager_id=" + managerId : "";
+  var version = (form.recommendationVersion || 0) + 1;
+  form.recommendationVersion = version;
+  try {
+    var recommendations = await Promise.all(["recent", "value", "unassigned"].map(function (kind) {
+      return api("GET", "/api/customer-records?recommendation=" + kind + "&page_size=5" + suffix);
+    }));
+    if (S.view === "form" && S.form === form && form.recommendationVersion === version) { form.recommendations = recommendations; render(); }
+  } catch (error) {
+    if (S.view === "form" && S.form === form && form.recommendationVersion === version) { S.err = "Prospect recommendations could not be loaded: " + error.message; render(); }
+  }
+}
+
 async function openForm(lead) {
   S.err = ""; S.msg = "";
   if (lead) {
     S.form = {
-      id: lead.id, company: lead.company, contact: lead.contact, email: lead.email, phone: lead.phone,
+      id: lead.id, company: lead.company, contact: lead.contact, email: lead.email, phone: lead.phone, industry: lead.industry || "", website: lead.website || "",
       source: lead.source, stage: lead.stage, owner_id: lead.owner_id, next_followup: lead.next_followup || "",
       expected_close_date: lead.expected_close_date || "",
       country: lead.country || "", region: lead.region || "", city: lead.city || "", postal_code: lead.postal_code || "",
@@ -1371,9 +1702,10 @@ async function openForm(lead) {
       if (actWrap) actWrap.replaceChildren(activitiesNode());
     } catch (e) {}
   } else {
-    S.form = { id: null, company: "", contact: "", email: "", phone: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [] };
+    S.form = { id: null, company: "", contact: "", email: "", phone: "", industry: "", website: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [], recommendations: null, history: null, duplicates: null };
     addLine();
     S.view = "form"; render();
+    await loadProspectRecommendations(S.form);
   }
 }
 
@@ -1399,11 +1731,11 @@ async function submitLead(body) {
 function saveLead() {
   var f = S.form;
   var body = {
-    company: f.company, contact: f.contact, email: f.email, phone: f.phone, source: f.source,
+    company: f.company, contact: f.contact, email: f.email, phone: f.phone, industry: f.industry, website: f.website, source: f.source,
     stage: f.stage, next_followup: f.next_followup, expected_close_date: f.expected_close_date, note: f.note, lost_reason: f.lost_reason,
     lines: f.lines.map(function (l) { return { product_id: Number(l.product_id), qty: Number(l.qty), unit_price: Number(l.unit_price) }; })
   };
-  if (S.config.territory_management_enabled) {
+  if (S.config.territory_management_enabled || f.customer_record_id) {
     body.country = f.country;
     body.region = f.region;
     body.city = f.city;
@@ -1448,6 +1780,39 @@ function activitiesNode() {
   return el("div", {}, el("h3", {}, "Activity"), el("div", { class: "row" }, type, note, btn), el("ul", { class: "timeline" }, items));
 }
 
+function myDayScheduleForm(lead) {
+  var kind = el("select", {}, options([
+    { value: "call", label: "Scheduled call" },
+    { value: "meeting", label: "Meeting" },
+    { value: "demo", label: "Demonstration" },
+    { value: "proposal", label: "Proposal sent" }
+  ]));
+  var date = el("input", { type: "date", "aria-label": "Date (UTC)", required: true });
+  var time = el("input", { type: "time", "aria-label": "Time (UTC)" });
+  var errorText = el("p", { class: "error", "aria-live": "polite" });
+  var submit = el("button", { type: "submit" }, "Save schedule");
+  var saving = false;
+  return el("form", { class: "card", onSubmit: async function (event) {
+    event.preventDefault();
+    if (saving) return;
+    saving = true; submit.disabled = true;
+    try {
+      var body = kind.value === "proposal" ? { kind: "proposal", sent_date: date.value } :
+        { kind: kind.value, due_at: date.value + "T" + time.value };
+      var result = await api("POST", "/api/leads/" + lead.id + "/my-day-events", body);
+      if (S.form !== lead) return;
+      lead.activities.unshift({ type: "note", note: result.note, created_at: result.created_at, user_name: S.me.name });
+      S.err = ""; S.msg = kind.value === "proposal" ? "Proposal sent date recorded; follow-up is due in 3 days." :
+        "Scheduled in UTC. No invitation has been sent.";
+      render();
+    } catch (error) { errorText.textContent = error.message; }
+    finally { saving = false; submit.disabled = false; }
+  } }, el("h3", {}, "My Day scheduling"),
+    el("p", { class: "muted" }, "Record a scheduled call, meeting or demonstration, or when a proposal was actually sent. Times are UTC; no invitation is sent."),
+    el("div", { class: "row" }, label("Type", kind), label("Date (UTC)", date), label("Time (UTC; scheduled events)", time),
+      submit), errorText);
+}
+
 function formView() {
   var f = S.form;
   var admin = S.me.role === "admin";
@@ -1459,11 +1824,16 @@ function formView() {
       onInput: function (e) {
         f[key] = e.target.value;
         if (["country", "region", "city", "postal_code"].indexOf(key) >= 0) f.territorySuggestion = null;
+        if (["company", "email", "phone"].indexOf(key) >= 0 && f.duplicates) { f.duplicates = null; duplicateResults.replaceChildren(); }
       }
     }));
   };
   var pick = function (title, key, opts, rerender) {
-    return label(title, el("select", { value: String(f[key]), onChange: function (e) { f[key] = e.target.value; if (rerender) render(); } }, options(opts)));
+    return label(title, el("select", { value: String(f[key]), onChange: function (e) {
+      f[key] = e.target.value;
+      if (key === "owner_id" && !f.id) { f.recommendations = null; loadProspectRecommendations(f); }
+      if (rerender) render();
+    } }, options(opts)));
   };
 
   var totalEl = el("strong", {}, "");
@@ -1509,7 +1879,7 @@ function formView() {
   actWrap = el("div", {});
   if (f.id) actWrap.appendChild(activitiesNode());
 
-  var ownersList = admin ? S.users : S.teamUsers;
+  var ownersList = admin ? S.users : S.me.role === "sales" ? [S.me] : S.teamUsers;
   var owners = ownersList.filter(function (u) { return u.active; }).map(function (u) { return { value: String(u.id), label: u.name }; });
   function recordsForCurrentOwner(records) {
     var leadOwner = ownersList.filter(function (owner) { return owner.id === Number(f.owner_id); })[0];
@@ -1522,6 +1892,23 @@ function formView() {
   }
   var visibleCustomerRecords = recordsForCurrentOwner(S.customerRecords);
   var customerSelect = el("select", {});
+  async function selectProspect(record) {
+    f.customer_record_id = record.id;
+    f.customer_record_company = record.company;
+    ["company", "contact", "email", "phone", "country", "region", "city", "postal_code", "industry", "website"].forEach(function (key) {
+      f[key] = record[key] || "";
+    });
+    f.duplicates = null;
+    f.history = null;
+    if (!S.customerRecords.some(function (item) { return item.id === record.id; })) S.customerRecords.push(record);
+    render();
+    try {
+      var history = await api("GET", "/api/customer-records/" + record.id + "/history");
+      if (S.view === "form" && S.form === f && Number(f.customer_record_id) === record.id) { f.history = history; render(); }
+    } catch (error) {
+      if (S.view === "form" && S.form === f && Number(f.customer_record_id) === record.id) { S.err = "Prospect history could not be loaded: " + error.message; render(); }
+    }
+  }
   function refreshCustomerSelect() {
     var listed = visibleCustomerRecords.map(function (record) {
       return {
@@ -1541,14 +1928,19 @@ function formView() {
   refreshCustomerSelect();
   var customerSearch = el("input", {
     type: "search",
+    value: f.customerSearch || "",
     placeholder: "Search the manager's suspect and customer list",
     onInput: function (e) {
       if (customerSearchTimer) clearTimeout(customerSearchTimer);
       var query = e.target.value;
+      f.customerSearch = query;
       var version = ++customerSearchVersion;
       customerSearchTimer = setTimeout(async function () {
         var params = new URLSearchParams({ q: query, active_only: "true", page: "1", page_size: "100" });
         try {
+          var owner = ownersList.filter(function (item) { return item.id === Number(f.owner_id); })[0];
+          var managerId = owner && (owner.role === "manager" ? owner.id : owner.role === "sales" ? owner.manager_id : null);
+          if (admin && managerId) params.set("manager_id", String(managerId));
           var result = await api("GET", "/api/customer-records?" + params.toString());
           if (version !== customerSearchVersion || S.view !== "form" || S.form !== f) return;
           S.customerRecords = result.items;
@@ -1563,32 +1955,56 @@ function formView() {
       }, 250);
     }
   });
-  var customerPicker = label("Suspect / customer list record", customerSelect);
+  var customerPicker = label("Prospect / customer record", customerSelect);
   customerSelect.addEventListener("change", function (e) {
     f.customer_record_id = e.target.value || "";
     var record = S.customerRecords.filter(function (item) { return item.id === Number(f.customer_record_id); })[0];
     if (record) {
-      f.customer_record_company = record.company;
-      f.company = record.company;
-      f.contact = record.contact || "";
-      f.email = record.email || "";
-      f.phone = record.phone || "";
-      f.country = record.country || "";
-      f.region = record.region || "";
-      f.city = record.city || "";
-      f.postal_code = record.postal_code || "";
+      selectProspect(record);
+      return;
     } else if (!f.customer_record_id) {
       f.customer_record_company = "";
+      f.history = null;
     }
     render();
   });
   var customerRegistryFields = el("div", { class: "customer-picker" },
     customerPicker,
-    label("Search available records", customerSearch),
+    label("Search Manager Prospect Database", customerSearch),
     f.customer_record_id && !visibleCustomerRecords.some(function (record) { return record.id === Number(f.customer_record_id); })
       ? el("p", { class: "error" }, "This record is not available to the selected lead owner. Choose another record or select No linked customer.")
       : null,
-    el("p", { class: "muted" }, "Selecting a record copies its contact and location details and links it to this lead. The registry entry remains reusable for future opportunities."));
+    el("p", { class: "muted" }, "Search company, contact, email, phone, industry or country. Selecting a record copies its details and links the reusable prospect to this lead."),
+    f.history ? el("div", {},
+      el("strong", {}, "Relationship history"),
+      el("p", {}, f.history.leads.length + " recent accessible linked leads; " + f.history.activities.length + " recent activities."),
+      f.history.activities.map(function (activity) { return el("p", {}, activity.created_at.slice(0, 10) + " · " + activity.type + " · " + activity.note); })) : null);
+  var recommendationFields = !f.id && f.recommendations ? el("div", { class: "card" },
+    el("h3", {}, "Prospect recommendations"),
+    ["Recently contacted prospects", "High-value prospects", "Unassigned prospects"].map(function (title, i) {
+      var rows = recordsForCurrentOwner(f.recommendations[i].items);
+      return el("section", {}, el("strong", {}, title),
+        rows.length ? rows.map(function (record) {
+          return el("button", { type: "button", onClick: function () { selectProspect(record); } },
+            record.company + (i === 1 ? " · " + money(record.estimated_value) : i === 0 ? " · " + record.last_contact.slice(0, 10) : ""));
+        }) : el("p", { class: "muted" }, "None available."));
+    })) : null;
+  var duplicateResults = el("div", { "aria-live": "polite" });
+  if (f.duplicates) {
+    duplicateResults.appendChild(el("p", {}, f.duplicates.matches.length ? "Potential duplicates in your accessible leads and prospects:" : "No potential duplicates found."));
+    f.duplicates.matches.forEach(function (match) {
+      duplicateResults.appendChild(el("p", {}, match.company + " · " + (match.type || "lead") + " · " + match.owner_name + " · " + match.reasons.join(", ")));
+    });
+    if (f.duplicates.truncated) duplicateResults.appendChild(el("p", {}, "Results are limited; further matches may exist."));
+  }
+  var duplicateCheck = !f.id ? el("div", { class: "card" },
+    el("button", { type: "button", onClick: async function () {
+      try {
+        var params = new URLSearchParams({ company: f.company, email: f.email, phone: f.phone, customer_record_id: String(f.customer_record_id || "") }).toString();
+        var result = await api("GET", "/api/leads/duplicates?" + params);
+        if (S.view === "form" && S.form === f && new URLSearchParams({ company: f.company, email: f.email, phone: f.phone, customer_record_id: String(f.customer_record_id || "") }).toString() === params) { f.duplicates = result; render(); }
+      } catch (error) { S.err = "Duplicate check failed: " + error.message; render(); }
+    } }, "Check for duplicates"), duplicateResults) : null;
   var locationFields = S.config.territory_management_enabled
     ? [text("Country", "country"), text("State / region", "region"), text("City", "city"), text("Postal code", "postal_code")]
     : [];
@@ -1619,6 +2035,7 @@ function formView() {
     el("div", { class: "card" },
       el("div", { class: "grid" },
         text("Company", "company"), text("Contact", "contact"), text("Email", "email", "email"), text("Phone", "phone"),
+        text("Industry", "industry"), text("Website", "website"),
         pick("Source", "source", SOURCES), pick("Stage", "stage", STAGES, true),
         canAssign ? pick("Owner", "owner_id", owners, true) : null,
         customerRegistryFields,
@@ -1630,6 +2047,8 @@ function formView() {
         el("span", {}, STAGE_GUIDANCE[f.stage])),
       f.stage === "Lost" ? text("Why was it lost?", "lost_reason") : null,
       label("Notes", el("textarea", { rows: "3", onInput: function (e) { f.note = e.target.value; } }, f.note))),
+    recommendationFields,
+    duplicateCheck,
     el("div", { class: "card" },
       el("h3", {}, "Products"),
       lineRows,
@@ -1637,9 +2056,10 @@ function formView() {
       warnEl,
       el("p", {}, "Deal value: ", totalEl)),
     el("div", { class: "row" },
-      el("button", { class: "primary", onClick: saveLead }, "Save lead"),
+      el("button", { class: "primary", onClick: saveLead }, !f.id && f.customer_record_id ? "Convert prospect to lead" : "Save lead"),
       el("button", { onClick: function () { go("leads"); } }, "Cancel"),
       f.id && admin ? el("button", { class: "danger", onClick: deleteLead }, "Delete lead") : null),
+    f.id && isOpen(f) ? myDayScheduleForm(f) : null,
     f.id ? el("div", { class: "card" }, actWrap) : null);
   refresh();
   return node;

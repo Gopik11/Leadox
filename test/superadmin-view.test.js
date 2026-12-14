@@ -21,6 +21,7 @@ class Element {
   addEventListener(name, callback) { this.events[name] = callback; }
   replaceChildren(...children) { this.children = children; }
   get textContent() { return this.text + this.children.map(function (child) { return child.textContent; }).join(""); }
+  set textContent(value) { this.text = String(value); this.children = []; }
 }
 
 function findAll(element, predicate) {
@@ -373,6 +374,151 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
   assert.equal(completed, true);
   assert.match(root.textContent, /Follow-up completed/);
   assert.match(root.textContent, /No follow-ups due today or overdue/);
+});
+
+test("sales My Day retains performance metrics and completes a scoped task", async function () {
+  const root = new Element("root");
+  let completed = false;
+  const data = {
+    today: "2026-03-01", whatsapp_enabled: false, high_value: [],
+    tasks: [
+      { key: "call:7:1", kind: "call", lead_id: 7, company: "Example", due_at: "2026-03-01T09:00:00.000Z", priority: "Normal", phone: "", email: "", value: 100 },
+      { key: "followup:7:2026-02-28", kind: "followup", lead_id: 7, company: "Example", due_at: "2026-02-28", priority: "High", phone: "", email: "", value: 100 }
+    ]
+  };
+  const overview = {
+    totals: { open_value: 100, open_count: 1, won_value: 0, won_count: 0, lost_count: 0, win_rate: null },
+    overdue_count: 1, kpis: { avg_deal_value: null, avg_sales_cycle_days: null, stale_open_count: 0, missing_followup_count: 0 },
+    by_stage: [], by_source: [], next_followups: []
+  };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      if (url === "/api/my-day/actions") {
+        assert.equal(JSON.parse(options.body).key, "followup:7:2026-02-28");
+        completed = true;
+        data.tasks = data.tasks.filter(function (task) { return task.kind !== "followup"; });
+      } else if (url !== "/api/my-day" && url !== "/api/overview") throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return url === "/api/my-day" ? data : overview; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { FORECASTING: false } };
+  context.S.myDay = data;
+  context.S.overview = overview;
+  context.render();
+  assert.match(root.textContent, /My Day/);
+  assert.match(root.textContent, /Sales Performance/);
+  assert.match(root.textContent, /Open pipeline/);
+  assert.match(root.textContent, /2026-03-01 09:00 UTC.*Scheduled call/);
+  const overdue = findAll(root, function (node) { return node.tag === "details" && node.textContent.includes("Overdue Follow-Ups"); })[0];
+  await findAll(overdue, function (node) { return node.tag === "button" && node.textContent === "Complete"; })[0].events.click();
+  assert.equal(completed, true);
+  assert.match(root.textContent, /Task completed/);
+  assert.match(root.textContent, /Overdue Follow-Ups \(0\)/);
+});
+
+test("calendar modes and reminder controls use their scoped APIs", async function () {
+  const root = new Element("root");
+  const requests = [];
+  let enabled = false;
+  let read = false;
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url, options) {
+      requests.push(url);
+      if (url === "/api/notifications/preferences") enabled = JSON.parse(options.body).email_enabled;
+      if (url === "/api/notifications/4/read") read = true;
+      const body = url.startsWith("/api/calendar?") ? {
+        events: [{ lead_id: 7, type: "demo", due_at: "2026-03-31T09:00:00.000Z", all_day: false, company: "Example", owner: "Sales" }]
+      } : {
+        items: [{ id: 4, lead_id: 7, kind: "proposal", company: "Example", created_at: "2026-03-31T08:00:00Z",
+          read_at: read ? "2026-03-31T09:00:00Z" : null, email_status: "off" }],
+        unread_count: read ? 0 : 1, email_enabled: enabled, smtp_configured: true, limit: 100
+      };
+      return { ok: true, status: 200, json: async function () { return body; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { FORECASTING: false } };
+  context.S.view = "calendar";
+  context.S.calendarDate = "2026-03-31";
+  await context.loadCalendar();
+  assert.match(requests.at(-1), /from=2026-02-23&to=2026-04-05/);
+  assert.match(root.textContent, /09:00 UTC.*Demonstration.*Example/);
+  for (const [mode, range] of [
+    ["Week", "from=2026-03-30&to=2026-04-05"],
+    ["Day", "from=2026-03-31&to=2026-03-31"],
+    ["Agenda", "from=2026-03-01&to=2026-03-31"]
+  ]) {
+    findAll(root, function (node) { return node.tag === "button" && node.textContent === mode; })[0].events.click();
+    await new Promise(setImmediate);
+    assert.ok(requests.at(-1).includes(range));
+    assert.match(root.textContent, /Demonstration/);
+  }
+  context.S.view = "notifications";
+  await context.loadNotifications();
+  assert.match(root.textContent, /Reminders \(1\)/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Mark read"; })[0].events.click();
+  assert.equal(read, true);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Enable email reminders"; })[0].events.click();
+  assert.equal(enabled, true);
+  assert.match(root.textContent, /Enabled for future alerts/);
+});
+
+test("sales can select a recommended prospect and review duplicate warnings", async function () {
+  const root = new Element("root");
+  const prospect = { id: 8, manager_id: 3, company: "Example Corp", contact: "Alex", email: "alex@example.test", phone: "555-0101",
+    industry: "Aerospace", website: "https://example.test", country: "US", city: "Seattle", record_type: "Suspect", estimated_value: 2500 };
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: {
+      getElementById: function () { return root; },
+      createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); }
+    },
+    fetch: async function (url) {
+      let data;
+      if (url.includes("recommendation=value")) data = { items: [prospect] };
+      else if (url.includes("recommendation=")) data = { items: [] };
+      else if (url === "/api/customer-records/8/history") data = { leads: [{ id: 4 }], activities: [{ created_at: "2026-03-01T10:00:00Z", type: "call", note: "Conversation" }] };
+      else if (url.startsWith("/api/leads/duplicates?")) data = { matches: [{ company: "Example Corp", owner_name: "Sales", reasons: ["company"] }], truncated: false };
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return data; } };
+    }
+  });
+  const source = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  vm.runInContext(source.replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 9, name: "Sales", role: "sales", manager_id: 3 };
+  context.S.products = [{ id: 1, code: "P", name: "Product", active: true, price: 100, unit: "unit" }];
+  context.S.config = { currency: "$", max_discount: 0.15, features: {}, territory_management_enabled: true };
+  await context.openForm(null);
+  const prospectButton = findAll(root, function (node) { return node.tag === "button" && node.textContent.includes("Example Corp"); })[0];
+  assert.ok(prospectButton, "sales must see their manager's recommendations");
+  prospectButton.events.click();
+  await new Promise(setImmediate);
+  assert.equal(context.S.form.customer_record_id, 8);
+  assert.equal(context.S.form.industry, "Aerospace");
+  assert.equal(context.S.form.website, "https://example.test");
+  assert.equal(context.S.form.city, "Seattle");
+  assert.match(root.textContent, /Relationship history.*Conversation/);
+  assert.match(root.textContent, /Convert prospect to lead/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Check for duplicates"; })[0].events.click();
+  assert.match(root.textContent, /Potential duplicates.*Example Corp.*company/);
 });
 
 test("forecasting is removed from tenant views when the server disables it", async function () {

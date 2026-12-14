@@ -198,6 +198,63 @@ Startup adds `lead_stage_history`, `followup_completions`, `manager_forecast_sna
 
 Mutations require the existing `X-Requested-With: fetch` header. The dashboard does not expose a tenant-wide lead viewer to managers, and a disabled forecasting flag prevents retrieval of weighted pipeline and saved snapshots. Scores, AI, period-end accuracy and a complete scheduling workflow require separate designs and reliable data capture.
 
+## Sales Executive My Day
+
+Sales Executives see My Day first; their existing dashboard, KPIs, forecasts and targets remain under the collapsed **Sales Performance** section. Tasks are scoped to open leads currently owned by the signed-in executive in the current tenant. The agenda and task dates use UTC. Calls and meetings have an explicit UTC time; existing follow-up and expected-close dates do not, and are displayed without an invented time. Timed agenda entries precede date-only entries.
+
+- Current follow-up dates generate overdue or today reminders. Completing one uses the existing completion history and clears the lead's follow-up; rescheduling changes its follow-up date.
+- Open leads with an expected close date within the next seven UTC dates, or already past it, generate a closing reminder. Rescheduling this reminder does not change the lead's expected close date.
+- An open lead generates an inactivity reminder seven days after its latest update or logged activity. My Day's own completion/rescheduling log entries do not reset this timer. Completing the reminder suppresses it until another lead update or activity starts a new interval.
+- A manager assigning a lead to a Sales Executive generates an assignment reminder for that owner. Only assignments made after this version is installed are recorded; past assignments are not reconstructed.
+- From an open lead's **My Day scheduling** form, record an actual proposal sent date or schedule a call, meeting or demonstration. A proposal reminder is due three calendar days after the recorded sent date; calls, meetings and demonstrations are due at the entered UTC time. These records generate reminders automatically; there is no separate manual task-entry workflow.
+
+Tasks remain visible until completed, rescheduled, or their underlying lead or reminder source changes; rescheduled tasks reappear when due, except closing reminders also appear within seven days. The attention center shows overdue follow-ups, due inactivity reminders, closing reminders, and up to five highest-value open leads. Overdue reminders have high priority; other reminders are normal priority except closing reminders, which are medium. Customer search uses the executive's existing manager-owned customer registry permissions. Call, email and feature-enabled WhatsApp links open external applications and do not send or record communications. Completing a reminder records a task activity, not a call or meeting outcome. Scheduling a meeting does not send an invitation.
+
+Startup adds `my_day_events` and `my_day_reminders` without backfilling history. Events retain their assignee, creator, due date/time, proposal sent date and completion/cancellation status. Closing or reassigning a lead cancels its pending scheduled events and assignment reminders; deleted leads cascade their My Day records. Derived closing and inactivity reminders are keyed to the underlying close date or latest activity and may be completed or rescheduled independently. Follow-up completions continue to use `followup_completions`.
+
+### My Day API
+
+- `GET /api/my-day`: Sales Executive only; returns the caller's current tasks, top open leads and WhatsApp entitlement.
+- `POST /api/leads/:id/my-day-events`: an authorized lead owner, manager or admin records `{ "kind": "call" | "meeting" | "demo", "due_at": "YYYY-MM-DDTHH:mm" }` in UTC, or `{ "kind": "proposal", "sent_date": "YYYY-MM-DD" }`. The lead must be open and owned by a Sales Executive. Proposal dates cannot be in the future.
+- `POST /api/my-day/actions`: Sales Executive only; accepts `{ "key": "...", "action": "complete" }` or `{ "key": "...", "action": "reschedule", "due_at": "..." }`. Use a date for date-only reminders and a UTC `YYYY-MM-DDTHH:mm` value for calls, meetings and demonstrations. Stale or inaccessible tasks return 409. All mutations require the existing `X-Requested-With: fetch` header.
+
+## Calendar and Reminder Center
+
+The Calendar has UTC day, Monday-to-Sunday week, month and monthly agenda views. It derives all-day events from open leads' follow-up and expected close dates and pending proposal reviews; calls, meetings and demonstrations use their explicitly recorded UTC times. Completing or cancelling a scheduled event removes it from the calendar; closing or reassigning a lead cancels its pending scheduled events. Sales users see their own leads, managers see their own and direct reports' leads, and tenant admins see their tenant. Superadmins cannot access tenant business data through these endpoints. Scheduling does not send an invitation.
+
+Reminder Center creates alerts only for each open lead's **current owner**, even when a manager or admin can see the lead in the calendar. The worker reconciles active users' alerts on startup and approximately every minute; opening the center also reconciles that user's alerts. Rules are:
+
+- Customer not contacted: at least seven elapsed days since the most recent logged call, email or meeting, or lead creation if none.
+- Deal inactive: at least seven elapsed days since the latest lead update or logged activity, excluding My Day task logs.
+- Follow-up missed: the follow-up date is before the current UTC date.
+- Expected close approaching: the date is today through the next six UTC dates.
+- Proposal pending: a recorded proposal review is due (three calendar days after its recorded sent date) and not completed or cancelled.
+
+Read status does not complete the underlying task. Alerts are deduplicated by user, kind and source occurrence; resolved alerts are hidden. If an identical resolved occurrence becomes applicable again, its in-app alert is reactivated but its email is not automatically resent. The center displays the latest 100 active alerts without pagination; the navigation badge counts all active unread alerts. Calendar ranges are capped at 93 days but results within the range are not paginated; monitor resource usage with large datasets.
+
+### Schema and API
+
+Startup adds `notification_preferences(user_id, email_enabled)` and `reminder_notifications(id, tenant_id, user_id, lead_id, kind, occurrence, created_at, read_at, resolved_at, email_status, email_attempts, email_next_attempt, email_lease_until, email_lease_token)`, with user and delivery indexes and a unique user/kind/occurrence key. The startup migration rebuilds older `my_day_events` tables to permit `demo`, retaining their records and IDs. Existing follow-ups and close dates remain in `leads`; no historical event backfill is performed.
+
+- `GET /api/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD`: inclusive UTC range, at most 93 days; returns `{from,to,timezone:"UTC",events:[{id,type,lead_id,company,owner,due_at,all_day}]}`. Types are `followup`, `closing`, `call`, `meeting`, `demo` and `proposal`. Date-only `due_at` values are `YYYY-MM-DD`; timed events use UTC timestamps. IDs use `followup:<lead-id>`, `closing:<lead-id>` or `event:<event-id>`.
+- `GET /api/notifications`: reconciles the caller's alerts and returns `{items,unread_count,email_enabled,smtp_configured,limit}`. Each item includes `id`, `kind`, `created_at`, `read_at`, `email_status`, `lead_id` and `company`.
+- `PATCH /api/notifications/preferences`: accepts `{ "email_enabled": true | false }`. Enabling returns 409 when SMTP is not configured.
+- `PATCH /api/notifications/:id/read`: marks an accessible active alert read, returning `{ "ok": true }`; inaccessible alerts return 404. Mutations require `X-Requested-With: fetch`.
+
+### Delivery and future integrations
+
+In-app alerts are stored locally. Email is off by default; configure `SMTP_ENABLED=true`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_FROM` in the server's private environment, then restart and have each user opt in in Reminder Center. Port 465 uses implicit TLS; other ports require STARTTLS. An enabled but incomplete configuration prevents startup. Do not commit credentials. Emails contain generic reminder text only, although the SMTP provider receives the recipient's email address. Only newly generated occurrences while opted in are queued; opting out cancels queued deliveries, but cannot recall a message already in flight.
+
+The local worker claims at most 50 messages per pass, with a two-minute lease, five-minute retry delay and five-attempt limit. Failed delivery is shown in the center and logged without SMTP error details. Delivery is **at least once**: a crash or expired lease after provider acceptance may result in duplicates. SMTP acceptance is not proof of final delivery. Resolved alerts are hidden; logs and backups must be protected, and retention and production monitoring need operational policies.
+
+Calendar event IDs and UTC/all-day fields provide a starting point for future Google Calendar, Microsoft 365 or Outlook adapters. No OAuth, remote IDs, sync, invitations, webhooks or external calendar integration are implemented; a future adapter must define tenant-scoped authorization, external ID mappings, conflict handling and deletion semantics. No WhatsApp notification delivery is implemented; it would need a separate consent-aware channel and delivery adapter.
+
+### Upgrade and rollback
+
+Before upgrading, stop all old application processes and take and verify a SQLite-aware backup, including WAL data. Back up the application version and dependency state as well. Start only the new version, verify the migration and test the dashboard. Do not mix old and new processes.
+
+For rollback, stop the application and take a separate SQLite-aware backup of the current database first. Restore the verified pre-upgrade backup and the matching previous application version and dependencies, then verify integrity and access before restarting. Restoring that backup discards **all** data changes made since it was taken, including new leads, follow-up completions and schedules; agree on reconciliation before restoring. Merely reverting code does not undo new tables or restore cleared follow-up dates. Keep backups private and test restoration separately.
+
 ## Production deployment
 
 The application binds to `127.0.0.1`; expose it through a trusted reverse proxy configured for HTTPS. Set `NODE_ENV=production` and `COOKIE_SECURE=true` in the deployment environment. Startup fails closed if production is configured without secure cookies.
@@ -232,7 +289,24 @@ The target API is `GET /api/targets/:year` for a role-scoped report and admin-on
 
 Sales Managers maintain a customer list shared with their direct Sales Executives. Admins can choose a manager to view or import that manager's list. From **Suspects & customers**, download the `.xlsx` template (which includes existing records), update it, and upload it to merge changes. Keep the template headers unchanged, use the Customer ID to update a record, and leave the ID blank to add one. Matching new rows are reconciled by email, phone, then company/contact. Rows omitted from an upload are preserved; set `Active` to `No` to deactivate a record without deleting it. Uploads are limited to 5 MB and 5,000 data rows; row-level errors are reported in the import results.
 
-When creating or editing a lead, authorized users can search the active list available to the lead's manager. Selecting a record copies its contact and location details and links the reusable registry entry to the lead. The server verifies team access and prevents cross-manager links. Registry endpoints include `GET /api/customer-records`, `GET /api/customer-records/template.xlsx`, and `POST /api/customer-records/import.xlsx`.
+### Intelligent lead creation
+
+The new-lead form searches active manager-owned records by company, contact, email, phone, industry or country. Selecting a record copies company, contact, email, phone, industry, website and location into the lead, displays accessible relationship history, and links the reusable registry entry. **Convert prospect to lead** saves through the normal lead workflow, including product, ownership and duplicate validation. It does not change or delete the original prospect. Existing linked leads and their activity remain associated through `customer_record_id`; history shows up to 20 accessible leads and 20 accessible activities, not other teams' leads.
+
+The form recommends up to five prospects per group: most recently contacted through an accessible linked lead's logged call, email or meeting; highest manager-entered estimated value; and prospects without a current active Sales Executive assignee in that manager's team. Missing values or contact history are not inferred. Sales Executives can see their manager's shared prospect list but only their own linked lead history; managers see their team, and admins see their tenant. Choose a lead owner before searching when using an admin account.
+
+The duplicate check and save warning cover active accessible registry records and accessible leads, using case-insensitive exact company/email, phone digits, and similar company names sharing the first three characters and within 20% edit distance (at most two edits). It is advisory: users may explicitly save anyway. The selected prospect itself is excluded, but its linked leads are not. Searches never inspect other tenants or inaccessible teams; therefore “no matches” does not guarantee uniqueness across the whole system. At most 200 candidates of each type are examined and 20 matches returned; the response flags truncated results. Exact matches are prioritized. Search is not a substitute for a uniqueness constraint.
+
+Startup adds `industry` and `website` to `customer_records` and `leads`, plus nullable `estimated_value` and `assigned_to` to `customer_records`. Existing data is retained. The workbook appends Industry, Website, Estimated Value and Assigned Sales User ID columns; the **Sales users** sheet lists eligible IDs. Value must be blank or non-negative, and an assignee must be an active Sales Executive reporting to that list's manager. Blank clears a field. Legacy workbooks lacking these optional columns remain accepted and preserve existing values. A later inactive or transferred assignee is considered unassigned in recommendations. Take a verified SQLite-aware backup before upgrading; the general upgrade and rollback instructions above also apply.
+
+APIs:
+
+- `GET /api/customer-records?q=...&manager_id=...&page=1&page_size=100` returns scoped, paginated records; `recommendation=recent|value|unassigned` selects a prospect recommendation group. The optional manager ID is for admins. Text search is a case-insensitive literal substring, including industry and country.
+- `GET /api/customer-records/:id/history` returns `{leads,activities}` restricted to the caller's existing lead scope.
+- `GET /api/leads/duplicates?company=...&email=...&phone=...&customer_record_id=...` returns `{matches,truncated}`; match items contain `id`, `type`, `company`, `owner_name`, `stage` and `reasons`.
+- `POST /api/leads` accepts `customer_record_id`, `industry` and `website` along with the normal lead fields; a 409 duplicate warning can be explicitly overridden using the existing `force` flag. `PATCH /api/leads/:id` preserves these fields when omitted.
+
+Searches use tenant/manager indexes, and duplicate lookups use tenant/company and tenant/email indexes where SQLite can apply them. Substring, normalized-phone and similarity matching still scan within the permitted scope; monitor response times on large registries. The results are bounded but substring matching is not full-text indexed. Registry workbook APIs remain `GET /api/customer-records/template.xlsx` and `POST /api/customer-records/import.xlsx`.
 
 ## Lead list API
 

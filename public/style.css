@@ -89,6 +89,19 @@ tr.click:hover { background: #f1f5ff; }
 .manager-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 220px; }
 .manager-dashboard details summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
 .manager-dashboard h4 { margin: 16px 0 8px; }
+.my-day-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.my-day-actions input { max-width: 220px; }
+.my-day details summary, .sales-performance > summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
+.my-day details { border-top: 1px solid #e6e9ee; }
+.calendar-modes { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(135px, 1fr)); overflow-x: auto; border: 1px solid #dde1e6; }
+.calendar-day { min-height: 100px; padding: 8px; border: 1px solid #e6e9ee; overflow-wrap: anywhere; }
+.calendar-day ul, .calendar-agenda ul { list-style: none; padding: 0; margin: 6px 0; }
+.calendar-event { text-align: left; width: 100%; padding: 6px; margin: 3px 0; overflow-wrap: anywhere; }
+.reminder-list { list-style: none; padding: 0; }
+.reminder-list li { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid #e6e9ee; }
+.reminder-list small { display: block; color: #5b6572; }
+@media (max-width: 700px) { .my-day-actions button, .my-day-actions a { min-height: 44px; display: inline-flex; align-items: center; } }
 @media (max-width: 700px) { .manager-quick-actions .btn, .manager-quick-actions button { min-height: 44px; } }
 @media (max-width: 700px) { .platform-timeline li { flex-wrap: wrap; gap: 6px 12px; } .platform-timeline time { flex-basis: 100%; } }
 .pipeline-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }

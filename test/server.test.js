@@ -804,6 +804,9 @@ test("migrates an existing single-tenant database without orphaning business dat
     assert.deepEqual(target, { amount: 12000, tenant_id: 1 });
     assert.equal(migratedDb.prepare("SELECT COUNT(*) AS count FROM lead_lines WHERE lead_id = 1 AND product_id = 1").get().count, 1);
     assert.equal(migratedDb.prepare("SELECT COUNT(*) AS count FROM activities WHERE lead_id = 1 AND user_id = 3").get().count, 1);
+    assert.equal(migratedDb.prepare("SELECT COUNT(*) AS count FROM my_day_events").get().count, 0, "migration must not invent events");
+    migratedDb.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, source_date, created_at, created_by) VALUES (1, 3, 'proposal', ?, ?, ?, 3)")
+      .run("2026-01-04", "2026-01-01", legacyTimestamp);
     assert.deepEqual(migratedDb.pragma("foreign_key_check"), []);
     migratedDb.prepare("INSERT INTO users (name,email,password_hash,role,active,created_at,tenant_id) VALUES (?,?,?,?,1,?,1)")
       .run("New Manager", "new-manager@example.test", "hash", "manager", new Date().toISOString());
@@ -825,6 +828,13 @@ test("migrates an existing single-tenant database without orphaning business dat
     await once(proc, "exit");
     const featureEraDb = new Database(legacyPath);
     featureEraDb.exec(
+      "CREATE TABLE my_day_events_old (id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE, " +
+      "assigned_to INTEGER NOT NULL REFERENCES users(id), kind TEXT NOT NULL CHECK (kind IN ('call','meeting','proposal','assignment')), " +
+      "due_at TEXT NOT NULL, source_date TEXT, created_at TEXT NOT NULL, created_by INTEGER NOT NULL REFERENCES users(id), " +
+      "completed_at TEXT, completed_by INTEGER REFERENCES users(id), cancelled_at TEXT);" +
+      "INSERT INTO my_day_events_old SELECT * FROM my_day_events; DROP TABLE my_day_events;" +
+      "ALTER TABLE my_day_events_old RENAME TO my_day_events;" +
+      "CREATE INDEX idx_my_day_events_assignee ON my_day_events(assigned_to, completed_at, due_at);" +
       "CREATE TABLE audit_feature_era (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, actor_id INTEGER NOT NULL, " +
       "actor_email TEXT NOT NULL, tenant_id INTEGER NOT NULL, tenant_name TEXT NOT NULL, tenant_slug TEXT NOT NULL, " +
       "action TEXT NOT NULL CHECK (action IN ('tenant_created','tenant_suspended','tenant_reactivated','feature_enabled','feature_disabled')), " +
@@ -847,6 +857,10 @@ test("migrates an existing single-tenant database without orphaning business dat
     assert.equal(retainedFeatures.history.total, 1);
     assert.equal(retainedFeatures.history.items[0].new_override, 1);
     const restartedDb = new Database(legacyPath);
+    assert.deepEqual(restartedDb.prepare("SELECT kind, due_at, source_date FROM my_day_events").get(),
+      { kind: "proposal", due_at: "2026-01-04", source_date: "2026-01-01" });
+    restartedDb.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, created_at, created_by) VALUES (1, 3, 'demo', ?, ?, 3)")
+      .run("2026-01-04T09:00:00.000Z", legacyTimestamp);
     assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM platform_audit_log WHERE id = 7").get().count, 1);
     assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 2);
     assert.equal(restartedDb.prepare("SELECT COUNT(*) AS count FROM platform_activity WHERE event_type = 'SUBSCRIPTION_CREATED'").get().count, 2);
@@ -915,12 +929,13 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const customers = template.getWorksheet("Customers");
   assert.deepEqual(customers.getRow(1).values.slice(1), [
     "Customer ID", "Company", "Contact", "Email", "Phone", "Record Type",
-    "Country", "Region", "City", "Postal Code", "Notes", "Active"
+    "Country", "Region", "City", "Postal Code", "Notes", "Active",
+    "Industry", "Website", "Estimated Value", "Assigned Sales User ID"
   ]);
   customers.addRow(["", "Registry Prospect", "Alex Example", "alex@registry.test", "555-0101", "Suspect",
     "US", "WA", "Seattle", "98101", "First import", "Yes"]);
   customers.addRow(["", "Existing Client", "Jamie Example", "jamie@client.test", "555-0102", "Customer",
-    "US", "OR", "Portland", "97201", "", "Yes"]);
+    "US", "OR", "Portland", "97201", "", "Yes", "Aerospace", "https://example.test", 12500]);
   const importResponse = await importWorkbook(manager.id, template);
   assert.equal(importResponse.status, 200);
   assert.deepEqual(
@@ -933,6 +948,7 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const prospect = updateCustomers.getRow(2);
   if (updateCustomers.rowCount > 2) updateCustomers.spliceRows(3, updateCustomers.rowCount - 2);
   prospect.getCell(2).value = "Registry Prospect Updated";
+  prospect.getCell(6).value = "Suspect";
   prospect.getCell(11).value = "Updated from Excel";
   updateCustomers.addRow(["", "", "Missing company", "", "", "Suspect", "", "", "", "", "", "Yes"]);
   const updateResponse = await importWorkbook(manager.id, updateWorkbook);
@@ -977,8 +993,37 @@ test("imports manager-owned customer workbooks and links records to team leads",
     password: "sales-test-password-2026"
   });
   const salesCookie = salesLogin.headers.get("set-cookie").split(";")[0];
+  const salesUser = await json(salesResponse);
   const salesRecords = await json(await request("/api/customer-records", "GET", undefined, salesCookie));
   assert.equal(salesRecords.total, 2);
+  assert.equal(linkedRecord.industry, "Aerospace");
+  assert.equal(linkedRecord.estimated_value, 12500);
+  assert.ok((await json(await request("/api/customer-records?q=Aerospace", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
+  assert.ok((await json(await request("/api/customer-records?q=US", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
+  const valueRecommendations = await json(await request("/api/customer-records?recommendation=value", "GET", undefined, salesCookie));
+  assert.equal(valueRecommendations.items[0].id, linkedRecord.id);
+  assert.ok((await json(await request("/api/customer-records?recommendation=unassigned", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
+  const assignWorkbook = await templateFor(manager.id);
+  let assignRow;
+  assignWorkbook.getWorksheet("Customers").eachRow(function (row, number) {
+    if (number > 1 && row.getCell(1).value === linkedRecord.id) assignRow = row;
+  });
+  assert.ok(assignRow);
+  assignRow.getCell(16).value = salesUser.id;
+  assert.equal((await importWorkbook(manager.id, assignWorkbook)).status, 200);
+  assert.ok(!(await json(await request("/api/customer-records?recommendation=unassigned", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
+  const legacyWorkbook = await templateFor(manager.id);
+  legacyWorkbook.getWorksheet("Customers").spliceColumns(13, 4);
+  assert.equal((await importWorkbook(manager.id, legacyWorkbook)).status, 200);
+  const preserved = (await json(await request("/api/customer-records", "GET", undefined, salesCookie))).items.find(function (item) { return item.id === linkedRecord.id; });
+  assert.equal(preserved.industry, "Aerospace");
+  assert.equal(preserved.assigned_to, salesUser.id);
+  const invalidAssignment = await templateFor(manager.id);
+  invalidAssignment.getWorksheet("Customers").eachRow(function (row, number) {
+    if (number > 1 && row.getCell(1).value === linkedRecord.id) row.getCell(16).value = otherManager.id;
+  });
+  const invalidResult = await json(await importWorkbook(manager.id, invalidAssignment));
+  assert.ok(invalidResult.errors.some(function (error) { return error.message.includes("active Sales Executive"); }));
 
   const productResponse = await request("/api/products", "POST", {
     code: "REGISTRY-TEST", name: "Registry Test Product", category: "Services", unit: "unit", price: 100, active: true
@@ -988,6 +1033,9 @@ test("imports manager-owned customer workbooks and links records to team leads",
     company: linkedRecord.company,
     contact: linkedRecord.contact,
     email: linkedRecord.email,
+    phone: linkedRecord.phone,
+    industry: linkedRecord.industry,
+    website: linkedRecord.website,
     customer_record_id: linkedRecord.id,
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
   }, salesCookie);
@@ -995,6 +1043,19 @@ test("imports manager-owned customer workbooks and links records to team leads",
   const linkedLead = await json(leadResponse);
   assert.equal(linkedLead.customer_record_id, linkedRecord.id);
   assert.equal(linkedLead.customer_record_company, linkedRecord.company);
+  assert.equal(linkedLead.industry, "Aerospace");
+  assert.equal(linkedLead.website, "https://example.test");
+  const duplicates = await json(await request("/api/leads/duplicates?phone=5550102", "GET", undefined, salesCookie));
+  assert.ok(duplicates.matches.some(function (item) { return item.id === linkedLead.id && item.reasons.includes("phone"); }));
+  const similar = await json(await request("/api/leads/duplicates?company=Registry%20Prospect%20Update", "GET", undefined, salesCookie));
+  assert.ok(similar.matches.some(function (item) { return item.id === linkedLead.id && item.reasons.includes("similar company"); }));
+  assert.equal((await request("/api/leads", "POST", { company: "Different Company", phone: linkedRecord.phone,
+    lines: [{ product_id: product.id, qty: 1, unit_price: 100 }] }, salesCookie)).status, 409);
+  assert.equal((await request("/api/leads/" + linkedLead.id + "/activities", "POST", { type: "call", note: "Conversation" }, salesCookie)).status, 201);
+  const history = await json(await request("/api/customer-records/" + linkedRecord.id + "/history", "GET", undefined, salesCookie));
+  assert.ok(history.leads.some(function (lead) { return lead.id === linkedLead.id; }));
+  assert.ok(history.activities.some(function (activity) { return activity.note === "Conversation"; }));
+  assert.ok((await json(await request("/api/customer-records?recommendation=recent", "GET", undefined, salesCookie))).items.some(function (item) { return item.id === linkedRecord.id; }));
   const managerLeadResponse = await request("/api/leads", "POST", {
     company: "Manager-Owned Linked Lead",
     customer_record_id: linkedRecord.id,
@@ -1019,6 +1080,8 @@ test("imports manager-owned customer workbooks and links records to team leads",
     lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
   }, salesCookie);
   assert.equal(crossManagerLead.status, 404);
+  assert.equal((await request("/api/customer-records/" + linkedRecord.id + "/history", "GET", undefined, otherManagerCookie)).status, 404);
+  assert.equal((await json(await request("/api/leads/duplicates?email=" + encodeURIComponent(linkedRecord.email), "GET", undefined, otherManagerCookie))).matches.length, 0);
 });
 
 test("isolates tenant data, provisions one-time tenant admin access, and suspends workspaces", async function () {
@@ -1318,9 +1381,9 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
     return json(response);
   }
   const manager = await createUser("Dashboard Manager", "dashboard-manager@example.test", "manager");
-  await createUser("Dashboard Sales", "dashboard-sales@example.test", "sales", manager.id);
+  const sales = await createUser("Dashboard Sales", "dashboard-sales@example.test", "sales", manager.id);
   const otherManager = await createUser("Other Manager", "dashboard-other-manager@example.test", "manager");
-  await createUser("Other Sales", "dashboard-other-sales@example.test", "sales", otherManager.id);
+  const otherSales = await createUser("Other Sales", "dashboard-other-sales@example.test", "sales", otherManager.id);
   const managerCookie = sessionFor("dashboard-manager@example.test");
   const salesCookie = sessionFor("dashboard-sales@example.test");
   const otherCookie = sessionFor("dashboard-other-sales@example.test");
@@ -1344,6 +1407,13 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
     name: "Northwind Manager", email: "northwind-manager@example.test", role: "manager", password: "dashboard-test-password-2026"
   }, tenantAdminCookie);
   assert.equal(tenantManagerResponse.status, 201);
+  const tenantManager = await json(tenantManagerResponse);
+  const tenantSalesResponse = await request("/api/users", "POST", {
+    name: "Northwind Sales", email: "northwind-sales@example.test", role: "sales",
+    manager_id: tenantManager.id, password: "dashboard-test-password-2026"
+  }, tenantAdminCookie);
+  assert.equal(tenantSalesResponse.status, 201);
+  const tenantSalesCookie = sessionFor("northwind-sales@example.test");
   const tenantManagerCookie = sessionFor("northwind-manager@example.test");
   const tenantProducts = await json(await request("/api/products", "GET", undefined, tenantAdminCookie));
   const tenantLeadResponse = await request("/api/leads", "POST", {
@@ -1437,6 +1507,94 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   } finally {
     assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "FORECASTING", enabled: null }] }, superCookie)).status, 200);
   }
+
+  const assignedResponse = await request("/api/leads", "POST", {
+    company: "Assigned My Day Lead", owner_id: sales.id, next_followup: yesterday, expected_close_date: today,
+    lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
+  }, managerCookie);
+  assert.equal(assignedResponse.status, 201);
+  const assigned = await json(assignedResponse);
+  const agingDb = new Database(dbPath);
+  try {
+    const old = new Date(Date.now() - 9 * 86400000).toISOString();
+    agingDb.prepare("UPDATE leads SET created_at = ?, updated_at = ? WHERE id = ?").run(old, old, assigned.id);
+    agingDb.prepare("UPDATE activities SET created_at = ? WHERE lead_id = ?").run(old, assigned.id);
+  } finally { agingDb.close(); }
+  assert.equal((await request("/api/my-day", "GET", undefined, managerCookie)).status, 403);
+  assert.equal((await request("/api/my-day")).status, 401);
+  let myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
+  assert.deepEqual(myDay.tasks.filter(function (task) { return task.lead_id === assigned.id; }).map(function (task) { return task.kind; }).sort(),
+    ["assignment", "closing", "followup", "inactivity"]);
+  const inactivity = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "inactivity"; });
+  let notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
+  const alertKinds = notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).map(function (item) { return item.kind; }).sort();
+  assert.deepEqual(alertKinds, ["closing", "inactive", "missed_followup", "not_contacted"]);
+  const notification = notifications.items.find(function (item) { return item.lead_id === assigned.id && item.kind === "missed_followup"; });
+  assert.equal((await request("/api/notifications/" + notification.id + "/read", "PATCH", {}, tenantSalesCookie)).status, 404);
+  assert.equal((await request("/api/notifications/" + notification.id + "/read", "PATCH", {}, salesCookie)).status, 200);
+  notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
+  assert.ok(notifications.items.find(function (item) { return item.id === notification.id; }).read_at);
+  assert.equal(notifications.items.filter(function (item) { return item.lead_id === assigned.id; }).length, 4, "refresh must not duplicate alerts");
+  assert.equal(notifications.unread_count, notifications.items.filter(function (item) { return !item.read_at; }).length);
+  assert.equal((await request("/api/notifications/preferences", "PATCH", { email_enabled: true }, salesCookie)).status, 409);
+  assert.equal((await request("/api/notifications")).status, 401);
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, tenantSalesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id; }));
+  assert.equal((await request("/api/my-day/actions", "POST", { key: inactivity.key, action: "complete" }, tenantSalesCookie)).status, 409);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: inactivity.key, action: "reschedule", due_at: today }, salesCookie)).status, 200);
+  myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
+  assert.equal(myDay.tasks.find(function (task) { return task.key === inactivity.key; }).due_at, today);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: inactivity.key, action: "complete" }, otherCookie)).status, 409);
+  assert.equal((await request("/api/leads/" + assigned.id + "/my-day-events", "POST",
+    { kind: "call", due_at: today + "T25:00" }, salesCookie)).status, 400);
+  assert.equal((await request("/api/leads/" + assigned.id + "/my-day-events", "POST",
+    { kind: "call", due_at: today + "T09:00" }, tenantManagerCookie)).status, 404);
+  for (const kind of ["call", "meeting", "demo"]) {
+    assert.equal((await request("/api/leads/" + assigned.id + "/my-day-events", "POST",
+      { kind: kind, due_at: today + (kind === "call" ? "T09:00" : "T14:00") }, salesCookie)).status, 201);
+  }
+  const threeDaysAgo = new Date(Date.parse(today + "T00:00:00Z") - 3 * 86400000).toISOString().slice(0, 10);
+  assert.equal((await request("/api/leads/" + assigned.id + "/my-day-events", "POST",
+    { kind: "proposal", sent_date: threeDaysAgo }, salesCookie)).status, 201);
+  myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
+  assert.ok(["call", "meeting", "demo", "proposal"].every(function (kind) { return myDay.tasks.some(function (task) { return task.lead_id === assigned.id && task.kind === kind; }); }));
+  const calendarUrl = "/api/calendar?from=" + yesterday + "&to=" + today;
+  const ownCalendar = await json(await request(calendarUrl, "GET", undefined, salesCookie));
+  assert.equal(ownCalendar.timezone, "UTC");
+  assert.ok(["followup", "closing", "call", "meeting", "demo", "proposal"].every(function (kind) {
+    return ownCalendar.events.some(function (event) { return event.lead_id === assigned.id && event.type === kind; });
+  }));
+  assert.equal(ownCalendar.events.find(function (event) { return event.lead_id === assigned.id && event.type === "followup"; }).all_day, true);
+  assert.equal(ownCalendar.events.find(function (event) { return event.lead_id === assigned.id && event.type === "demo"; }).all_day, false);
+  assert.ok((await json(await request(calendarUrl, "GET", undefined, managerCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
+  assert.ok((await json(await request(calendarUrl, "GET", undefined, adminCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, tenantSalesCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, otherCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
+  assert.equal((await request("/api/calendar?from=2020-01-01&to=2021-01-01", "GET", undefined, salesCookie)).status, 400);
+  notifications = await json(await request("/api/notifications", "GET", undefined, salesCookie));
+  assert.ok(notifications.items.some(function (item) { return item.lead_id === assigned.id && item.kind === "proposal"; }));
+  const call = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "call"; });
+  assert.equal(call.due_at, today + "T09:00:00.000Z");
+  assert.equal((await request("/api/my-day/actions", "POST", { key: call.key, action: "complete" }, salesCookie)).status, 200);
+  assert.equal((await request("/api/my-day/actions", "POST", { key: call.key, action: "complete" }, salesCookie)).status, 409);
+  myDay = await json(await request("/api/my-day", "GET", undefined, salesCookie));
+  const followup = myDay.tasks.find(function (task) { return task.lead_id === assigned.id && task.kind === "followup"; });
+  const myDayRollbackDb = new Database(dbPath);
+  try {
+    myDayRollbackDb.exec("CREATE TRIGGER test_my_day_completion_failure BEFORE INSERT ON followup_completions BEGIN SELECT RAISE(ABORT, 'completion failure'); END");
+    assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete" }, salesCookie)).status, 500);
+    assert.equal(myDayRollbackDb.prepare("SELECT next_followup FROM leads WHERE id = ?").get(assigned.id).next_followup, yesterday);
+  } finally {
+    myDayRollbackDb.exec("DROP TRIGGER IF EXISTS test_my_day_completion_failure");
+    myDayRollbackDb.close();
+  }
+  assert.equal((await request("/api/my-day/actions", "POST", { key: followup.key, action: "complete" }, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/leads/" + assigned.id, "GET", undefined, salesCookie))).next_followup, null);
+  assert.equal((await request("/api/leads/" + assigned.id, "PATCH", { owner_id: otherSales.id }, adminCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id; }));
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items.some(function (item) { return item.lead_id === assigned.id; }));
+  assert.ok(!(await json(await request(calendarUrl, "GET", undefined, salesCookie))).events.some(function (event) { return event.lead_id === assigned.id; }));
+  assert.equal((await request("/api/leads/" + assigned.id, "PATCH", { owner_id: sales.id }, adminCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).tasks.some(function (task) { return task.lead_id === assigned.id && task.kind === "meeting"; }));
 });
 
 test("manages subscriptions with validation, isolated access and transactional history", async function () {

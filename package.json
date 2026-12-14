@@ -18,7 +18,8 @@
     "exceljs": "^4.4.0",
     "express": "^4.21.0",
     "express-rate-limit": "^7.4.0",
-    "helmet": "^8.0.0"
+    "helmet": "^8.0.0",
+    "nodemailer": "10.6.7"
   },
   "overrides": {
     "glob": "^14.0.6",
