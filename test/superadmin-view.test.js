@@ -60,6 +60,163 @@ test("mobile navigation follows role permissions and updates reminder counts", f
   assert.equal(findAll(root, function (node) { return node.textContent === "Alerts"; }).length, 0);
 });
 
+test("workspace density persists per user and sidebar preserves role navigation", function () {
+  const root = new Element("root"), stored = {};
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    localStorage: { getItem: function (key) { return stored[key] || null; },
+      setItem: function (key, value) { stored[key] = value; } },
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, tenant_id: 1, name: "Sales", role: "sales" };
+  context.S.view = "account";
+  context.render();
+  let shell = root.children[0];
+  assert.match(shell.className, /density-compact/);
+  const nav = findAll(root, function (node) { return node.attributes["aria-label"] === "Main navigation"; })[0];
+  assert.ok(nav.textContent.includes("Leads"));
+  assert.ok(!nav.textContent.includes("Users"));
+  const toggle = findAll(root, function (node) { return node.attributes["aria-controls"] === "workspace-navigation"; })[0];
+  toggle.events.click();
+  assert.equal(toggle.attributes["aria-expanded"], "false");
+  assert.match(findAll(root, function (node) { return node.attributes["aria-label"] === "Workspace navigation"; })[0].className, /collapsed/);
+  const density = findAll(root, function (node) { return node.attributes["aria-label"] === "Display density"; })[0];
+  density.events.change({ target: { value: "ultra" } });
+  assert.equal(root.children[0], shell);
+  assert.match(shell.className, /density-ultra/);
+  assert.equal(stored["leadox.display-density.1.2"], "ultra");
+  context.render();
+  shell = root.children[0];
+  assert.match(shell.className, /density-ultra/);
+  context.S.me = { id: 3, tenant_id: 1, name: "Viewer", role: "viewer" };
+  context.render();
+  assert.match(root.children[0].className, /density-compact/);
+  const viewerNav = findAll(root, function (node) { return node.attributes["aria-label"] === "Main navigation"; })[0];
+  assert.ok(!viewerNav.textContent.includes("New lead"));
+  assert.ok(!viewerNav.textContent.includes("Reminders"));
+});
+
+test("density storage failures are reported without disrupting the current view", function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams, console: { warn: function () {} },
+    localStorage: { getItem: function () { throw new Error("blocked"); }, setItem: function () { throw new Error("blocked"); } },
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, tenant_id: 1, name: "Sales", role: "sales" };
+  context.S.view = "account";
+  context.render();
+  const shell = root.children[0];
+  assert.ok(shell.textContent.includes("Display preference is unavailable in this browser."));
+  const density = findAll(root, function (node) { return node.attributes["aria-label"] === "Display density"; })[0];
+  density.events.change({ target: { value: "comfortable" } });
+  assert.equal(root.children[0], shell);
+  assert.match(shell.className, /density-comfortable/);
+  assert.ok(shell.textContent.includes("Display preference could not be saved in this browser."));
+});
+
+test("command search uses scoped sources, reports partial failure and hides forbidden shortcuts", async function () {
+  const root = new Element("root"), body = new Element("body"), requests = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { body: body, getElementById: function () { return root; },
+      createElement: function (tag) {
+        const node = new Element(tag);
+        node.focus = function () {};
+        node.showModal = function () {};
+        node.remove = function () {};
+        node.close = function () { if (node.events.close) node.events.close(); };
+        return node;
+      }, createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url) {
+      requests.push(url);
+      if (url.startsWith("/api/customer-records?")) return { ok: false, status: 500, json: async function () { return { error: "Customer search unavailable" }; } };
+      return { ok: true, status: 200, json: async function () { return { total: 1, items: [{ id: 7, company: "Example" }] }; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, tenant_id: 1, name: "Viewer", role: "viewer" };
+  context.S.config = { currency: "$", features: { COLLABORATION: false } };
+  context.S.products = [{ active: 1, code: "EX", name: "Example product" }];
+  context.openCommandBar();
+  const dialog = body.children[0];
+  assert.ok(!dialog.textContent.includes("New lead"));
+  assert.ok(!dialog.textContent.includes("Collaboration"));
+  const input = findAll(dialog, function (node) { return node.attributes["aria-label"] === "Search leads, customers and products"; })[0];
+  input.value = "Example";
+  await findAll(dialog, function (node) { return node.tag === "form"; })[0].events.submit({ preventDefault: function () {} });
+  assert.ok(requests.some(function (url) { return url.startsWith("/api/leads?") && url.includes("q=Example"); }));
+  assert.match(dialog.textContent, /Example product/);
+  assert.match(dialog.textContent, /Search failed: Customer search unavailable/);
+  input.events.input();
+  assert.ok(!dialog.textContent.includes("Example product"));
+});
+
+test("command search ignores results for an edited query", async function () {
+  const root = new Element("root"), body = new Element("body"), pending = [];
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { body: body, getElementById: function () { return root; },
+      createElement: function (tag) {
+        const node = new Element(tag);
+        node.focus = function () {}; node.showModal = function () {}; node.remove = function () {};
+        node.close = function () { if (node.events.close) node.events.close(); };
+        return node;
+      }, createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: function () { return new Promise(function (resolve) { pending.push(resolve); }); }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: {} };
+  context.openCommandBar();
+  const dialog = body.children[0];
+  const input = findAll(dialog, function (node) { return node.attributes["aria-label"] === "Search leads, customers and products"; })[0];
+  input.value = "Old query";
+  const search = findAll(dialog, function (node) { return node.tag === "form"; })[0].events.submit({ preventDefault: function () {} });
+  input.value = "New query"; input.events.input();
+  pending.forEach(function (resolve) { resolve({ ok: true, status: 200, json: async function () {
+    return { total: 1, items: [{ id: 7, company: "Old result" }] };
+  } }); });
+  await search;
+  assert.ok(!dialog.textContent.includes("Old result"));
+  dialog.events.keydown({ key: "Escape", preventDefault: function () {} });
+  assert.equal(context.commandDialog, null);
+});
+
+test("My Day command summary uses capped changes and reports unavailable sources", async function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url) {
+      if (url.endsWith("/actions")) return { ok: false, status: 500, json: async function () { return { error: "Unavailable" }; } };
+      return { ok: true, status: 200, json: async function () { return { since: "2026-03-01T00:00:00Z", limit: 50, items: [
+        { type: "mention", actor: "Manager", company: "Example", lead_id: 7, created_at: "2026-03-02T10:00:00Z" },
+        { type: "customer_update", actor: "Sales", company: "Example", customer_record_id: 3, created_at: "2026-03-02T09:00:00Z" }
+      ] }; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.myDay = { today: "2026-03-02", tasks: [], high_value: [], upcoming: [] };
+  await context.loadCollaborationAttention();
+  const changes = findAll(root, function (node) { return node.attributes["aria-label"] === "Since last login"; })[0];
+  assert.match(changes.textContent, /counts in the latest 50 changes/);
+  assert.match(changes.textContent, /Mentions 1/);
+  assert.match(changes.textContent, /Customer updates 1/);
+  assert.match(changes.textContent, /Approvals could not be loaded: Unavailable/);
+  assert.match(root.textContent, /Customer replies not tracked/);
+  context.S.threads.changes = { since: null, items: [], limit: 50 };
+  context.render();
+  assert.match(root.textContent, /No previous login baseline is available yet/);
+});
+
 test("responsive table labels cells and does not activate a row for nested controls", function () {
   const root = new Element("root");
   const context = vm.createContext({

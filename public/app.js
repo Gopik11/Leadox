@@ -25,6 +25,7 @@ var S = {
   calendarDate: new Date().toISOString().slice(0, 10),
   notifications: null, notificationsError: "", notificationsLoading: false, notificationsSaving: false,
   notificationThreads: null, notificationThreadsError: "", notificationFilter: "all",
+  density: "compact", densityKey: "", densityError: "", sidebarCollapsed: false,
   collaboration: { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false },
   collaborationNotifications: null, collaborationNotificationsError: "", collaborationLead: null, customerCollaboration: null,
   threads: null,
@@ -85,6 +86,9 @@ var mobileNotificationsBadge = null;
 var collaborationBadge = null;
 var collaborationVersion = 0;
 var collaborationNotificationsVersion = 0;
+var commandDialog = null;
+var commandUser = null;
+var commandFeatures = "";
 var PLATFORM_ACTIVITY_EVENTS = [
   ["WORKSPACE_CREATED", "Workspace created"],
   ["WORKSPACE_SUSPENDED", "Workspace suspended"],
@@ -135,6 +139,22 @@ function roleName(role) {
   return "Sales Executive";
 }
 function canAssignLeads() { return S.me.role === "admin" || S.me.role === "manager"; }
+function loadDensityPreference() {
+  var key = "leadox.display-density." + S.me.tenant_id + "." + S.me.id;
+  if (S.densityKey === key) return;
+  S.densityKey = key; S.density = "compact"; S.densityError = "";
+  try {
+    if (typeof localStorage === "undefined") {
+      S.densityError = "Display preference is unavailable in this browser.";
+      return;
+    }
+    var saved = localStorage.getItem(key);
+    if (["comfortable", "compact", "ultra"].indexOf(saved) !== -1) S.density = saved;
+  } catch (error) {
+    S.densityError = "Display preference is unavailable in this browser.";
+    console.warn("Could not read display preference:", error);
+  }
+}
 function isOpen(l) { return OPEN.indexOf(l.stage) >= 0; }
 function sum(a) { return a.reduce(function (s, l) { return s + l.value; }, 0); }
 function productById(id) { return S.products.filter(function (p) { return p.id === Number(id); })[0]; }
@@ -306,7 +326,11 @@ async function loadAll() {
   var customerData = await api("GET", "/api/customer-records?active_only=true&page=1&page_size=100");
   S.customerRecords = customerData.items;
   if (S.me.role === "manager") await loadManagerDashboard();
-  if (S.me.role === "sales") { await loadMyDay(); await loadCoaching(); }
+  if (S.me.role === "sales") {
+    await loadMyDay();
+    if (S.config.features && S.config.features.COLLABORATION) loadCollaborationAttention();
+    await loadCoaching();
+  }
   if (S.me.role !== "viewer") await loadNotifications();
   if (S.config.features && S.config.features.COLLABORATION) await loadCollaborationNotifications();
   if (S.me.role === "admin") {
@@ -512,6 +536,13 @@ async function captureManagerForecast() {
 }
 
 async function boot() {
+  document.addEventListener("keydown", function (event) {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k" &&
+        S.me && S.me.role !== "superadmin" && !S.me.must_change_password) {
+      event.preventDefault();
+      openCommandBar();
+    }
+  });
   setInterval(function () {
     if (S.me && S.me.role !== "superadmin" && S.me.role !== "viewer" && !S.me.must_change_password) loadNotifications();
     if (S.me && S.me.role !== "superadmin" && !S.me.must_change_password && S.config.features && S.config.features.COLLABORATION) loadCollaborationNotifications();
@@ -742,6 +773,8 @@ async function refreshSuperadminData() {
 }
 
 function render() {
+  if (commandDialog && (S.me !== commandUser || !S.me || S.me.must_change_password ||
+      JSON.stringify(S.config.features || {}) !== commandFeatures)) commandDialog.close();
   if (S.inviteToken) root.replaceChildren(acceptInvitationView());
   else if (!S.me) root.replaceChildren(loginView());
   else if (S.me.must_change_password) root.replaceChildren(changePasswordView());
@@ -966,7 +999,10 @@ function go(view) {
   render();
   if (view === "reports") loadReport();
   if (view === "dashboard" && S.me.role === "manager") loadManagerDashboard();
-  if (view === "dashboard" && S.me.role === "sales") loadMyDay();
+  if (view === "dashboard" && S.me.role === "sales") {
+    loadMyDay();
+    if (S.config.features && S.config.features.COLLABORATION) loadCollaborationAttention();
+  }
   if (view === "calendar") loadCalendar();
   if (view === "notifications") loadNotifications();
   if (view === "collaboration") { loadCollaboration(1); loadThreads(1); loadCollaborationAttention(); }
@@ -1492,7 +1528,7 @@ function superadminView() {
       featureWorkspaceView(), subscriptionWorkspaceView());
 }
 
-function appView() {
+function workspaceNavigationItems() {
   var items = [["dashboard", "Dashboard"], ["leads", "Leads"], ["followups", "Follow-ups"], ["products", "Product master"]];
   if (S.me.role !== "viewer") items.push(["calendar", "Calendar"], ["notifications", "Reminders"], ["coaching", "Coaching"], ["market", "Market Intelligence"]);
   if (S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT) items.push(["copilot", "Sales Copilot"]);
@@ -1504,24 +1540,130 @@ function appView() {
   if (S.me.role === "manager") items.push(["reports", "Reports"], ["team", "Team"]);
   if (S.me.role === "viewer") items.push(["reports", "Reports"], ["customers", "Suspects & customers"]);
   if (S.me.role === "admin" || S.me.role === "manager") items.push(["customers", "Suspects & customers"]);
+  return items;
+}
+
+function openCommandBar() {
+  if (commandDialog) return;
+  var user = S.me, version = 0, dialog, results = el("div", { class: "command-results", "aria-live": "polite" });
+  var input = el("input", { type: "search", placeholder: "Search leads, customers and products",
+    "aria-label": "Search leads, customers and products", onInput: function () { version++; results.replaceChildren(); } });
+  function run(action) {
+    dialog.close();
+    action();
+  }
+  var shortcuts = el("div", { class: "command-shortcuts" },
+    S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () { run(function () { openForm(null); }); } }, "New lead") : null,
+    workspaceNavigationItems().map(function (item) {
+      return el("button", { type: "button", onClick: function () { run(function () { go(item[0]); }); } }, item[1]);
+    }));
+  var form = el("form", { onSubmit: async function (event) {
+    event.preventDefault();
+    var query = input.value.trim(), request = ++version;
+    if (!query) { results.replaceChildren(el("p", { class: "error" }, "Enter a search term.")); return; }
+    results.replaceChildren(el("p", {}, "Searching..."));
+    var searches = await Promise.allSettled([
+      api("GET", "/api/leads?" + new URLSearchParams({ q: query, page: "1", page_size: "5" }).toString()),
+      api("GET", "/api/customer-records?" + new URLSearchParams({ q: query, active_only: "true", page: "1", page_size: "5" }).toString())
+    ]);
+    if (commandDialog !== dialog || S.me !== user || request !== version) return;
+    var products = S.products.filter(function (product) {
+      return product.active && [product.name, product.code, product.category].some(function (value) {
+        return String(value || "").toLowerCase().includes(query.toLowerCase());
+      });
+    });
+    function searchGroup(title, result, renderItem) {
+      return el("section", {}, el("h3", {}, title),
+        result.status === "rejected" ? el("p", { class: "error" }, "Search failed: " + result.reason.message) :
+          el("div", {}, el("small", {}, result.value.total + " matches; showing up to 5."),
+            result.value.items.length ? el("ul", {}, result.value.items.map(renderItem)) : el("p", {}, "No matches.")));
+    }
+    results.replaceChildren(
+      searchGroup("Leads and opportunities", searches[0], function (lead) {
+        return el("li", {}, el("button", { type: "button", onClick: function () {
+          run(function () { openMyDayLead(lead.id); });
+        } }, lead.company + (lead.contact ? " · " + lead.contact : "")));
+      }),
+      searchGroup("Active customers", searches[1], function (customer) {
+        return el("li", {}, customer.company + (customer.contact ? " · " + customer.contact : ""),
+          S.config.features && S.config.features.COLLABORATION ? el("button", { type: "button", onClick: function () {
+            run(function () { openCustomerConversation(customer.id); });
+          } }, "Discuss") : null);
+      }),
+      el("section", {}, el("h3", {}, "Active products"), el("small", {}, products.length + " matches; showing up to 5."),
+        products.length ? el("ul", {}, products.slice(0, 5).map(function (product) {
+          return el("li", {}, product.code + " · " + product.name);
+        })) : el("p", {}, "No matches.")));
+  } }, input, el("button", { type: "submit", class: "primary" }, "Search"));
+  dialog = el("dialog", { class: "command-dialog", "aria-label": "Search and quick actions",
+    onKeydown: function (event) { if (event.key === "Escape") { event.preventDefault(); dialog.close(); } },
+    onClose: function () { if (commandDialog === dialog) { commandDialog = null; commandUser = null; } dialog.remove(); } },
+    el("div", { class: "command-header" }, el("h2", {}, "Search and quick actions"),
+      el("button", { type: "button", onClick: function () { dialog.close(); }, "aria-label": "Close search" }, "Close")),
+    form, el("p", { class: "muted" }, "Search accessible leads, active customers and active products. Shortcuts open existing screens."),
+    results, el("h3", {}, "Quick actions and navigation"), shortcuts);
+  commandDialog = dialog; commandUser = user; commandFeatures = JSON.stringify(S.config.features || {});
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  input.focus();
+}
+
+function appView() {
+  loadDensityPreference();
+  var items = workspaceNavigationItems();
   var nav = el("nav", { class: "desktop-navigation", "aria-label": "Main navigation" }, items.map(function (it) {
-    var button = el("button", { class: S.view === it[0] ? "nav active" : "nav", onClick: function () { go(it[0]); } }, it[1]);
+    var button = el("button", { type: "button", class: S.view === it[0] ? "nav active" : "nav",
+      "aria-current": S.view === it[0] ? "page" : null, onClick: function () { go(it[0]); } }, it[1]);
     if (it[0] === "notifications") { notificationsBadge = button; updateNotificationsBadge(); }
     if (it[0] === "collaboration") { collaborationBadge = button; updateCollaborationBadge(); }
     return button;
   }));
   mobileNotificationsBadge = S.me.role !== "viewer" ? el("button", { type: "button", onClick: function () { go("notifications"); } }, "Alerts") : null;
   updateNotificationsBadge();
+  var shell, densitySelects = [], densityErrors = [];
+  function densityControl(className) {
+    var status = el("span", { class: "density-error", role: "status" }, S.densityError);
+    var select = el("select", { "aria-label": "Display density", value: S.density, onChange: function (event) {
+      S.density = event.target.value;
+      shell.className = "workspace-shell density-" + S.density;
+      densitySelects.forEach(function (input) { input.value = S.density; });
+      try {
+        localStorage.setItem(S.densityKey, S.density);
+        S.densityError = "";
+      } catch (error) {
+        S.densityError = "Display preference could not be saved in this browser.";
+        console.warn("Could not save display preference:", error);
+      }
+      densityErrors.forEach(function (message) { message.textContent = S.densityError; });
+    } }, options([{ value: "comfortable", label: "Comfortable" }, { value: "compact", label: "Compact" },
+      { value: "ultra", label: "Ultra compact" }]));
+    densitySelects.push(select); densityErrors.push(status);
+    return el("div", { class: "density-control " + className }, label("Display density", select), status);
+  }
+  var sidebar;
+  var toggle = el("button", { type: "button", class: "sidebar-toggle", "aria-controls": "workspace-navigation",
+    "aria-expanded": S.sidebarCollapsed ? "false" : "true", onClick: function () {
+      S.sidebarCollapsed = !S.sidebarCollapsed;
+      sidebar.className = "workspace-sidebar" + (S.sidebarCollapsed ? " collapsed" : "");
+      toggle.setAttribute("aria-expanded", S.sidebarCollapsed ? "false" : "true");
+      toggle.textContent = S.sidebarCollapsed ? "Show navigation" : "Hide navigation";
+    } }, S.sidebarCollapsed ? "Show navigation" : "Hide navigation");
+  sidebar = el("aside", { class: "workspace-sidebar" + (S.sidebarCollapsed ? " collapsed" : ""), "aria-label": "Workspace navigation" },
+    toggle, el("div", { id: "workspace-navigation", class: "sidebar-content" }, nav));
   var head = el("header", { class: "app-header" },
-    el("strong", {}, "LeadOx"), nav, el("span", { class: "grow" }),
+    el("strong", { class: "workspace-brand" }, "LeadOx"),
+    el("span", { class: "workspace-subtitle" }, "Sales workspace"), el("span", { class: "grow" }),
+    el("button", { type: "button", class: "desktop-control command-launch", onClick: openCommandBar }, "Search · Ctrl+K"),
+    densityControl("desktop-density"),
     S.me.role !== "viewer" ? el("button", { class: "primary desktop-control", onClick: function () { openForm(null); } }, "New lead") : null,
     el("button", { class: "quiet desktop-control", onClick: function () { go("account"); } }, S.me.name + " (" + roleName(S.me.role) + ")"),
     el("button", { class: "quiet desktop-control", onClick: logout }, "Sign out"),
     el("div", { class: "mobile-app-actions" },
-      el("button", { type: "button", onClick: function () { go("leads"); } }, "Search"),
+      el("button", { type: "button", onClick: openCommandBar }, "Search"),
       mobileNotificationsBadge,
       el("button", { type: "button", onClick: function () { go("account"); } }, "Profile")));
   var more = S.mobileMore ? el("section", { class: "mobile-more", "aria-label": "More navigation" },
+    densityControl("mobile-density"),
     items.map(function (it) {
       return el("button", { type: "button", class: S.view === it[0] ? "nav active" : "nav",
         onClick: function () { go(it[0]); } }, it[1]);
@@ -1550,7 +1692,10 @@ function appView() {
     S.msg ? el("p", { class: "notice" }, S.msg) : null,
     S.err ? el("p", { class: "error" }, S.err) : null,
     viewBody());
-  return el("div", {}, head, more, main, mobileNav, S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT ? salesAssistantWidget() : null);
+  shell = el("div", { class: "workspace-shell density-" + S.density }, head,
+    el("div", { class: "workspace-layout" }, sidebar, main), more, mobileNav,
+    S.me.role !== "viewer" && S.config.features && S.config.features.AI_COPILOT ? salesAssistantWidget() : null);
+  return shell;
 }
 
 function salesAssistantWidget() {
@@ -2065,19 +2210,21 @@ function threadState() {
     lead: null, kind: "direct", title: "", draft: "", transcript: "", file: null, summary: null,
     notifications: [], action: null, creating: false, voiceOpen: false, membersOpen: false, error: "", busy: false, version: 0,
     messageType: "information", messagePriority: "normal", assignee: "", dueAt: "",
-    attention: null, attentionError: "", changes: null, changesError: "", attentionVersion: 0 };
+    attention: null, attentionError: "", changes: null, changesError: "", attentionLoading: false, attentionVersion: 0 };
   return S.threads;
 }
 
 async function loadCollaborationAttention() {
   var t = threadState(), user = S.me, version = ++t.attentionVersion;
+  t.attentionLoading = true;
   var results = await Promise.allSettled([api("GET", "/api/collaboration/actions"), api("GET", "/api/collaboration/since-login")]);
   if (S.threads !== t || S.me !== user || version !== t.attentionVersion) return;
   t.attention = results[0].status === "fulfilled" ? results[0].value : null;
   t.attentionError = results[0].status === "rejected" ? results[0].reason.message : "";
   t.changes = results[1].status === "fulfilled" ? results[1].value : null;
   t.changesError = results[1].status === "rejected" ? results[1].reason.message : "";
-  if (S.view === "collaboration") render();
+  t.attentionLoading = false;
+  if (S.view === "collaboration" || (S.view === "dashboard" && S.me.role === "sales")) render();
 }
 
 function collaborationType(type) {
@@ -2099,7 +2246,10 @@ async function updateCollaborationAction(item, body) {
       var t = threadState();
       if (t.selected && t.selected.id === item.thread_id) await openThread(item.thread_id, t.messagePage);
     } else if (S.view === "calendar") await loadCalendar();
-    else if (S.view === "dashboard") await loadMyDay();
+    else if (S.view === "dashboard") {
+      await loadMyDay();
+      await loadCollaborationAttention();
+    }
     else if (S.view === "form" && S.form && S.form.id === item.lead_id) {
       var lead = await api("GET", "/api/leads/" + item.lead_id);
       S.form.collaboration_actions = lead.collaboration_actions;
@@ -2136,7 +2286,7 @@ function collaborationActionRow(item) {
   return el("li", { class: "collaboration-action-item" },
     el("div", {}, el("strong", {}, item.author_name + " · " + collaborationType(item.category)),
       " · " + item.company + " ", el("span", { class: "tag" + (item.priority === "urgent" || overdue ? " late" : " today") }, item.priority),
-      active ? el("span", { class: "tag" + (overdue ? " late" : "") }, dueLabel + " · " + item.status.replace(/_/g, " ")) : null,
+      active ? el("span", { class: "tag status-" + item.status + (overdue ? " late" : "") }, dueLabel + " · " + item.status.replace(/_/g, " ")) : null,
       item.due_at ? el("small", {}, " Due " + item.due_at.slice(0, 16).replace("T", " ") + " UTC") : null,
       el("p", { class: "collaboration-text" }, item.body)),
     active ? el("div", { class: "collaboration-toolbar" },
@@ -2151,7 +2301,7 @@ function collaborationActionRow(item) {
           return el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, status); } }, status.replace(/_/g, " "));
         })),
       collaborationSchedule(item)) :
-      el("small", {}, item.status + (item.resolved_at ? " · " + item.resolved_at.slice(0, 16).replace("T", " ") + " UTC" : "")));
+      el("small", { class: "tag status-" + item.status }, item.status + (item.resolved_at ? " · " + item.resolved_at.slice(0, 16).replace("T", " ") + " UTC" : "")));
 }
 
 function collaborationActionSection(data, title) {
@@ -2168,7 +2318,10 @@ function collaborationChangeRow(t, item) {
   return el("li", {}, el("strong", {}, labels[item.type]), " · " + (item.actor || "Unknown user") + " · " + item.company +
     (item.subject ? " · " + item.subject : "") + " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC ",
     el("button", { onClick: function () {
-      if (item.thread_id) { t.query = ""; return openThread(item.thread_id, 1); }
+      if (item.thread_id) {
+        if (S.view !== "collaboration") go("collaboration");
+        t.query = ""; return openThread(item.thread_id, 1);
+      }
       return item.customer_record_id ? openCustomerConversation(item.customer_record_id) : openMyDayLead(item.lead_id);
     } }, "Open"));
 }
@@ -3015,6 +3168,15 @@ function myDayView() {
       a.due_at.localeCompare(b.due_at) || a.key.localeCompare(b.key);
   });
   var attention = d.attention;
+  var collaborationEnabled = S.config.features && S.config.features.COLLABORATION;
+  var thread = collaborationEnabled ? S.threads : null;
+  var changes = thread && thread.changes;
+  var counts = thread && thread.attention && thread.attention.counts;
+  var recentKinds = [
+    ["Messages", ["message", "announcement"]], ["Mentions", ["mention"]],
+    ["Assignments", ["assignment", "task_assigned", "instruction"]],
+    ["Customer updates", ["customer_update"]], ["Opportunity updates", ["opportunity_update", "lead_update"]]
+  ];
   function attentionList(title, leads) {
     return el("details", {}, el("summary", {}, title + " (" + leads.length + ")"),
       leads.length ? el("ul", {}, leads.map(function (lead) {
@@ -3036,8 +3198,44 @@ function myDayView() {
     S.coachingError ? el("p", { class: "error" }, "Productivity could not be loaded: " + S.coachingError) : el("p", {}, "Loading productivity...");
   return el("div", { class: "my-day" },
     el("h2", {}, "My Day"),
-    el("p", { class: "muted" }, "Dates and scheduled times are UTC. Date-only reminders do not have a time."),
-    d.collaboration_actions ? collaborationActionSection(d.collaboration_actions, "Your collaboration actions") : null,
+    el("section", { class: "attention-strip", "aria-label": "My Day at a glance" },
+      el("div", { class: "attention-tile" }, el("strong", {}, agenda.length), el("span", {}, "Tasks due / overdue")),
+      el("div", { class: "attention-tile" }, el("strong", {}, groups[3][1].length), el("span", {}, "Meetings due")),
+      el("div", { class: "attention-tile" }, el("strong", {}, groups[0][1].length + groups[1][1].length), el("span", {}, "Follow-ups due")),
+      el("div", { class: "attention-tile" }, el("strong", {}, counts ? counts.approvals : "—"), el("span", {}, "Approvals")),
+      el("div", { class: "attention-tile" }, el("strong", {}, "—"), el("span", {}, "Customer replies not tracked")),
+      el("div", { class: "attention-tile" }, el("strong", {}, attention ? attention.high_value_at_risk.length : "—"), el("span", {}, "At risk among top 5"))),
+    el("section", { class: "card command-priorities", "aria-label": "What to do now" },
+      el("h3", {}, "What to do now"),
+      el("p", { class: "muted" }, "Task agenda: overdue work first, then high-value opportunities. Dates and scheduled times are UTC."),
+      d.collaboration_actions && d.collaboration_actions.items.length ?
+        el("div", {}, el("strong", {}, "Assigned action"), el("ul", { class: "collaboration-list collaboration-action-list" },
+          collaborationActionRow(d.collaboration_actions.items[0]))) : null,
+      agenda.length ? el("ol", { class: "command-agenda" }, agenda.slice(0, 3).map(function (task) {
+        return el("li", {}, el("span", { class: "tag" + (task.due_at.slice(0, 10) < d.today ? " late" : " today") },
+          task.due_at.slice(0, 10) < d.today ? "Overdue" : "Due today"),
+          " " + labels[task.kind] + " · " + dateText(task.due_at) + " · ",
+          el("button", { type: "button", onClick: function () { return openMyDayLead(task.lead_id); } }, task.company));
+      })) : el("p", {}, "No tasks due today or overdue.")),
+    collaborationEnabled ? el("section", { class: "card since-login", "aria-label": "Since last login" },
+      el("h3", {}, "Since last login"),
+      thread && thread.changesError ? el("p", { class: "error" }, "Changes could not be loaded: " + thread.changesError) :
+        !changes ? el("p", {}, "Loading changes...") :
+        !changes.since ? el("p", {}, "No previous login baseline is available yet.") :
+        el("div", {}, el("p", { class: "muted" }, "Since " + changes.since.slice(0, 16).replace("T", " ") +
+          " UTC · counts in the latest " + changes.limit + " changes"),
+          el("div", { class: "change-counts" }, recentKinds.map(function (kind) {
+            return el("span", { class: "tag" }, kind[0] + " " + changes.items.filter(function (item) { return kind[1].indexOf(item.type) !== -1; }).length);
+          })),
+          changes.items.length ? el("ul", { class: "collaboration-list collaboration-changes" },
+            changes.items.slice(0, 3).map(function (item) { return collaborationChangeRow(thread, item); })) :
+            el("p", {}, "No available changes."),
+          changes.items.length > 3 ? el("button", { type: "button", onClick: function () { go("collaboration"); } }, "View all available changes") : null),
+      thread && thread.attentionError ? el("p", { class: "error" }, "Approvals could not be loaded: " + thread.attentionError) : null,
+      thread && (thread.changesError || thread.attentionError) ?
+        el("button", { type: "button", onClick: loadCollaborationAttention }, "Retry updates") : null) : null,
+    d.collaboration_actions ? el("details", {}, el("summary", {}, "All assigned collaboration actions (" + d.collaboration_actions.total + ")"),
+      collaborationActionSection(d.collaboration_actions, "Your collaboration actions")) : null,
     el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Work"),
       el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
       groups.map(function (group) {
