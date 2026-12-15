@@ -50,6 +50,45 @@ tr.click:hover { background: #f1f5ff; }
 .collaboration-mentions input { width: auto; }
 .collaboration-hub audio { max-width: 100%; }
 .collaboration-hub h4, .collaboration-hub button { overflow-wrap: anywhere; }
+.collaboration-hub > h2 { margin-bottom: 8px; }
+.collaboration-overview, .collaboration-toolbar, .collaboration-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.collaboration-overview { margin-bottom: 12px; }
+.collaboration-hub summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+.collaboration-alerts .collaboration-list { max-height: 210px; overflow-y: auto; }
+.collaboration-alerts .collaboration-list li { padding: 6px 0; }
+.collaboration-layout { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 16px; }
+.collaboration-layout > * { min-width: 0; }
+.collaboration-sidebar { border-right: 1px solid #e6e9ee; padding-right: 12px; }
+.collaboration-thread { border-bottom: 1px solid #e6e9ee; padding: 6px 0; overflow-wrap: anywhere; }
+.collaboration-thread > button { padding: 5px 8px; text-align: left; }
+.collaboration-thread > .tag { margin-left: 5px; }
+.collaboration-thread small { display: block; color: #5b6572; }
+.collaboration-thread .thread-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.collaboration-thread .thread-active { background: #e8eefc; border-color: #1d4ed8; }
+.collaboration-conversation .muted { margin: 0 0 8px; }
+.collaboration-messages { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; }
+.collaboration-messages li { border: 0; border-radius: 9px; padding: 8px 10px; max-width: 90%; }
+.collaboration-messages .message-incoming { align-self: flex-start; background: #f0f2f5; }
+.collaboration-messages .message-outgoing { align-self: flex-end; background: #e8eefc; }
+.collaboration-messages .collaboration-text { margin: 3px 0; }
+.collaboration-message-actions button { padding: 4px 8px; font-size: 13px; }
+.collaboration-action { border: 1px solid #c4cad3; border-radius: 8px; padding: 10px; margin: 8px 0; }
+.collaboration-action .muted { margin: 6px 0; }
+.collaboration-attention h3 { margin-bottom: 8px; }
+.collaboration-action-list { margin: 8px 0; }
+.collaboration-action-list li { padding: 6px 0; }
+.collaboration-action-list .tag { margin-left: 4px; }
+.collaboration-message-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px; }
+.collaboration-message-options label { min-width: 0; }
+@media (max-width: 700px) {
+  .collaboration-layout { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .collaboration-sidebar { border-right: 0; border-bottom: 1px solid #e6e9ee; padding: 0 0 10px; max-height: 300px; overflow-y: auto; }
+  .collaboration-messages li { max-width: 100%; }
+}
+@media (max-width: 768px) {
+  .collaboration-hub button, .collaboration-hub summary,
+  .collaboration-action-item button, .collaboration-action-item summary { min-height: 44px; }
+}
 .superadmin-heading { margin: 4px 0 20px; }
 .superadmin-credential { overflow-wrap: anywhere; }
 .superadmin-heading h1 { margin-bottom: 4px; font-size: 26px; }

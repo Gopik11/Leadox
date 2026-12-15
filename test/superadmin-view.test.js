@@ -1003,6 +1003,104 @@ test("private collaboration opens a conversation and searches its messages", asy
   assert.ok(requests.some(function (item) { return item.url.includes("/messages?q=pricing"); }));
 });
 
+test("collaboration shows unread context and explicitly copies messages to lead actions", async function () {
+  const root = new Element("root"), requests = [];
+  let unread = 2, actionDone = false;
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } },
+    fetch: async function (url, options) {
+      requests.push({ url: url, method: options.method, body: options.body && JSON.parse(options.body) });
+      let data;
+      if (options.method === "PATCH") {
+        if (url.endsWith("/action")) actionDone = true;
+        else if (url.endsWith("/read")) unread = 0;
+        data = { ok: true };
+      }
+      else if (options.method === "POST") data = { id: 12 };
+      else if (url === "/api/leads/7") data = { id: 7, company: "Example", owner_id: 2, next_followup: "2026-03-10", followup_defer_reason: "" };
+      else if (url === "/api/collaboration/actions") data = {
+        counts: { pending: actionDone ? 0 : 1, approvals: actionDone ? 0 : 1, completed: actionDone ? 1 : 0, overdue: actionDone ? 0 : 1 },
+        items: [{ message_id: 9, thread_id: 8, author_name: "Sales", company: "Example", body: "Call tomorrow",
+          category: "approval_required", priority: "urgent", status: actionDone ? "approved" : "waiting", due_at: "2000-01-01T10:00:00.000Z" }], limit: 50 };
+      else if (url === "/api/collaboration/since-login") data = { since: "2026-03-01T00:00:00Z",
+        items: [{ type: "message", actor: "Sales", company: "Example", subject: "Deal room", thread_id: 8, created_at: "2026-03-01T10:00:00Z" }], limit: 50 };
+      else if (url.startsWith("/api/collaboration/threads?page=")) data = {
+        items: [{ id: 8, title: "Deal room", company: "Example", kind: "war_room", unread_count: unread,
+          latest: { author_name: "Sales", body: "Call tomorrow" } }], page: 1, pages: 1, total: 1 };
+      else if (url === "/api/collaboration/thread-notifications") data = { items: [], unread_count: unread };
+      else if (url === "/api/collaboration/threads/8") data = {
+        id: 8, title: "Deal room", company: "Example", kind: "war_room", created_by: 3, lead_id: 7,
+        members: [{ id: 3, name: "Manager" }, { id: 2, name: "Sales", action_eligible: true }] };
+      else if (url.startsWith("/api/collaboration/threads/8/messages?")) data = {
+        items: [{ id: 9, author_id: 2, author_name: "Sales", kind: "text", body: "Call tomorrow", created_at: "2026-03-01T10:00:00Z" },
+          { id: 10, author_id: 3, author_name: "Manager", kind: "text", body: "Please review", created_at: "2026-03-01T10:01:00Z", receipts: { read: 1, total: 1 } }], page: 1, pages: 1 };
+      else throw new Error("Unexpected request " + url);
+      return { ok: true, status: 200, json: async function () { return data; } };
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 3, name: "Manager", role: "manager" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.view = "collaboration";
+  await context.loadThreads(1);
+  await context.loadCollaborationAttention();
+  assert.match(root.textContent, /2 unread/);
+  assert.match(root.textContent, /Sales: Call tomorrow/);
+  assert.match(root.textContent, /1 approvals/);
+  assert.match(root.textContent, /Overdue/);
+  assert.match(root.textContent, /waiting/);
+  assert.match(root.textContent, /Message · Sales · Example/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Approve"; })[0].events.click();
+  assert.ok(requests.some(function (item) { return item.url === "/api/collaboration/threads/8/messages/9/action" && item.body.status === "approved"; }));
+  assert.match(root.textContent, /1 completed actions/);
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Deal room"; })[0].events.click();
+  assert.match(root.textContent, /Read 1\/1/);
+  const quickReply = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Quick reply"); })[0];
+  assert.ok(quickReply);
+  assert.equal(findAll(root, function (node) {
+    return node.tag === "details" && findAll(node, function (child) { return child === quickReply; }).length;
+  }).length, 0);
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Create request"; })[0].events.click();
+  let requestForm = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Create request from message"); })[0];
+  const selects = findAll(requestForm, function (node) { return node.tag === "select"; });
+  selects[0].events.change({ target: { value: "approval_required" } });
+  selects[1].events.change({ target: { value: "urgent" } });
+  selects[2].events.change({ target: { value: "2" } });
+  await requestForm.events.submit({ preventDefault: function () {} });
+  assert.deepEqual(requests.find(function (item) { return item.url === "/api/collaboration/threads/8/messages" && item.method === "POST"; }).body,
+    { body: "Call tomorrow", action: { category: "approval_required", priority: "urgent", assignee_id: 2 } });
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Assign instruction"; })[0].events.click();
+  assert.match(root.textContent, /other authorized lead users can see it/);
+  let form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Assign instruction to lead owner"); })[0];
+  await form.events.submit({ preventDefault: function () {} });
+  assert.deepEqual(requests.find(function (item) { return item.url === "/api/leads/7/collaboration/comments"; }).body,
+    { kind: "instruction", body: "Call tomorrow", mentions: [], reply_to: null });
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Create activity"; })[0].events.click();
+  form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Create lead activity"); })[0];
+  await form.events.submit({ preventDefault: function () {} });
+  assert.deepEqual(requests.find(function (item) { return item.url === "/api/leads/7/activities"; }).body, { type: "note", note: "Call tomorrow" });
+  findAll(root, function (node) { return node.tag === "button" && node.textContent === "Schedule meeting"; })[0].events.click();
+  form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Schedule meeting from message"); })[0];
+  findAll(form, function (node) { return node.tag === "input" && node.attributes.type === "datetime-local"; })[0]
+    .events.input({ target: { value: "2099-01-01T10:00" } });
+  await form.events.submit({ preventDefault: function () {} });
+  assert.deepEqual(requests.find(function (item) { return item.url === "/api/leads/7/my-day-events"; }).body,
+    { kind: "meeting", due_at: "2099-01-01T10:00", source_thread_id: 8, source_message_id: 9 });
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Create follow-up"; })[0].events.click();
+  form = findAll(root, function (node) { return node.tag === "form" && node.textContent.includes("Create follow-up from message"); })[0];
+  assert.match(form.textContent, /Current: 2026-03-10/);
+  findAll(form, function (node) { return node.tag === "input" && node.attributes.type === "date"; })[0]
+    .events.input({ target: { value: "2026-03-12" } });
+  await form.events.submit({ preventDefault: function () {} });
+  assert.deepEqual(requests.find(function (item) { return item.url === "/api/leads/7" && item.method === "PATCH"; }).body,
+    { collaboration_followup: { thread_id: 8, message_id: 9, owner_id: 2, expected_followup: "2026-03-10", expected_defer_reason: "", due_date: "2026-03-12" } });
+  await findAll(root, function (node) { return node.tag === "button" && node.textContent === "Mark conversation read"; })[0].events.click();
+  assert.ok(requests.some(function (item) { return item.url === "/api/collaboration/threads/8/read" && item.method === "PATCH"; }));
+  assert.doesNotMatch(root.textContent, /2 unread/);
+});
+
 test("sales can select a recommended prospect and review duplicate warnings", async function () {
   const root = new Element("root");
   const prospect = { id: 8, manager_id: 3, company: "Example Corp", contact: "Alex", email: "alex@example.test", phone: "555-0101",

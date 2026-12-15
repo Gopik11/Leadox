@@ -49,6 +49,30 @@ test("email delivery deduplicates claims and does not include customer informati
   } finally { db.close(); }
 });
 
+test("action reminders are in-app only, deduplicated and resolved when the schedule changes", function () {
+  const { db } = fixture(null);
+  try {
+    db.exec("ALTER TABLE reminder_notifications ADD COLUMN collaboration_message_id INTEGER");
+    let actions = [{ lead_id: 1, message_id: 42, reminder_at: "2000-01-01T10:00" }];
+    const service = createReminderService(db, { openStages: ["New"], transport: null, from: "sender@example.test",
+      actionReminders: function () { return actions; } });
+    const sales = { id: 1, tenant_id: 1, role: "sales" };
+    service.syncUser(sales);
+    service.syncUser(sales);
+    const reminder = db.prepare("SELECT * FROM reminder_notifications WHERE kind='collaboration_action'").get();
+    assert.equal(reminder.collaboration_message_id, 42);
+    assert.equal(reminder.email_status, "off");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE kind='collaboration_action'").get().n, 1);
+    actions = [{ lead_id: 1, message_id: 42, reminder_at: "2000-01-02T10:00" }];
+    service.syncUser(sales);
+    assert.ok(db.prepare("SELECT resolved_at FROM reminder_notifications WHERE id=?").get(reminder.id).resolved_at);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE kind='collaboration_action' AND resolved_at IS NULL").get().n, 1);
+    actions = [];
+    service.syncUser(sales);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminder_notifications WHERE kind='collaboration_action' AND resolved_at IS NULL").get().n, 0);
+  } finally { db.close(); }
+});
+
 test("email failures retry with a limit and never send reassigned lead reminders", async function () {
   let attempts = 0;
   const { db, service } = fixture({ sendMail: async function () { attempts++; throw new Error("transport failure"); } });

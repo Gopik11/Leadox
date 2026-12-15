@@ -16,8 +16,8 @@ function createReminderService(db, options) {
     "AND e.kind = 'proposal' AND e.completed_at IS NULL AND e.cancelled_at IS NULL AND e.due_at <= ?"
   );
   const insert = db.prepare(
-    "INSERT OR IGNORE INTO reminder_notifications (tenant_id, user_id, lead_id, kind, occurrence, created_at, email_status, email_next_attempt) " +
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT OR IGNORE INTO reminder_notifications (tenant_id, user_id, lead_id, kind, occurrence, created_at, email_status, email_next_attempt" +
+    (options.actionReminders ? ", collaboration_message_id" : "") + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?" + (options.actionReminders ? ", ?" : "") + ")"
   );
   const reactivate = db.prepare("UPDATE reminder_notifications SET resolved_at = NULL, read_at = NULL WHERE user_id = ? AND kind = ? AND occurrence = ? AND resolved_at IS NOT NULL");
   const resolve = db.prepare("UPDATE reminder_notifications SET resolved_at = ?, email_status = CASE WHEN email_status = 'pending' THEN 'off' ELSE email_status END WHERE id = ?");
@@ -30,8 +30,8 @@ function createReminderService(db, options) {
     const preference = db.prepare("SELECT email_enabled FROM notification_preferences WHERE user_id = ?").get(user.id);
     const emailStatus = preference && preference.email_enabled ? "pending" : "off";
     const alerts = [];
-    function add(leadId, kind, source, inAppOnly) {
-      alerts.push({ leadId: leadId, kind: kind, occurrence: leadId + ":" + source, inAppOnly: inAppOnly });
+    function add(leadId, kind, source, inAppOnly, messageId) {
+      alerts.push({ leadId: leadId, kind: kind, occurrence: leadId + ":" + source, inAppOnly: inAppOnly, messageId: messageId });
     }
     function olderThanWeek(value) {
       const time = Date.parse(value);
@@ -72,6 +72,11 @@ function createReminderService(db, options) {
         }
       });
     }
+    if (options.actionReminders) {
+      options.actionReminders(user, timestamp).forEach(function (action) {
+        add(action.lead_id, "collaboration_action", action.message_id + ":" + action.reminder_at, true, action.message_id);
+      });
+    }
     db.transaction(function () {
       const active = new Set(alerts.map(function (alert) { return alert.kind + "|" + alert.occurrence; }));
       existing.all(user.id).forEach(function (row) {
@@ -79,8 +84,10 @@ function createReminderService(db, options) {
       });
       alerts.forEach(function (alert) {
         const status = alert.inAppOnly ? "off" : emailStatus;
-        insert.run(user.tenant_id, user.id, alert.leadId, alert.kind, alert.occurrence, timestamp, status,
-          status === "pending" ? timestamp : null);
+        const values = [user.tenant_id, user.id, alert.leadId, alert.kind, alert.occurrence, timestamp, status,
+          status === "pending" ? timestamp : null];
+        if (options.actionReminders) values.push(alert.messageId || null);
+        insert.run(...values);
         reactivate.run(user.id, alert.kind, alert.occurrence);
       });
     })();

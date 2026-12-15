@@ -373,6 +373,17 @@ db.exec([
   " message_id INTEGER NOT NULL REFERENCES collaboration_thread_messages(id), created_at TEXT NOT NULL, read_at TEXT, UNIQUE(user_id,message_id)",
   ");",
   "CREATE INDEX IF NOT EXISTS idx_collab_thread_notifications ON collaboration_thread_notifications(user_id,read_at,id DESC);",
+  "CREATE TABLE IF NOT EXISTS collaboration_message_actions (",
+  " message_id INTEGER PRIMARY KEY REFERENCES collaboration_thread_messages(id),",
+  " category TEXT NOT NULL CHECK(category IN ('information','action_required','approval_required','follow_up_required','escalation')),",
+  " priority TEXT NOT NULL CHECK(priority IN ('urgent','high','normal','information')),",
+  " assignee_id INTEGER REFERENCES users(id), due_at TEXT, reminder_at TEXT,",
+  " status TEXT NOT NULL CHECK(status IN ('information','pending','in_progress','waiting','escalated','completed','approved','rejected')),",
+  " resolved_at TEXT, resolved_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,",
+  " CHECK ((category='information' AND assignee_id IS NULL AND due_at IS NULL AND status='information') OR",
+  " (category<>'information' AND assignee_id IS NOT NULL AND status<>'information'))",
+  ");",
+  "CREATE INDEX IF NOT EXISTS idx_collab_message_actions_assignee ON collaboration_message_actions(assignee_id,status,due_at);",
   "CREATE TRIGGER IF NOT EXISTS collab_thread_no_update BEFORE UPDATE ON collaboration_threads BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
   "CREATE TRIGGER IF NOT EXISTS collab_thread_no_delete BEFORE DELETE ON collaboration_threads BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
   "CREATE TRIGGER IF NOT EXISTS collab_member_no_delete BEFORE DELETE ON collaboration_thread_members BEGIN SELECT RAISE(ABORT, 'collaboration history is append-only'); END;",
@@ -518,6 +529,31 @@ function tableSql(table) {
 }
 
 const migration = db.transaction(function () {
+  addColumn("sessions", tableColumns("sessions"), "previous_login_at", "TEXT");
+  addColumn("activities", tableColumns("activities"), "collaboration_message_id", "INTEGER REFERENCES collaboration_thread_messages(id)");
+  addColumn("reminder_notifications", tableColumns("reminder_notifications"), "collaboration_message_id", "INTEGER REFERENCES collaboration_thread_messages(id)");
+  if (!tableColumns("collaboration_message_actions").includes("version")) {
+    db.exec([
+      "DROP TRIGGER IF EXISTS collab_action_tenant_insert;",
+      "DROP TRIGGER IF EXISTS collab_action_guard;",
+      "DROP TRIGGER IF EXISTS collab_action_no_delete;",
+      "CREATE TABLE collaboration_message_actions_new (",
+      "message_id INTEGER PRIMARY KEY REFERENCES collaboration_thread_messages(id),",
+      "category TEXT NOT NULL CHECK(category IN ('information','action_required','approval_required','follow_up_required','escalation')),",
+      "priority TEXT NOT NULL CHECK(priority IN ('urgent','high','normal','information')),",
+      "assignee_id INTEGER REFERENCES users(id),due_at TEXT,reminder_at TEXT,",
+      "status TEXT NOT NULL CHECK(status IN ('information','pending','in_progress','waiting','escalated','completed','approved','rejected')),",
+      "resolved_at TEXT,resolved_by INTEGER REFERENCES users(id),updated_at TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,",
+      "CHECK ((category='information' AND assignee_id IS NULL AND due_at IS NULL AND status='information') OR",
+      "(category<>'information' AND assignee_id IS NOT NULL AND status<>'information')));",
+      "INSERT INTO collaboration_message_actions_new(message_id,category,priority,assignee_id,due_at,status,resolved_at,resolved_by,updated_at)",
+      "SELECT a.message_id,a.category,a.priority,a.assignee_id,a.due_at,a.status,a.resolved_at,a.resolved_by,COALESCE(a.resolved_at,x.created_at)",
+      "FROM collaboration_message_actions a JOIN collaboration_thread_messages x ON x.id=a.message_id;",
+      "DROP TABLE collaboration_message_actions;",
+      "ALTER TABLE collaboration_message_actions_new RENAME TO collaboration_message_actions;",
+      "CREATE INDEX idx_collab_message_actions_assignee ON collaboration_message_actions(assignee_id,status,due_at);"
+    ].join("\n"));
+  }
   ["reminder_notifications", "collaboration_notifications", "collaboration_thread_notifications"].forEach(function (table) {
     const columns = tableColumns(table);
     addColumn(table, columns, "dismissed_at", "TEXT");
@@ -618,6 +654,7 @@ const migration = db.transaction(function () {
   addColumn("annual_targets", targetColumns, "tenant_id", "INTEGER NOT NULL DEFAULT 1 REFERENCES tenants(id)");
 
   if (tableSql("users").indexOf("'viewer'") < 0) {
+    const lastLoginColumn = tableColumns("users").includes("last_login_at") ? "last_login_at" : "NULL";
     const triggers = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL").all();
     triggers.forEach(function (trigger) { db.exec('DROP TRIGGER "' + trigger.name.replace(/"/g, '""') + '"'); });
     db.exec("DROP TABLE IF EXISTS users_new");
@@ -636,15 +673,17 @@ const migration = db.transaction(function () {
       "  territory_id INTEGER REFERENCES territories(id) ON DELETE SET NULL,",
       "  target_weight REAL NOT NULL DEFAULT 1,",
       "  team_target_weight REAL NOT NULL DEFAULT 1,",
+      "  last_login_at TEXT,",
       "  CHECK ((role = 'superadmin' AND tenant_id IS NULL) OR (role <> 'superadmin' AND tenant_id IS NOT NULL))",
       ");",
-      "INSERT INTO users_new (id, name, email, password_hash, role, active, created_at, tenant_id, must_change_password, manager_id, territory_id, target_weight, team_target_weight) ",
-      "SELECT id, name, email, password_hash, role, active, created_at, CASE WHEN role = 'superadmin' THEN NULL ELSE COALESCE(tenant_id, 1) END, COALESCE(must_change_password, 0), manager_id, territory_id, target_weight, team_target_weight FROM users;",
+      "INSERT INTO users_new (id, name, email, password_hash, role, active, created_at, tenant_id, must_change_password, manager_id, territory_id, target_weight, team_target_weight,last_login_at) ",
+      "SELECT id, name, email, password_hash, role, active, created_at, CASE WHEN role = 'superadmin' THEN NULL ELSE COALESCE(tenant_id, 1) END, COALESCE(must_change_password, 0), manager_id, territory_id, target_weight, team_target_weight," + lastLoginColumn + " FROM users;",
       "DROP TABLE users;",
       "ALTER TABLE users_new RENAME TO users;"
     ].join("\n"));
     triggers.forEach(function (trigger) { db.exec(trigger.sql); });
   }
+  addColumn("users", tableColumns("users"), "last_login_at", "TEXT");
 
   if (!hasUniqueIndex("territories", ["tenant_id", "name"])) {
     db.exec([
@@ -710,6 +749,7 @@ const foreignKeyErrors = db.pragma("foreign_key_check");
 if (foreignKeyErrors.length) throw new Error("Database migration left foreign-key violations");
 db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_feature ON platform_audit_log(tenant_id, feature_code, id DESC)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_platform_audit_subscription ON platform_audit_log(subscription_id, id DESC)");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_collaboration_message ON activities(collaboration_message_id) WHERE collaboration_message_id IS NOT NULL");
 db.exec([
   "CREATE INDEX IF NOT EXISTS idx_users_manager ON users(manager_id);",
   "CREATE TRIGGER IF NOT EXISTS collab_thread_tenant_insert BEFORE INSERT ON collaboration_threads WHEN",
@@ -728,6 +768,21 @@ db.exec([
   " NOT EXISTS (SELECT 1 FROM collaboration_thread_messages x JOIN collaboration_threads t ON t.id=x.thread_id",
   " JOIN users u ON u.tenant_id=t.tenant_id WHERE x.id=NEW.message_id AND u.id=NEW.user_id)",
   " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_action_tenant_insert BEFORE INSERT ON collaboration_message_actions WHEN",
+  " NEW.assignee_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM collaboration_thread_messages x",
+  " JOIN collaboration_threads t ON t.id=x.thread_id JOIN users u ON u.tenant_id=t.tenant_id",
+  " WHERE x.id=NEW.message_id AND u.id=NEW.assignee_id)",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration tenant boundary'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_action_guard BEFORE UPDATE ON collaboration_message_actions WHEN",
+  " NEW.message_id IS NOT OLD.message_id OR NEW.category IS NOT OLD.category OR NEW.assignee_id IS NOT OLD.assignee_id OR",
+  " NEW.version<>OLD.version+1 OR OLD.status IN ('information','completed','approved','rejected') OR",
+  " (NEW.status IN ('pending','in_progress','waiting','escalated') AND (NEW.resolved_at IS NOT NULL OR NEW.resolved_by IS NOT NULL)) OR",
+  " (NEW.status IN ('completed','approved','rejected') AND (NEW.resolved_at IS NULL OR NEW.resolved_by IS NOT OLD.assignee_id)) OR",
+  " (OLD.category='approval_required' AND NEW.status='completed') OR",
+  " (OLD.category<>'approval_required' AND NEW.status='approved')",
+  " BEGIN SELECT RAISE(ABORT, 'invalid collaboration action transition'); END;",
+  "CREATE TRIGGER IF NOT EXISTS collab_action_no_delete BEFORE DELETE ON collaboration_message_actions",
+  " BEGIN SELECT RAISE(ABORT, 'collaboration actions are retained'); END;",
   "CREATE INDEX IF NOT EXISTS idx_users_territory ON users(territory_id);",
   "CREATE INDEX IF NOT EXISTS idx_users_tenant_role ON users(tenant_id, role, active);",
   "CREATE INDEX IF NOT EXISTS idx_leads_territory ON leads(territory_id);",
@@ -809,7 +864,16 @@ db.exec([
 ].join("\n"));
 
 function now() { return new Date().toISOString(); }
-const reminders = createReminderService(db, { openStages: OPEN_STAGES, transport: smtpTransport, from: smtpFrom });
+const reminders = createReminderService(db, {
+  openStages: OPEN_STAGES, transport: smtpTransport, from: smtpFrom,
+  actionReminders: function (user, timestamp) {
+    if (!featureEnabled(user.tenant_id, "COLLABORATION")) return [];
+    const scoped = collaborationActionScope(user, null);
+    return db.prepare("SELECT x.id AS message_id,l.id AS lead_id,a.reminder_at" + scoped.from +
+      " AND a.status IN (" + ACTIVE_ACTION_SQL + ") AND a.reminder_at IS NOT NULL AND a.reminder_at<=?")
+      .all(...scoped.params, timestamp);
+  }
+});
 const coaching = createCoachingService(db, userScope);
 
 const FEATURE_CATALOG = Object.freeze([
@@ -1050,7 +1114,10 @@ function startSession(res, user) {
   const token = crypto.randomBytes(32).toString("hex");
   db.transaction(function () {
     db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(Date.now());
-    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), user.id, Date.now() + SESSION_HOURS * 3600 * 1000);
+    const previous = db.prepare("SELECT last_login_at FROM users WHERE id=?").get(user.id).last_login_at;
+    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, previous_login_at) VALUES (?, ?, ?, ?)")
+      .run(sha(token), user.id, Date.now() + SESSION_HOURS * 3600 * 1000, previous);
+    db.prepare("UPDATE users SET last_login_at=? WHERE id=?").run(now(), user.id);
     if (user.role === "admin") {
       publishPlatformActivity("TENANT_ADMIN_LOGIN", user, { id: user.tenant_id, slug: user.tenant_slug }, now());
     }
@@ -1062,7 +1129,7 @@ function auth(req, res, next) {
   const token = parseCookies(req).sid;
   if (!token) return res.status(401).json({ error: "Please sign in" });
   const user = db.prepare(
-    "SELECT u.*, t.status AS tenant_status, t.slug AS tenant_slug, t.name AS tenant_name " +
+    "SELECT u.*, s.previous_login_at AS session_previous_login_at, t.status AS tenant_status, t.slug AS tenant_slug, t.name AS tenant_name " +
     "FROM sessions s JOIN users u ON u.id = s.user_id LEFT JOIN tenants t ON t.id = u.tenant_id " +
     "WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1"
   ).get(sha(token), Date.now());
@@ -1081,6 +1148,7 @@ function auth(req, res, next) {
   if (user.role === "viewer" && req.method !== "GET" && req.method !== "HEAD" &&
       !(req.method === "PATCH" && /^\/api\/collaboration\/notifications\/\d+\/read$/.test(req.path)) &&
       !(req.method === "PATCH" && /^\/api\/collaboration\/thread-notifications\/\d+\/read$/.test(req.path)) &&
+      !(req.method === "PATCH" && /^\/api\/collaboration\/threads\/\d+\/read$/.test(req.path)) &&
       !(req.method === "POST" && /^\/api\/collaboration\/threads\/\d+\/leave$/.test(req.path)) &&
       req.path !== "/api/logout" && req.path !== "/api/password") {
     return res.status(403).json({ error: "This account has read-only access" });
@@ -3772,8 +3840,11 @@ app.get("/api/collaboration/notifications", auth, h(function (req, res) {
     "WHERE n.tenant_id = ? AND n.user_id = ? AND n.dismissed_at IS NULL AND ((" + scope.sql + ") OR (" + customerScope.sql + "))";
   const params = [req.user.tenant_id, req.user.id, ...scope.params, ...customerScope.params];
   const unread = db.prepare("SELECT COUNT(*) AS count" + from + " AND n.read_at IS NULL").get(...params).count;
-  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, c.lead_id, c.customer_record_id, COALESCE(l.company, cr.company) AS company" + from + " ORDER BY n.pinned_at IS NULL, n.id DESC LIMIT 100").all(...params);
-  res.json({ items: items, unread_count: unread, limit: 100 });
+  const unreadKinds = db.prepare("SELECT COUNT(CASE WHEN n.kind='mention' THEN 1 END) AS mentions, " +
+    "COUNT(CASE WHEN n.kind='instruction' THEN 1 END) AS instructions" + from + " AND n.read_at IS NULL").get(...params);
+  const items = db.prepare("SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, c.lead_id, c.customer_record_id, " +
+    "(SELECT name FROM users WHERE id=c.author_id) AS author_name, COALESCE(l.company, cr.company) AS company" + from + " ORDER BY n.pinned_at IS NULL, n.id DESC LIMIT 100").all(...params);
+  res.json({ items: items, unread_count: unread, unread_kinds: unreadKinds, limit: 100 });
 }));
 
 app.patch("/api/collaboration/notifications/:id/read", auth, h(function (req, res) {
@@ -3832,14 +3903,40 @@ function threadText(value) {
   return value.trim();
 }
 
-function writeThreadMessage(user, thread, kind, text, voice) {
+function writeThreadMessage(user, thread, kind, text, voice, action) {
   const stamp = now();
+  let metadata = null;
+  if (action !== undefined) {
+    if (!action || typeof action !== "object" || Array.isArray(action)) throw new HttpError(400, "Invalid message action");
+    const categories = ["information", "action_required", "approval_required", "follow_up_required", "escalation"];
+    const priorities = ["urgent", "high", "normal", "information"];
+    if (!categories.includes(action.category) || !priorities.includes(action.priority)) throw new HttpError(400, "Choose a message type and priority");
+    let assignee = null, due = null, reminder = null;
+    if (action.category !== "information") {
+      if (!Number.isSafeInteger(action.assignee_id) || action.assignee_id === user.id) throw new HttpError(400, "Choose a recipient for this action");
+      assignee = db.prepare("SELECT u.id,u.tenant_id,u.role FROM collaboration_thread_members m " +
+        "JOIN users u ON u.id=m.user_id AND u.tenant_id=? WHERE m.thread_id=? AND m.user_id=? " +
+        "AND m.left_at IS NULL AND u.active=1 AND u.must_change_password=0 AND u.role<>'viewer'")
+        .get(user.tenant_id, thread.id, action.assignee_id);
+      if (!assignee || !canAccessLead(assignee, thread.owner_id)) throw new HttpError(400, "Recipient cannot act on this conversation");
+      if (action.due_at !== undefined && action.due_at !== null && action.due_at !== "") due = utcSchedule(action.due_at);
+      if (action.reminder_at !== undefined && action.reminder_at !== null && action.reminder_at !== "") reminder = utcSchedule(action.reminder_at);
+    } else if ((action.assignee_id !== undefined && action.assignee_id !== null) ||
+        (action.due_at !== undefined && action.due_at !== null && action.due_at !== "") ||
+        (action.reminder_at !== undefined && action.reminder_at !== null && action.reminder_at !== "")) {
+      throw new HttpError(400, "Information messages cannot have an assignee, due date or reminder");
+    }
+    metadata = { category: action.category, priority: action.priority, assignee: assignee, due: due, reminder: reminder };
+  }
   const expires = voice ? new Date(Date.parse(stamp) + 90 * 86400000).toISOString() : null;
   const result = db.prepare(
     "INSERT INTO collaboration_thread_messages(thread_id,author_id,kind,body,created_at,audio_type,audio_size,audio_sha256,audio_expires_at) VALUES (?,?,?,?,?,?,?,?,?)"
   ).run(thread.id, user.id, kind, text, stamp, voice ? voice.type : null, voice ? voice.data.length : null,
     voice ? crypto.createHash("sha256").update(voice.data).digest("hex") : null, expires);
   const messageId = Number(result.lastInsertRowid);
+  if (metadata) db.prepare("INSERT INTO collaboration_message_actions(message_id,category,priority,assignee_id,due_at,reminder_at,status,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+    .run(messageId, metadata.category, metadata.priority, metadata.assignee ? metadata.assignee.id : null, metadata.due, metadata.reminder,
+      metadata.assignee ? "pending" : "information", stamp);
   if (voice) db.prepare("INSERT INTO collaboration_voice_blobs(message_id,data,expires_at) VALUES (?,?,?)").run(messageId, voice.data, expires);
   const recipients = db.prepare(
     "SELECT u.* FROM collaboration_thread_members m JOIN users u ON u.id = m.user_id AND u.tenant_id = ? " +
@@ -3870,7 +3967,7 @@ app.post("/api/collaboration/threads", auth, h(function (req, res) {
     const threadId = Number(result.lastInsertRowid);
     const add = db.prepare("INSERT INTO collaboration_thread_members(thread_id,user_id,added_by,joined_at,joined_after) VALUES (?,?,?,?,0)");
     [req.user.id].concat(body.recipients).forEach(function (recipient) { add.run(threadId, recipient, req.user.id, stamp); });
-    writeThreadMessage(req.user, { id: threadId, owner_id: lead.owner_id }, "text", text, null);
+    writeThreadMessage(req.user, { id: threadId, owner_id: lead.owner_id }, "text", text, null, body.action);
     return threadId;
   })();
   res.status(201).json({ id: id });
@@ -3886,15 +3983,31 @@ app.get("/api/collaboration/threads", auth, h(function (req, res) {
   const from = " FROM collaboration_threads t JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id";
   const params = [req.user.tenant_id, ...scope.params, req.user.id];
   const total = db.prepare("SELECT COUNT(*) AS n" + from + where).get(...params).n;
-  const items = db.prepare("SELECT t.id,t.lead_id,t.kind,t.title,t.created_by,t.created_at,l.company" + from + where + " ORDER BY t.id DESC LIMIT ? OFFSET ?")
-    .all(...params, size, (page - 1) * size);
+  const items = db.prepare("SELECT t.id,t.lead_id,t.kind,t.title,t.created_by,t.created_at,l.company" + from + where +
+    " ORDER BY COALESCE((SELECT MAX(x.id) FROM collaboration_thread_messages x WHERE x.thread_id=t.id AND EXISTS " +
+    "(SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=x.thread_id AND m.user_id=? AND m.joined_after<x.id " +
+    "AND (m.left_after IS NULL OR m.left_after>=x.id))), 0) DESC, t.id DESC LIMIT ? OFFSET ?")
+    .all(...params, req.user.id, size, (page - 1) * size);
+  const latest = db.prepare("SELECT x.body, x.created_at, u.name AS author_name FROM collaboration_thread_messages x " +
+    "JOIN users u ON u.id=x.author_id WHERE x.thread_id=? AND EXISTS (SELECT 1 FROM collaboration_thread_members m " +
+    "WHERE m.thread_id=x.thread_id AND m.user_id=? AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id)) ORDER BY x.id DESC LIMIT 1");
+  const unread = db.prepare("SELECT COUNT(*) AS n FROM collaboration_thread_notifications n " +
+    "JOIN collaboration_thread_messages x ON x.id=n.message_id WHERE x.thread_id=? AND n.user_id=? AND n.read_at IS NULL " +
+    "AND n.dismissed_at IS NULL AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=x.thread_id " +
+    "AND m.user_id=? AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id))");
+  items.forEach(function (item) {
+    item.latest = latest.get(item.id, req.user.id) || null;
+    item.unread_count = unread.get(item.id, req.user.id, req.user.id).n;
+  });
   res.json({ items: items, total: total, page: page, pages: Math.ceil(total / size) });
 }));
 
 app.get("/api/collaboration/threads/:id", auth, h(function (req, res) {
   const thread = accessibleThread(req.user, idParam(req));
-  const members = db.prepare("SELECT u.id,u.name FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id " +
-    "WHERE m.thread_id=? AND m.left_at IS NULL AND u.tenant_id=? ORDER BY u.name,u.id").all(thread.id, req.user.tenant_id);
+  const members = db.prepare("SELECT u.id,u.name,u.tenant_id,u.role,u.active,u.must_change_password FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id " +
+    "WHERE m.thread_id=? AND m.left_at IS NULL AND u.tenant_id=? ORDER BY u.name,u.id").all(thread.id, req.user.tenant_id)
+    .map(function (member) { return { id: member.id, name: member.name, action_eligible: Boolean(member.active && !member.must_change_password &&
+      member.role !== "viewer" && canAccessLead(member, thread.owner_id)) }; });
   res.json({ id: thread.id, lead_id: thread.lead_id, company: thread.company, kind: thread.kind, title: thread.title,
     created_by: thread.created_by, members: members });
 }));
@@ -3959,20 +4072,187 @@ app.get("/api/collaboration/threads/:id/messages", auth, h(function (req, res) {
     "AND (?='' OR instr(lower(x.body),lower(?))>0)";
   const params = [thread.id, req.user.id, q, q];
   const total = db.prepare("SELECT COUNT(*) AS n FROM collaboration_thread_messages x" + where).get(...params).n;
-  const items = db.prepare("SELECT x.id,x.author_id,u.name AS author_name,x.kind,x.body,x.created_at,x.audio_type,x.audio_size,x.audio_expires_at " +
-    "FROM collaboration_thread_messages x JOIN users u ON u.id=x.author_id" + where + " ORDER BY x.id DESC LIMIT ? OFFSET ?")
+  const items = db.prepare("SELECT x.id,x.author_id,u.name AS author_name,x.kind,x.body,x.created_at,x.audio_type,x.audio_size,x.audio_expires_at, " +
+    "a.category,a.priority,a.assignee_id,a.due_at,a.reminder_at,a.version,a.status AS action_status,a.resolved_at,au.name AS assignee_name " +
+    "FROM collaboration_thread_messages x JOIN users u ON u.id=x.author_id " +
+    "LEFT JOIN collaboration_message_actions a ON a.message_id=x.id LEFT JOIN users au ON au.id=a.assignee_id" + where + " ORDER BY x.id DESC LIMIT ? OFFSET ?")
     .all(...params, size, (page - 1) * size);
+  const receiptRecipients = db.prepare("SELECT u.id, u.tenant_id, u.role, n.read_at FROM collaboration_thread_notifications n " +
+    "JOIN users u ON u.id=n.user_id AND u.tenant_id=? JOIN collaboration_thread_members m " +
+    "ON m.thread_id=? AND m.user_id=u.id AND m.left_at IS NULL " +
+    "WHERE n.message_id=? AND m.joined_after<? AND (m.left_after IS NULL OR m.left_after>=?) AND u.active=1");
+  items.forEach(function (item) {
+    if (item.author_id !== req.user.id) return;
+    const recipients = receiptRecipients.all(req.user.tenant_id, thread.id, item.id, item.id, item.id)
+      .filter(function (recipient) { return canAccessLead(recipient, thread.owner_id); });
+    item.receipts = { read: recipients.filter(function (recipient) { return !!recipient.read_at; }).length, total: recipients.length };
+  });
   res.json({ items: items, total: total, page: page, pages: Math.ceil(total / size) });
 }));
 
+app.patch("/api/collaboration/threads/:id/read", auth, h(function (req, res) {
+  db.transaction(function () {
+    const thread = accessibleThread(req.user, idParam(req));
+    db.prepare("UPDATE collaboration_thread_notifications SET read_at=COALESCE(read_at, ?) " +
+      "WHERE user_id=? AND dismissed_at IS NULL AND message_id IN (SELECT x.id FROM collaboration_thread_messages x " +
+      "WHERE x.thread_id=? AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=x.thread_id " +
+      "AND m.user_id=? AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id)))")
+      .run(now(), req.user.id, thread.id, req.user.id);
+  })();
+  res.json({ ok: true });
+}));
+
 app.post("/api/collaboration/threads/:id/messages", auth, h(function (req, res) {
-  const id = idParam(req), text = threadText(bodyObject(req).body);
+  const id = idParam(req), body = bodyObject(req), text = threadText(body.body);
   const messageId = db.transaction(function () {
     const thread = accessibleThread(req.user, id);
     if (thread.kind === "broadcast") throw new HttpError(403, "Broadcasts do not accept replies");
-    return writeThreadMessage(req.user, thread, "text", text, null);
+    return writeThreadMessage(req.user, thread, "text", text, null, body.action);
   })();
   res.status(201).json({ id: messageId });
+}));
+
+app.patch("/api/collaboration/threads/:id/messages/:messageId/action", auth, h(function (req, res) {
+  const threadId = idParam(req), messageId = positiveInt(req.params.messageId, null, "Message", Number.MAX_SAFE_INTEGER);
+  const body = bodyObject(req);
+  db.transaction(function () {
+    const thread = accessibleThread(req.user, threadId);
+    if (!threadMessageVisible(req.user, thread.id, messageId)) throw new HttpError(404, "Message not found");
+    const action = db.prepare("SELECT a.*,x.author_id FROM collaboration_message_actions a JOIN collaboration_thread_messages x ON x.id=a.message_id " +
+      "WHERE a.message_id=? AND x.thread_id=?").get(messageId, thread.id);
+    if (!action || (action.assignee_id !== req.user.id && action.author_id !== req.user.id)) throw new HttpError(404, "Action not found");
+    if (["information", "completed", "approved", "rejected"].includes(action.status)) throw new HttpError(409, "Action has already been resolved");
+    if (body.schedule !== undefined) {
+      if (Object.keys(body).some(function (key) { return !["schedule", "expected_version"].includes(key); }) ||
+          !Number.isSafeInteger(body.expected_version) || !body.schedule || typeof body.schedule !== "object" || Array.isArray(body.schedule) ||
+          Object.keys(body.schedule).some(function (key) { return !["priority", "due_at", "reminder_at"].includes(key); }) ||
+          !["priority", "due_at", "reminder_at"].every(function (key) { return Object.prototype.hasOwnProperty.call(body.schedule, key); }) ||
+          !["urgent", "high", "normal", "information"].includes(body.schedule.priority)) throw new HttpError(400, "Invalid action schedule");
+      if (body.expected_version !== action.version) throw new HttpError(409, "Action changed; refresh and review it");
+      const due = body.schedule.due_at === null ? null : utcSchedule(body.schedule.due_at);
+      const reminder = body.schedule.reminder_at === null ? null : utcSchedule(body.schedule.reminder_at);
+      db.prepare("UPDATE collaboration_message_actions SET priority=?,due_at=?,reminder_at=?,updated_at=?,version=version+1 WHERE message_id=?")
+        .run(body.schedule.priority, due, reminder, now(), messageId);
+    } else {
+      if (action.assignee_id !== req.user.id) throw new HttpError(404, "Action not found");
+      if (Object.keys(body).length !== 1) throw new HttpError(400, "Invalid action status request");
+      const decision = body.status;
+      const choices = ["pending", "in_progress", "waiting", "escalated", "rejected"]
+        .concat(action.category === "approval_required" ? ["approved"] : ["completed"]);
+      if (!choices.includes(decision)) throw new HttpError(400, "Choose a valid action outcome");
+      if (decision === action.status) throw new HttpError(409, "Action already has this status");
+      const terminal = ["completed", "approved", "rejected"].includes(decision), stamp = now();
+      db.prepare("UPDATE collaboration_message_actions SET status=?,resolved_at=?,resolved_by=?,updated_at=?,version=version+1 WHERE message_id=?")
+        .run(decision, terminal ? stamp : null, terminal ? req.user.id : null, stamp, messageId);
+    }
+  })();
+  res.json({ ok: true });
+}));
+
+const ACTIVE_ACTION_SQL = "'pending','in_progress','waiting','escalated'";
+function collaborationActionScope(user, leadId) {
+  const scope = userScope(user, "l");
+  const from = " FROM collaboration_message_actions a JOIN collaboration_thread_messages x ON x.id=a.message_id " +
+    "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
+    "JOIN users u ON u.id=x.author_id WHERE a.assignee_id=? AND t.tenant_id=? AND " + scope.sql +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? AND m.left_at IS NULL) " +
+    "AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? " +
+    "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id))" + (leadId ? " AND l.id=?" : "");
+  const params = [user.id, user.tenant_id, ...scope.params, user.id, user.id];
+  if (leadId) params.push(leadId);
+  return { from: from, params: params };
+}
+function collaborationActionSelect(scope) {
+  return "SELECT x.id AS message_id,x.body,x.created_at,u.name AS author_name,t.id AS thread_id,t.title,l.id AS lead_id,l.company, " +
+    "a.category,a.priority,a.due_at,a.reminder_at,a.status,a.resolved_at,a.updated_at,a.version" + scope.from;
+}
+function activeCollaborationActions(user, leadId, from, to) {
+  const scoped = collaborationActionScope(user, leadId);
+  let where = " AND a.status IN (" + ACTIVE_ACTION_SQL + ")";
+  const params = scoped.params.slice();
+  if (from && to) {
+    where += " AND a.due_at IS NOT NULL AND substr(a.due_at,1,10) BETWEEN ? AND ?";
+    params.push(from, to);
+  }
+  const total = db.prepare("SELECT COUNT(*) AS count" + scoped.from + where).get(...params).count;
+  const items = db.prepare(collaborationActionSelect(scoped) + where +
+    " ORDER BY a.due_at IS NULL,a.due_at,CASE a.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,x.id DESC LIMIT 100").all(...params);
+  return { items: items, total: total, limit: 100 };
+}
+
+app.get("/api/collaboration/actions", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const leadId = req.query.lead_id === undefined ? null : positiveInt(req.query.lead_id, null, "Lead", Number.MAX_SAFE_INTEGER);
+  if (leadId) collaborationLead(req.user, leadId);
+  const scoped = collaborationActionScope(req.user, leadId), from = scoped.from, params = scoped.params;
+  const counts = db.prepare("SELECT COUNT(CASE WHEN a.status IN (" + ACTIVE_ACTION_SQL + ") THEN 1 END) AS pending, " +
+    "COUNT(CASE WHEN a.status IN (" + ACTIVE_ACTION_SQL + ") AND a.category='approval_required' THEN 1 END) AS approvals, " +
+    "COUNT(CASE WHEN a.status IN ('completed','approved') THEN 1 END) AS completed, " +
+    "COUNT(CASE WHEN a.status='rejected' THEN 1 END) AS rejected, " +
+    "COUNT(CASE WHEN a.status IN (" + ACTIVE_ACTION_SQL + ") AND a.due_at IS NOT NULL AND a.due_at<? THEN 1 END) AS overdue" + from)
+    .get(now(), ...params);
+  const select = collaborationActionSelect(scoped);
+  const pending = db.prepare(select + " AND a.status IN (" + ACTIVE_ACTION_SQL + ") ORDER BY " +
+    "CASE WHEN a.due_at IS NOT NULL AND a.due_at<? THEN 0 ELSE 1 END, " +
+    "CASE a.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, " +
+    "a.due_at IS NULL,a.due_at,x.id DESC LIMIT 50").all(...params, now());
+  const completed = db.prepare(select + " AND a.status IN ('completed','approved','rejected') ORDER BY a.resolved_at DESC,x.id DESC LIMIT 50").all(...params);
+  res.json({ counts: counts, items: pending.concat(completed), limit: 50 });
+}));
+
+app.get("/api/collaboration/since-login", auth, h(function (req, res) {
+  requireCollaboration(req.user);
+  const since = req.user.session_previous_login_at;
+  if (!since) return res.json({ since: null, items: [], limit: 50 });
+  const scope = userScope(req.user, "l");
+  const messages = db.prepare("SELECT CASE WHEN t.kind='broadcast' THEN 'announcement' ELSE 'message' END AS type,x.created_at,u.name AS actor,t.title AS subject,l.company,t.id AS thread_id " +
+    "FROM collaboration_thread_notifications n JOIN collaboration_thread_messages x ON x.id=n.message_id " +
+    "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
+    "JOIN users u ON u.id=x.author_id WHERE n.user_id=? AND t.tenant_id=? AND x.created_at>=? AND " + scope.sql +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? AND m.left_at IS NULL) " +
+    "AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? AND m.joined_after<x.id " +
+    "AND (m.left_after IS NULL OR m.left_after>=x.id)) ORDER BY x.created_at DESC,x.id DESC LIMIT 50")
+    .all(req.user.id, req.user.tenant_id, since, ...scope.params, req.user.id, req.user.id);
+  const customerScope = customerCollaborationScope(req.user);
+  const comments = db.prepare("SELECT n.kind AS type,n.created_at,u.name AS actor,COALESCE(l.company,cr.company) AS company, " +
+    "c.lead_id,c.customer_record_id FROM collaboration_notifications n JOIN collaboration_comments c ON c.id=n.comment_id " +
+    "JOIN users u ON u.id=c.author_id LEFT JOIN leads l ON l.id=c.lead_id AND l.tenant_id=c.tenant_id " +
+    "LEFT JOIN customer_records cr ON cr.id=c.customer_record_id AND cr.tenant_id=c.tenant_id WHERE n.user_id=? AND n.tenant_id=? " +
+    "AND n.created_at>=? AND ((" + scope.sql + ") OR (" + customerScope.sql + ")) ORDER BY n.id DESC LIMIT 50")
+    .all(req.user.id, req.user.tenant_id, since, ...scope.params, ...customerScope.params);
+  const assignments = db.prepare("SELECT 'assignment' AS type,e.created_at,u.name AS actor,l.company,l.id AS lead_id " +
+    "FROM my_day_events e JOIN leads l ON l.id=e.lead_id JOIN users u ON u.id=e.created_by " +
+    "WHERE e.kind='assignment' AND e.assigned_to=? AND e.created_at>=? AND " + scope.sql + " ORDER BY e.id DESC LIMIT 50")
+    .all(req.user.id, since, ...scope.params);
+  const stages = db.prepare("SELECT 'opportunity_update' AS type,h.created_at,u.name AS actor,l.company,l.id AS lead_id,h.to_stage AS subject " +
+    "FROM lead_stage_history h JOIN leads l ON l.id=h.lead_id LEFT JOIN users u ON u.id=h.actor_id " +
+    "WHERE h.from_stage IS NOT NULL AND h.created_at>=? AND " + scope.sql + " ORDER BY h.id DESC LIMIT 50")
+    .all(since, ...scope.params);
+  const updates = db.prepare("SELECT 'lead_update' AS type,a.created_at,u.name AS actor,l.company,l.id AS lead_id " +
+    "FROM activities a JOIN leads l ON l.id=a.lead_id LEFT JOIN users u ON u.id=a.user_id " +
+    "WHERE a.type='lead_update' AND a.created_at>=? AND " + scope.sql + " ORDER BY a.id DESC LIMIT 50")
+    .all(since, ...scope.params);
+  const actionScope = collaborationActionScope(req.user, null);
+  const actionAssignments = db.prepare("SELECT CASE WHEN a.category='approval_required' THEN 'approval' ELSE 'task_assigned' END AS type, " +
+    "x.created_at,u.name AS actor,l.company,t.id AS thread_id,t.title AS subject" + actionScope.from +
+    " AND x.created_at>=? ORDER BY x.id DESC LIMIT 50").all(...actionScope.params, since);
+  const approvalDecisions = db.prepare("SELECT 'approval' AS type,a.resolved_at AS created_at,recipient.name AS actor,l.company, " +
+    "t.id AS thread_id,a.status AS subject FROM collaboration_message_actions a JOIN collaboration_thread_messages x ON x.id=a.message_id " +
+    "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
+    "JOIN users recipient ON recipient.id=a.assignee_id WHERE x.author_id=? AND t.tenant_id=? AND a.category='approval_required' " +
+    "AND a.status IN ('approved','rejected') AND a.resolved_at>=? AND " + scope.sql +
+    " AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? AND m.left_at IS NULL) " +
+    "AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=? " +
+    "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id)) ORDER BY a.resolved_at DESC LIMIT 50")
+    .all(req.user.id, req.user.tenant_id, since, ...scope.params, req.user.id, req.user.id);
+  const customers = db.prepare("SELECT 'customer_update' AS type,cr.updated_at AS created_at,u.name AS actor,cr.company,cr.id AS customer_record_id " +
+    "FROM customer_records cr LEFT JOIN users u ON u.id=cr.updated_by AND u.tenant_id=cr.tenant_id " +
+    "WHERE cr.updated_at>=? AND " + customerScope.sql + " ORDER BY cr.updated_at DESC,cr.id DESC LIMIT 50")
+    .all(since, ...customerScope.params);
+  const items = messages.concat(comments, assignments, stages, updates, actionAssignments, approvalDecisions, customers).sort(function (a, b) {
+    return b.created_at.localeCompare(a.created_at);
+  }).slice(0, 50);
+  res.json({ since: since, items: items, limit: 50 });
 }));
 
 app.post("/api/collaboration/threads/:id/voice", auth, express.json({ limit: "7mb" }), h(function (req, res) {
@@ -4027,6 +4307,7 @@ app.get("/api/collaboration/thread-notifications", auth, h(function (req, res) {
   requireCollaboration(req.user);
   const scope = userScope(req.user, "l");
   const from = " FROM collaboration_thread_notifications n JOIN collaboration_thread_messages x ON x.id=n.message_id " +
+    "LEFT JOIN collaboration_message_actions ma ON ma.message_id=x.id " +
     "JOIN collaboration_threads t ON t.id=x.thread_id JOIN leads l ON l.id=t.lead_id AND l.tenant_id=t.tenant_id " +
     "WHERE n.user_id=? AND t.tenant_id=? AND n.dismissed_at IS NULL AND " + scope.sql +
     " AND EXISTS (SELECT 1 FROM collaboration_thread_members a WHERE a.thread_id=t.id AND a.user_id=? AND a.left_at IS NULL)" +
@@ -4034,8 +4315,11 @@ app.get("/api/collaboration/thread-notifications", auth, h(function (req, res) {
     "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id))";
   const params = [req.user.id, req.user.tenant_id, ...scope.params, req.user.id, req.user.id];
   const unread = db.prepare("SELECT COUNT(*) AS n" + from + " AND n.read_at IS NULL").get(...params).n;
-  const items = db.prepare("SELECT n.id,n.created_at,n.read_at,n.pinned_at,t.id AS thread_id,t.title,t.kind,l.company" + from + " ORDER BY n.pinned_at IS NULL, n.id DESC LIMIT 100").all(...params);
-  res.json({ items: items, unread_count: unread });
+  const announcements = db.prepare("SELECT COUNT(*) AS n" + from + " AND n.read_at IS NULL AND t.kind='broadcast'").get(...params).n;
+  const items = db.prepare("SELECT n.id,n.created_at,n.read_at,n.pinned_at,t.id AS thread_id,t.title,t.kind,l.company, " +
+    "(SELECT name FROM users WHERE id=x.author_id) AS author_name,COALESCE(ma.priority,'normal') AS priority,ma.category" + from +
+    " ORDER BY n.pinned_at IS NULL, CASE COALESCE(ma.priority,'normal') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, n.id DESC LIMIT 100").all(...params);
+  res.json({ items: items, unread_count: unread, unread_announcements: announcements });
 }));
 
 app.patch("/api/collaboration/thread-notifications/:id/read", auth, h(function (req, res) {
@@ -4086,6 +4370,15 @@ app.get("/api/calendar", auth, h(function (req, res) {
     events.push({ id: "market:" + event.id, type: "market_followup", lead_id: null, company: event.title,
       owner: req.user.name, due_at: event.due_date, all_day: true });
   });
+  let collaborationTotal = 0;
+  if (featureEnabled(req.user.tenant_id, "COLLABORATION")) {
+    const actions = activeCollaborationActions(req.user, null, from, to);
+    collaborationTotal = actions.total;
+    actions.items.forEach(function (action) {
+      events.push({ id: "collaboration:" + action.message_id, type: "collaboration_action", lead_id: action.lead_id,
+        company: action.company, owner: req.user.name, due_at: action.due_at, all_day: false, action: action });
+    });
+  }
   events.sort(function (a, b) { return a.due_at.localeCompare(b.due_at) || a.id.localeCompare(b.id); });
   const undatedWhere = " WHERE " + scope.sql + " AND l.stage IN (" + OPEN_STAGE_SQL + ") AND (l.next_followup IS NULL OR l.next_followup = '')";
   const undatedTotal = db.prepare("SELECT COUNT(*) AS count FROM leads l" + undatedWhere).get(...scope.params).count;
@@ -4094,18 +4387,32 @@ app.get("/api/calendar", auth, h(function (req, res) {
     "JOIN users u ON u.id = l.owner_id AND u.tenant_id = l.tenant_id" + undatedWhere +
     " ORDER BY CASE WHEN trim(l.followup_defer_reason) = '' THEN 0 ELSE 1 END, l.id DESC LIMIT 100"
   ).all(...scope.params);
-  res.json({ from: from, to: to, timezone: "UTC", events: events, undated_actions: undated, undated_total: undatedTotal });
+  res.json({ from: from, to: to, timezone: "UTC", events: events, undated_actions: undated, undated_total: undatedTotal,
+    collaboration_total: collaborationTotal, collaboration_limit: 100 });
 }));
 
-const reminderVisibilitySql = "(l.owner_id = n.user_id OR (n.kind = 'manager_closing' AND EXISTS " +
+const reminderVisibilitySql = "((n.kind <> 'collaboration_action' AND (l.owner_id = n.user_id OR (n.kind = 'manager_closing' AND EXISTS " +
   "(SELECT 1 FROM users owner JOIN users manager ON manager.id = n.user_id AND manager.tenant_id = n.tenant_id AND manager.role = 'manager' " +
-  "WHERE owner.id = l.owner_id AND owner.tenant_id = n.tenant_id AND owner.role = 'sales' AND owner.manager_id = manager.id)))";
+  "WHERE owner.id = l.owner_id AND owner.tenant_id = n.tenant_id AND owner.role = 'sales' AND owner.manager_id = manager.id)))) " +
+  "OR (n.kind='collaboration_action' AND EXISTS (SELECT 1 FROM collaboration_thread_messages x " +
+  "JOIN collaboration_threads t ON t.id=x.thread_id AND t.tenant_id=n.tenant_id AND t.lead_id=l.id " +
+  "JOIN collaboration_message_actions a ON a.message_id=x.id AND a.assignee_id=n.user_id " +
+  "JOIN users recipient ON recipient.id=n.user_id AND recipient.tenant_id=n.tenant_id " +
+  "WHERE x.id=n.collaboration_message_id AND a.status IN (" + ACTIVE_ACTION_SQL + ") " +
+  "AND (recipient.role IN ('admin','viewer') OR l.owner_id=recipient.id OR (recipient.role='manager' AND EXISTS " +
+  "(SELECT 1 FROM users owner WHERE owner.id=l.owner_id AND owner.tenant_id=n.tenant_id AND owner.manager_id=recipient.id))) " +
+  "AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=recipient.id AND m.left_at IS NULL) " +
+  "AND EXISTS (SELECT 1 FROM collaboration_thread_members m WHERE m.thread_id=t.id AND m.user_id=recipient.id " +
+  "AND m.joined_after<x.id AND (m.left_after IS NULL OR m.left_after>=x.id)))))";
 
 app.get("/api/notifications", auth, h(function (req, res) {
   reminders.syncUser(req.user);
   const notifications = db.prepare(
-    "SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, n.email_status, l.id AS lead_id, l.company, l.stage, l.next_followup, l.followup_defer_reason " +
+    "SELECT n.id, n.kind, n.created_at, n.read_at, n.pinned_at, n.email_status, l.id AS lead_id, l.company, l.stage, l.next_followup, l.followup_defer_reason, " +
+    "n.collaboration_message_id, x.thread_id, x.body AS action_body, a.category AS action_category, a.priority AS action_priority " +
     "FROM reminder_notifications n JOIN leads l ON l.id = n.lead_id AND l.tenant_id = n.tenant_id " +
+    "LEFT JOIN collaboration_thread_messages x ON x.id=n.collaboration_message_id " +
+    "LEFT JOIN collaboration_message_actions a ON a.message_id=x.id " +
     "WHERE n.tenant_id = ? AND n.user_id = ? AND " + reminderVisibilitySql + " AND n.resolved_at IS NULL AND n.dismissed_at IS NULL ORDER BY n.pinned_at IS NULL, n.created_at DESC, n.id DESC LIMIT 100"
   ).all(req.user.tenant_id, req.user.id);
   const unread = db.prepare(
@@ -4199,6 +4506,7 @@ function myDayTasks(user, includeFuture) {
   function summary(lead) { return { id: lead.id, company: lead.company, value: lead.value }; }
   const highValue = leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5);
   return { today: today, tasks: tasks, upcoming: upcoming,
+    collaboration_actions: featureEnabled(user.tenant_id, "COLLABORATION") ? activeCollaborationActions(user, null) : null,
     high_value: highValue.map(summary),
     attention: {
       inactive: leads.filter(function (lead) { return inactiveFor(lead, 7); }).map(summary),
@@ -4243,10 +4551,23 @@ app.post("/api/leads/:id/my-day-events", auth, h(function (req, res) {
   const stamp = now();
   const note = b.kind === "proposal" ? "Proposal sent on " + b.sent_date : "Scheduled " + b.kind + " for " + due + " UTC";
   const result = db.transaction(function () {
+    let sourceRef = null;
+    if (b.source_thread_id !== undefined || b.source_message_id !== undefined) {
+      if (b.kind !== "meeting" || !Number.isSafeInteger(b.source_thread_id) || b.source_thread_id <= 0 ||
+          !Number.isSafeInteger(b.source_message_id) || b.source_message_id <= 0) throw new HttpError(400, "Invalid source message");
+      const thread = accessibleThread(req.user, b.source_thread_id);
+      if (thread.lead_id !== id || !threadMessageVisible(req.user, thread.id, b.source_message_id) ||
+          !db.prepare("SELECT 1 FROM collaboration_thread_messages WHERE id=? AND thread_id=?").get(b.source_message_id, thread.id)) {
+        throw new HttpError(404, "Message not found");
+      }
+      sourceRef = "thread:" + thread.id + ":message:" + b.source_message_id;
+      if (db.prepare("SELECT 1 FROM my_day_events WHERE lead_id=? AND kind='meeting' AND source_ref=? AND cancelled_at IS NULL")
+        .get(id, sourceRef)) throw new HttpError(409, "A meeting has already been created from this message");
+    }
     let item;
     try {
-      item = db.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, source_date, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(id, lead.owner_id, b.kind, due, b.kind === "proposal" ? b.sent_date : null, stamp, req.user.id);
+      item = db.prepare("INSERT INTO my_day_events (lead_id, assigned_to, kind, due_at, source_date, source_ref, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, lead.owner_id, b.kind, due, b.kind === "proposal" ? b.sent_date : null, sourceRef, stamp, req.user.id);
     } catch (error) {
       throw new Error("Unable to record My Day event", { cause: error });
     }
@@ -4503,6 +4824,7 @@ app.get("/api/leads/duplicates", auth, h(function (req, res) {
 app.get("/api/leads/:id", auth, h(function (req, res) {
   const lead = fetchLeads(req.user, idParam(req))[0];
   if (!lead) throw new HttpError(404, "Lead not found");
+  lead.collaboration_actions = featureEnabled(req.user.tenant_id, "COLLABORATION") ? activeCollaborationActions(req.user, lead.id) : null;
   lead.activities = db.prepare(
     "SELECT a.id, a.type, a.note, a.created_at, COALESCE(u.name, 'System') AS user_name " +
     "FROM activities a LEFT JOIN users u ON u.id = a.user_id AND u.tenant_id = ? WHERE a.lead_id = ? ORDER BY a.id DESC"
@@ -4656,6 +4978,42 @@ app.patch("/api/leads/:id", auth, h(function (req, res) {
   const cur = db.prepare("SELECT * FROM leads WHERE id = ? AND tenant_id = ?").get(id, req.user.tenant_id);
   if (!cur || !canAccessLead(req.user, cur.owner_id)) throw new HttpError(404, "Lead not found");
   const b = bodyObject(req);
+  if (b.collaboration_followup !== undefined) {
+    requireCollaboration(req.user);
+    if (Object.keys(b).length !== 1 || !b.collaboration_followup || typeof b.collaboration_followup !== "object" ||
+        Array.isArray(b.collaboration_followup)) throw new HttpError(400, "Invalid collaboration follow-up request");
+    const source = b.collaboration_followup;
+    if (Object.keys(source).some(function (key) { return !["thread_id", "message_id", "owner_id", "expected_followup", "expected_defer_reason", "due_date"].includes(key); }) ||
+        !Number.isSafeInteger(source.thread_id) || source.thread_id <= 0 ||
+        !Number.isSafeInteger(source.message_id) || source.message_id <= 0 ||
+        !Number.isSafeInteger(source.owner_id) || source.owner_id <= 0 ||
+        !Object.prototype.hasOwnProperty.call(source, "expected_followup") ||
+        !Object.prototype.hasOwnProperty.call(source, "expected_defer_reason")) throw new HttpError(400, "Invalid collaboration follow-up request");
+    const expected = source.expected_followup;
+    if (expected !== null && (typeof expected !== "string" || !dateOrNull(expected))) throw new HttpError(400, "Invalid expected follow-up date");
+    const expectedReason = deferReason(source.expected_defer_reason);
+    const due = dateOrNull(source.due_date);
+    if (!due) throw new HttpError(400, "Choose a follow-up date");
+    db.transaction(function () {
+      const thread = accessibleThread(req.user, source.thread_id);
+      if (thread.lead_id !== id || !threadMessageVisible(req.user, thread.id, source.message_id) ||
+          !db.prepare("SELECT 1 FROM collaboration_thread_messages WHERE id=? AND thread_id=?").get(source.message_id, thread.id)) {
+        throw new HttpError(404, "Message not found");
+      }
+      if (db.prepare("SELECT 1 FROM activities WHERE collaboration_message_id=?").get(source.message_id)) {
+        throw new HttpError(409, "A follow-up has already been created from this message");
+      }
+      const scope = userScope(req.user, "leads");
+      const stamp = now();
+      const changed = db.prepare("UPDATE leads SET next_followup=?,followup_defer_reason='',updated_at=? WHERE id=? AND tenant_id=? " +
+        "AND owner_id=? AND next_followup IS ? AND followup_defer_reason=? AND stage IN (" + OPEN_STAGE_SQL + ") AND " + scope.sql)
+        .run(due, stamp, id, req.user.tenant_id, source.owner_id, expected, expectedReason, ...scope.params);
+      if (!changed.changes) throw new HttpError(409, "Lead or follow-up changed; review it again");
+      db.prepare("INSERT INTO activities (lead_id,user_id,type,note,created_at,collaboration_message_id) VALUES (?,?,'lead_update','Lead updated',?,?)")
+        .run(id, req.user.id, stamp, source.message_id);
+    })();
+    return res.json(fetchLeads(req.user, id)[0]);
+  }
   if (b.copilot !== undefined && b.copilot !== true) throw new HttpError(400, "Invalid Copilot request");
   if (b.copilot === true) {
     requireSalesAssistant(req.user);
@@ -4949,6 +5307,7 @@ async function runReminders() {
       "WHERE u.active = 1 AND u.must_change_password = 0 AND t.status = 'active' AND " +
       "(EXISTS (SELECT 1 FROM leads l WHERE l.tenant_id = u.tenant_id AND l.owner_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + ")) " +
       "OR (u.role = 'manager' AND EXISTS (SELECT 1 FROM leads l JOIN users s ON s.id = l.owner_id AND s.tenant_id = l.tenant_id WHERE l.tenant_id = u.tenant_id AND s.manager_id = u.id AND l.stage IN (" + OPEN_STAGE_SQL + "))) " +
+      "OR EXISTS (SELECT 1 FROM collaboration_message_actions a WHERE a.assignee_id=u.id AND a.status IN (" + ACTIVE_ACTION_SQL + ") AND a.reminder_at IS NOT NULL) " +
       "OR EXISTS (SELECT 1 FROM reminder_notifications n WHERE n.user_id = u.id AND n.resolved_at IS NULL))"
     ).all();
     users.forEach(function (user) { reminders.syncUser(user); });

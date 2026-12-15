@@ -221,7 +221,7 @@ async function api(method, url, body) {
       var collaborationChanged = S.config.features.COLLABORATION !== (collaboration === "enabled");
       S.config.features.COLLABORATION = collaboration === "enabled";
       if (collaboration === "disabled") {
-        S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null;
+        S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null; S.notificationThreads = null; S.threads = null;
         if (S.view === "collaboration") S.view = "dashboard";
       }
       if (collaborationChanged) render();
@@ -237,6 +237,7 @@ async function api(method, url, body) {
     S.me = null; S.assistant = null; S.copilot = null; S.invitationResult = null; S.inviteForm = null;
     S.company = null; S.companyLogoChange = undefined; S.guidedImport = null; S.productImportFile = null;
     collaborationVersion++; collaborationNotificationsVersion++; S.collaborationLead = null; S.customerCollaboration = null; S.collaborationNotifications = null;
+    S.notificationThreads = null; S.threads = null;
     S.collaboration = { items: [], total: 0, page: 1, pages: 0, query: "", error: "", loading: false };
     S.onboarding = null; S.err = "Please sign in again"; render();
   }
@@ -416,6 +417,7 @@ function updateNotificationsBadge() {
     mobileNotificationsBadge.textContent = "Alerts" + (error ? " (!)" : count ? " (" + count + ")" : "");
     mobileNotificationsBadge.setAttribute("aria-label", error ? "Some notifications unavailable" : "Reminders" + (count ? ": " + count + " unread" : ""));
   }
+  updateCollaborationBadge();
 }
 
 async function loadNotifications() {
@@ -967,7 +969,7 @@ function go(view) {
   if (view === "dashboard" && S.me.role === "sales") loadMyDay();
   if (view === "calendar") loadCalendar();
   if (view === "notifications") loadNotifications();
-  if (view === "collaboration") { loadCollaboration(1); loadThreads(1); }
+  if (view === "collaboration") { loadCollaboration(1); loadThreads(1); loadCollaborationAttention(); }
   if (view === "coaching") loadCoaching();
   if (view === "market") loadMarket(1);
   if (view === "copilot") loadCopilotHistory();
@@ -1831,7 +1833,8 @@ function performanceDashboardView() {
 function calendarView() {
   var labels = { followup: "Follow-up", closing: "Expected close", call: "Call",
     meeting: "Meeting", demo: "Demonstration", proposal: "Proposal review", assignment: "Manager assignment",
-    meeting_review: "Meeting follow-up", stage_review: "Stage review", instruction_review: "Instruction review", market_followup: "Market follow-up" };
+    meeting_review: "Meeting follow-up", stage_review: "Stage review", instruction_review: "Instruction review", market_followup: "Market follow-up",
+    collaboration_action: "Collaboration action" };
   function move(direction) {
     var date = new Date(S.calendarDate + "T00:00:00Z");
     if (S.calendarView === "month" || S.calendarView === "agenda") {
@@ -1862,6 +1865,7 @@ function calendarView() {
     });
     function eventNode(event) {
       var time = event.all_day ? "All day" : event.due_at.slice(11, 16) + " UTC";
+      if (event.type === "collaboration_action" && event.action) return collaborationActionRow(event.action);
       var isOwnedEvent = S.me.role === "sales" && event.id.indexOf("event:") === 0;
       var due = isOwnedEvent ? el("input", { type: event.all_day ? "date" : "datetime-local",
         "aria-label": "Reschedule " + labels[event.type] + " for " + event.company }) : null;
@@ -1901,7 +1905,9 @@ function calendarView() {
     el("div", { class: "card" }, controls, modes, el("p", {}, range.from + " to " + range.to),
       S.calendarLoading ? el("p", {}, "Loading calendar...") : null,
       S.calendarError ? el("div", {}, el("p", { class: "error" }, "Calendar could not be loaded: " + S.calendarError),
-        el("button", { onClick: loadCalendar }, "Retry calendar")) : null, content),
+        el("button", { onClick: loadCalendar }, "Retry calendar")) : null,
+      S.calendar && S.calendar.collaboration_total > S.calendar.collaboration_limit ?
+        el("p", { class: "muted" }, "Showing " + S.calendar.collaboration_limit + " of " + S.calendar.collaboration_total + " collaboration actions in this period.") : null, content),
     S.calendar && S.calendar.undated_actions ? el("section", { class: "card" }, el("h3", {}, "Undated next actions to review"),
       el("p", {}, S.calendar.undated_total + " open leads without a dated follow-up; showing up to 100. No dates have been assumed."),
       S.calendar.undated_actions.length ? el("ul", {}, S.calendar.undated_actions.map(function (lead) {
@@ -1912,8 +1918,9 @@ function calendarView() {
 
 function updateCollaborationBadge() {
   if (!collaborationBadge) return;
-  var count = S.collaborationNotifications && S.collaborationNotifications.unread_count;
-  collaborationBadge.textContent = "Collaboration" + (S.collaborationNotificationsError ? " (!)" : count ? " (" + count + ")" : "");
+  var count = (S.collaborationNotifications ? S.collaborationNotifications.unread_count : 0) +
+    (S.notificationThreads ? S.notificationThreads.unread_count : 0);
+  collaborationBadge.textContent = "Collaboration" + (S.collaborationNotificationsError || S.notificationThreadsError ? " (!)" : count ? " (" + count + ")" : "");
 }
 
 async function loadCollaborationNotifications() {
@@ -2056,8 +2063,159 @@ function threadState() {
   if (!S.threads) S.threads = { items: [], page: 1, pages: 0, total: 0, selected: null, messages: [],
     messagePage: 1, messagePages: 0, query: "", leadQuery: "", leads: [], people: [], recipients: [],
     lead: null, kind: "direct", title: "", draft: "", transcript: "", file: null, summary: null,
-    notifications: [], error: "", busy: false, version: 0 };
+    notifications: [], action: null, creating: false, voiceOpen: false, membersOpen: false, error: "", busy: false, version: 0,
+    messageType: "information", messagePriority: "normal", assignee: "", dueAt: "",
+    attention: null, attentionError: "", changes: null, changesError: "", attentionVersion: 0 };
   return S.threads;
+}
+
+async function loadCollaborationAttention() {
+  var t = threadState(), user = S.me, version = ++t.attentionVersion;
+  var results = await Promise.allSettled([api("GET", "/api/collaboration/actions"), api("GET", "/api/collaboration/since-login")]);
+  if (S.threads !== t || S.me !== user || version !== t.attentionVersion) return;
+  t.attention = results[0].status === "fulfilled" ? results[0].value : null;
+  t.attentionError = results[0].status === "rejected" ? results[0].reason.message : "";
+  t.changes = results[1].status === "fulfilled" ? results[1].value : null;
+  t.changesError = results[1].status === "rejected" ? results[1].reason.message : "";
+  if (S.view === "collaboration") render();
+}
+
+function collaborationType(type) {
+  return ({ information: "Information", action_required: "Action required", approval_required: "Approval required",
+    follow_up_required: "Follow-up required", escalation: "Escalation" })[type] || type;
+}
+
+async function resolveCollaborationAction(item, status) {
+  return updateCollaborationAction(item, { status: status });
+}
+
+async function updateCollaborationAction(item, body) {
+  if (S.actionBusy) return;
+  S.actionBusy = true; S.err = "";
+  try {
+    await api("PATCH", "/api/collaboration/threads/" + item.thread_id + "/messages/" + item.message_id + "/action", body);
+    if (S.view === "collaboration") {
+      await loadCollaborationAttention();
+      var t = threadState();
+      if (t.selected && t.selected.id === item.thread_id) await openThread(item.thread_id, t.messagePage);
+    } else if (S.view === "calendar") await loadCalendar();
+    else if (S.view === "dashboard") await loadMyDay();
+    else if (S.view === "form" && S.form && S.form.id === item.lead_id) {
+      var lead = await api("GET", "/api/leads/" + item.lead_id);
+      S.form.collaboration_actions = lead.collaboration_actions;
+    } else if (S.view === "lead-readonly" && S.readonlyLead && S.readonlyLead.id === item.lead_id) {
+      S.readonlyLead = await api("GET", "/api/leads/" + item.lead_id);
+    }
+  } catch (error) { S.err = error.message; }
+  finally { S.actionBusy = false; render(); }
+}
+
+function activeCollaborationStatus(status) {
+  return ["pending", "in_progress", "waiting", "escalated"].indexOf(status) !== -1;
+}
+
+function collaborationSchedule(item) {
+  var priority = el("select", { "aria-label": "Action priority", value: item.priority },
+    options(["urgent", "high", "normal", "information"]));
+  var due = el("input", { type: "datetime-local", "aria-label": "Action due time (UTC)", value: item.due_at ? item.due_at.slice(0, 16) : "" });
+  var reminder = el("input", { type: "datetime-local", "aria-label": "Action reminder time (UTC)", value: item.reminder_at ? item.reminder_at.slice(0, 16) : "" });
+  return el("details", {}, el("summary", {}, "Edit schedule"),
+    label("Priority", priority), label("Due date and time (UTC)", due), label("Reminder time (UTC)", reminder),
+    el("button", { type: "button", disabled: S.actionBusy, onClick: function () {
+      return updateCollaborationAction(item, { expected_version: item.version,
+        schedule: { priority: priority.value, due_at: due.value || null, reminder_at: reminder.value || null } });
+    } }, "Save schedule"));
+}
+
+function collaborationActionRow(item) {
+  var active = activeCollaborationStatus(item.status), today = new Date().toISOString().slice(0, 10);
+  var tomorrow = new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  var overdue = active && item.due_at && item.due_at < new Date().toISOString();
+  var dueLabel = !item.due_at ? "No due date" : overdue ? "Overdue" :
+    item.due_at.slice(0, 10) === today ? "Due today" : item.due_at.slice(0, 10) === tomorrow ? "Due tomorrow" : "Upcoming";
+  return el("li", { class: "collaboration-action-item" },
+    el("div", {}, el("strong", {}, item.author_name + " · " + collaborationType(item.category)),
+      " · " + item.company + " ", el("span", { class: "tag" + (item.priority === "urgent" || overdue ? " late" : " today") }, item.priority),
+      active ? el("span", { class: "tag" + (overdue ? " late" : "") }, dueLabel + " · " + item.status.replace(/_/g, " ")) : null,
+      item.due_at ? el("small", {}, " Due " + item.due_at.slice(0, 16).replace("T", " ") + " UTC") : null,
+      el("p", { class: "collaboration-text" }, item.body)),
+    active ? el("div", { class: "collaboration-toolbar" },
+      el("button", { type: "button", onClick: function () { go("collaboration"); threadState().query = ""; return openThread(item.thread_id, 1); } }, "Open conversation"),
+      item.category === "approval_required" ?
+        [el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, "approved"); } }, "Approve"),
+          el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, "rejected"); } }, "Reject")] :
+        [el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, "completed"); } }, "Mark action complete"),
+          el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, "rejected"); } }, "Reject")],
+      el("details", {}, el("summary", {}, "Change status"),
+        ["pending", "in_progress", "waiting", "escalated"].filter(function (status) { return status !== item.status; }).map(function (status) {
+          return el("button", { type: "button", disabled: S.actionBusy, onClick: function () { return resolveCollaborationAction(item, status); } }, status.replace(/_/g, " "));
+        })),
+      collaborationSchedule(item)) :
+      el("small", {}, item.status + (item.resolved_at ? " · " + item.resolved_at.slice(0, 16).replace("T", " ") + " UTC" : "")));
+}
+
+function collaborationActionSection(data, title) {
+  return el("section", { class: "card", "aria-label": title }, el("h3", {}, title + " (" + data.total + ")"),
+    data.total > data.limit ? el("p", { class: "muted" }, "Showing the first " + data.limit + " actions.") : null,
+    data.items.length ? el("ul", { class: "collaboration-list collaboration-action-list" }, data.items.map(collaborationActionRow)) :
+      el("p", {}, "No active actions."));
+}
+
+function collaborationChangeRow(t, item) {
+  var labels = { message: "Message", mention: "Mention", instruction: "Manager instruction", assignment: "Assignment",
+    opportunity_update: "Opportunity stage", lead_update: "Lead update", customer_update: "Customer update",
+    task_assigned: "Action assigned", approval: "Approval", announcement: "Announcement" };
+  return el("li", {}, el("strong", {}, labels[item.type]), " · " + (item.actor || "Unknown user") + " · " + item.company +
+    (item.subject ? " · " + item.subject : "") + " · " + item.created_at.slice(0, 16).replace("T", " ") + " UTC ",
+    el("button", { onClick: function () {
+      if (item.thread_id) { t.query = ""; return openThread(item.thread_id, 1); }
+      return item.customer_record_id ? openCustomerConversation(item.customer_record_id) : openMyDayLead(item.lead_id);
+    } }, "Open"));
+}
+
+function collaborationAttentionView(t, notifications) {
+  var info = t.attention, changes = t.changes, kinds = notifications && notifications.unread_kinds;
+  return el("section", { class: "card collaboration-attention", "aria-label": "Action Center" },
+    el("h3", {}, "Action Center"),
+    el("div", { class: "collaboration-overview" },
+      el("span", { class: "tag" }, S.notificationThreads ? S.notificationThreads.unread_count + " unread messages" : "Unread messages unavailable"),
+      el("span", { class: "tag" }, kinds ? kinds.mentions + " unread mentions" : "Mentions unavailable"),
+      el("span", { class: "tag today" }, kinds ? kinds.instructions + " unread manager requests" : "Manager requests unavailable"),
+      el("span", { class: "tag today" }, info ? info.counts.approvals + " approvals" : "Approvals unavailable"),
+      el("span", { class: "tag" }, info ? info.counts.pending + " pending actions" : "Pending actions unavailable"),
+      el("span", { class: "tag late" }, info ? info.counts.overdue + " overdue" : "Overdue unavailable"),
+      el("span", { class: "tag" }, S.notificationThreads ? (S.notificationThreads.unread_announcements || 0) + " unread announcements" : "Announcements unavailable"),
+      el("span", { class: "tag" }, info ? info.counts.completed + " completed actions" : "Completed actions unavailable")),
+    S.notificationThreads && S.notificationThreads.items ? S.notificationThreads.items.filter(function (item) {
+      return item.kind === "broadcast" && !item.read_at;
+    }).slice(0, 3).map(function (item) {
+      return el("p", {}, el("strong", {}, "Announcement · " + item.author_name + " · " + item.company + " "),
+        el("button", { type: "button", onClick: function () { t.query = ""; return openThread(item.thread_id, 1); } }, item.title));
+    }) : null,
+    t.attentionError ? el("p", { class: "error" }, "Actions could not be loaded: " + t.attentionError) : null,
+    t.changesError ? el("p", { class: "error" }, "Changes could not be loaded: " + t.changesError) : null,
+    el("button", { onClick: loadCollaborationAttention }, "Refresh action center"),
+    info && info.items.some(function (item) { return activeCollaborationStatus(item.status); }) ?
+      el("ul", { class: "collaboration-list collaboration-action-list" },
+        info.items.filter(function (item) { return activeCollaborationStatus(item.status); }).slice(0, 5).map(collaborationActionRow)) :
+      info ? el("p", {}, "No pending message actions.") : null,
+    info && info.items.filter(function (item) { return activeCollaborationStatus(item.status); }).length > 5 ?
+      el("details", {}, el("summary", {}, "More pending actions"),
+        el("ul", { class: "collaboration-list" }, info.items.filter(function (item) { return activeCollaborationStatus(item.status); }).slice(5).map(collaborationActionRow))) : null,
+    info ? el("details", {}, el("summary", {}, "Resolved actions"),
+      el("ul", { class: "collaboration-list" }, info.items.filter(function (item) { return !activeCollaborationStatus(item.status); }).map(collaborationActionRow)),
+      el("small", {}, "Showing up to " + info.limit + " resolved actions, including rejections; pending actions are also limited to " + info.limit + ".")) : null,
+    changes && changes.since && changes.items.length ? el("div", {},
+      el("strong", {}, "Recent changes since last login"),
+      el("ul", { class: "collaboration-list collaboration-changes" }, changes.items.slice(0, 2).map(function (item) {
+        return collaborationChangeRow(t, item);
+      }))) : null,
+    el("details", {}, el("summary", {}, "Changes since last login"),
+      changes ? (!changes.since ? el("p", {}, "No previous login baseline is available yet.") :
+        el("div", {}, el("p", { class: "muted" }, "Since " + changes.since.slice(0, 16).replace("T", " ") + " UTC · up to " + changes.limit + " changes"),
+          changes.items.length ? el("ul", { class: "collaboration-list" }, changes.items.map(function (item) {
+            return collaborationChangeRow(t, item);
+          })) : el("p", {}, "No available changes."))) : el("p", {}, t.changesError ? "Changes unavailable." : "Loading changes...")));
 }
 
 async function loadThreads(page) {
@@ -2069,8 +2227,13 @@ async function loadThreads(page) {
     ]);
     if (S.threads !== t || S.me !== user) return;
     t.items = results[0].items; t.page = results[0].page; t.pages = results[0].pages; t.total = results[0].total;
-    t.notifications = results[1].items; t.error = "";
-  } catch (error) { if (S.threads === t && S.me === user) t.error = error.message; }
+    t.notifications = results[1].items; S.notificationThreads = results[1]; S.notificationThreadsError = "";
+    updateNotificationsBadge(); t.error = "";
+  } catch (error) {
+    if (S.threads === t && S.me === user) {
+      t.error = error.message; S.notificationThreads = null; S.notificationThreadsError = error.message; updateNotificationsBadge();
+    }
+  }
   if (S.threads === t && S.view === "collaboration") render();
 }
 
@@ -2083,7 +2246,8 @@ async function openThread(id, page) {
     ]);
     if (S.threads !== t || S.me !== user || version !== t.version) return;
     if (!t.selected || t.selected.id !== id) {
-      t.people = []; t.recipients = []; t.lead = null; t.draft = ""; t.file = null; t.transcript = "";
+      t.people = []; t.recipients = []; t.lead = null; t.draft = ""; t.file = null; t.transcript = ""; t.action = null;
+      t.messageType = "information"; t.messagePriority = "normal"; t.assignee = ""; t.dueAt = "";
     }
     t.selected = results[0]; t.messages = results[1].items; t.messagePage = results[1].page;
     t.messagePages = results[1].pages; t.summary = null; t.error = "";
@@ -2145,7 +2309,7 @@ function collaborationThreadsView() {
       return threadAction(t, async function () {
         var result = await api("POST", "/api/collaboration/threads", { lead_id: t.lead.id, kind: t.kind,
           title: t.title, body: t.draft, recipients: t.recipients });
-        t.lead = null; t.recipients = []; t.draft = ""; t.title = ""; t.query = "";
+        t.lead = null; t.recipients = []; t.draft = ""; t.title = ""; t.query = ""; t.creating = false;
         await loadThreads(1); await openThread(result.id, 1);
       });
     } },
@@ -2158,20 +2322,143 @@ function collaborationThreadsView() {
     label("First message", el("textarea", { value: t.draft, maxlength: "2000", required: true, onInput: function (e) { t.draft = e.target.value; } })),
     threadPeople(t), el("p", { class: "muted" }, "Managers may broadcast only to eligible direct reports. Members see messages sent during their membership."),
     el("button", { type: "submit", disabled: t.busy }, "Create")) : null);
-  var conversation = !selected ? null : el("div", {},
+  var conversation = !selected ? el("div", { class: "collaboration-empty" }, "Select a conversation to view and reply.") : el("div", { class: "collaboration-conversation" },
     el("h4", {}, selected.title + " · " + selected.company),
     el("p", { class: "muted" }, selected.kind.replace("_", " ") + " · Members: " + selected.members.map(function (member) { return member.name; }).join(", ")),
+    el("div", { class: "collaboration-toolbar" },
+      el("button", { disabled: t.busy, onClick: function () { return threadAction(t, async function () {
+        await api("PATCH", "/api/collaboration/threads/" + selected.id + "/read", {});
+        await loadThreads(t.page); await openThread(selected.id, t.messagePage);
+      }); } }, "Mark conversation read"),
+      el("button", { onClick: function () { return openMyDayLead(selected.lead_id); } }, "Open lead / follow-up"),
+      S.me.role === "sales" ? el("button", { onClick: function () { go("dashboard"); } }, "Tasks in My Day") : null),
+    S.me.role !== "viewer" && selected.kind !== "broadcast" ? el("form", { onSubmit: function (event) {
+      event.preventDefault(); return threadAction(t, async function () {
+        var metadata = { category: t.messageType, priority: t.messagePriority };
+        if (t.messageType !== "information") { metadata.assignee_id = Number(t.assignee); if (t.dueAt) metadata.due_at = t.dueAt; }
+        await api("POST", "/api/collaboration/threads/" + selected.id + "/messages", { body: t.draft, action: metadata });
+        t.draft = ""; t.messageType = "information"; t.messagePriority = "normal"; t.assignee = ""; t.dueAt = "";
+        await openThread(selected.id, 1); await loadThreads(t.page); await loadCollaborationAttention();
+      });
+    } },
+      label("Quick reply", el("textarea", { value: t.draft, maxlength: "2000", required: true, rows: "2",
+        onInput: function (e) { t.draft = e.target.value; } })),
+      el("div", { class: "collaboration-message-options" },
+        label("Message type", el("select", { value: t.messageType, onChange: function (e) { t.messageType = e.target.value; render(); } },
+          options(["information", "action_required", "approval_required", "follow_up_required", "escalation"].map(function (type) {
+            return { value: type, label: collaborationType(type) };
+          })))),
+        label("Priority", el("select", { value: t.messagePriority, onChange: function (e) { t.messagePriority = e.target.value; } },
+          options([{ value: "urgent", label: "Urgent" }, { value: "high", label: "High" },
+            { value: "normal", label: "Normal" }, { value: "information", label: "Information" }]))),
+        t.messageType !== "information" ? label("Assigned recipient", el("select", { value: t.assignee, required: true,
+          onChange: function (e) { t.assignee = e.target.value; } }, options([{ value: "", label: "Select recipient" }].concat(
+            selected.members.filter(function (member) { return member.id !== S.me.id && member.action_eligible; })
+              .map(function (member) { return { value: String(member.id), label: member.name }; }))))) : null,
+        t.messageType !== "information" ? label("Due date and time (UTC, optional)", el("input", { type: "datetime-local", value: t.dueAt,
+          onInput: function (e) { t.dueAt = e.target.value; } })) : null),
+      el("button", { type: "submit", disabled: t.busy }, "Send")) : null,
     el("form", { class: "row", onSubmit: function (event) { event.preventDefault(); return openThread(selected.id, 1); } },
       label("Search this conversation", el("input", { type: "search", value: t.query, onInput: function (e) { t.query = e.target.value; } })),
       el("button", { type: "submit" }, "Search messages")),
-    t.messages.length ? el("ul", { class: "collaboration-list" }, t.messages.map(function (message) {
-      return el("li", {}, el("strong", {}, message.author_name), " · " + message.created_at.slice(0, 16).replace("T", " ") + " UTC",
+    t.messages.length ? el("ul", { class: "collaboration-list collaboration-messages" }, t.messages.map(function (message) {
+      return el("li", { class: message.author_id === S.me.id ? "message-outgoing" : "message-incoming" },
+        el("strong", {}, message.author_name), " · " + message.created_at.slice(0, 16).replace("T", " ") + " UTC",
+        message.category ? el("div", {}, el("span", { class: "tag" }, collaborationType(message.category)),
+          " ", el("span", { class: "tag" + (message.priority === "urgent" ? " late" : "") }, message.priority),
+          message.assignee_name ? " · Assigned: " + message.assignee_name + " · " + message.action_status : "",
+          message.due_at ? " · Due " + message.due_at.slice(0, 16).replace("T", " ") + " UTC" : "",
+          activeCollaborationStatus(message.action_status) && (message.author_id === S.me.id || message.assignee_id === S.me.id) ?
+            collaborationSchedule({ message_id: message.id, thread_id: selected.id, priority: message.priority, due_at: message.due_at,
+              reminder_at: message.reminder_at, version: message.version }) : null) : null,
+        message.receipts && message.receipts.total ? el("small", {}, " · Read " + message.receipts.read + "/" + message.receipts.total) : null,
         message.kind === "voice" ? el("p", {}, "Sender-provided transcript:") : null,
         el("p", { class: "collaboration-text" }, message.body),
         message.kind === "voice" ? (message.audio_expires_at > new Date().toISOString() ?
           el("audio", { controls: true, preload: "none", src: "/api/collaboration/threads/" + selected.id + "/voice/" + message.id }) :
-          el("small", {}, "Audio expired; transcript and audit metadata retained.")) : null);
+          el("small", {}, "Audio expired; transcript and audit metadata retained.")) : null,
+        S.me.role !== "viewer" ? el("div", { class: "collaboration-message-actions" },
+          el("button", { onClick: function () {
+            t.action = { kind: "activity", text: message.body.slice(0, 1000), truncated: message.body.length > 1000, messageId: message.id }; render();
+          } }, "Create activity"),
+          ["admin", "manager"].includes(S.me.role) ? el("button", { onClick: function () {
+            t.action = { kind: "instruction", text: message.body, messageId: message.id }; render();
+          } }, "Assign instruction") : null,
+          ["admin", "manager"].includes(S.me.role) && selected.kind !== "broadcast" ? el("button", { onClick: function () {
+            t.action = { kind: "request", text: message.body, messageId: message.id, category: "action_required",
+              priority: "normal", assignee: "", dueAt: "" }; render();
+          } }, "Create request") : null,
+          ["admin", "manager"].includes(S.me.role) ? el("button", { onClick: function () {
+            t.action = { kind: "meeting", messageId: message.id, dueAt: "" }; render();
+          } }, "Schedule meeting") : null,
+          el("button", { onClick: function () { return threadAction(t, async function () {
+            var lead = await api("GET", "/api/leads/" + selected.lead_id);
+            if (t.selected && t.selected.id === selected.id) t.action = { kind: "followup", messageId: message.id, lead: lead, dueAt: "" };
+          }); } }, "Create follow-up")) : null);
     })) : el("p", {}, "No visible messages."),
+    t.action ? el("form", { class: "collaboration-action", onSubmit: function (event) {
+      event.preventDefault(); return threadAction(t, async function () {
+        var action = t.action;
+        if (action.kind === "activity") await api("POST", "/api/leads/" + selected.lead_id + "/activities", { type: "note", note: action.text });
+        else if (action.kind === "instruction") await api("POST", "/api/leads/" + selected.lead_id + "/collaboration/comments",
+          { kind: "instruction", body: action.text, mentions: [], reply_to: null });
+        else if (action.kind === "meeting") {
+          await api("POST", "/api/leads/" + selected.lead_id + "/my-day-events",
+            { kind: "meeting", due_at: action.dueAt, source_thread_id: selected.id, source_message_id: action.messageId });
+        } else if (action.kind === "followup") {
+          await api("PATCH", "/api/leads/" + selected.lead_id, { collaboration_followup: {
+            thread_id: selected.id, message_id: action.messageId, owner_id: action.lead.owner_id,
+            expected_followup: action.lead.next_followup || null, expected_defer_reason: action.lead.followup_defer_reason || "", due_date: action.dueAt
+          } });
+        } else {
+          var metadata = { category: action.category, priority: action.priority, assignee_id: Number(action.assignee) };
+          if (action.dueAt) metadata.due_at = action.dueAt;
+          await api("POST", "/api/collaboration/threads/" + selected.id + "/messages", { body: action.text, action: metadata });
+        }
+        t.action = null;
+        if (action.kind === "request") {
+          S.msg = "Request sent in this conversation."; await openThread(selected.id, 1); await loadThreads(t.page); await loadCollaborationAttention();
+        } else S.msg = action.kind === "activity" ? "Activity saved." : action.kind === "meeting" ?
+          "Meeting scheduled for the lead owner. No invitation was sent." : action.kind === "followup" ?
+            "Follow-up saved for the lead owner." : "Instruction saved; eligible lead owners receive a review task.";
+      });
+    } },
+      el("strong", {}, t.action.kind === "activity" ? "Create lead activity" :
+        t.action.kind === "instruction" ? "Assign instruction to lead owner" :
+          t.action.kind === "meeting" ? "Schedule meeting from message" : t.action.kind === "followup" ?
+            "Create follow-up from message" : "Create request from message"),
+      el("p", { class: "muted" }, t.action.kind === "followup" ?
+        "This replaces the lead's current follow-up or deferral. Current: " +
+          (t.action.lead.next_followup || (t.action.lead.followup_defer_reason ? "Deferred: " + t.action.lead.followup_defer_reason : "No date")) +
+          ". The private message text is not copied." : t.action.kind === "meeting" ?
+        "Schedules a meeting for the lead's Sales Executive owner. Message text stays private; no invitation is sent." :
+        t.action.kind === "request" ?
+        "This sends an editable copy of message #" + t.action.messageId + " to current conversation members as a new request." :
+        "This copies text from private message #" + t.action.messageId + " to the lead record, where other authorized lead users can see it. Review before saving."),
+      t.action.truncated ? el("p", { class: "error" }, "Only the first 1,000 characters were copied; review and edit before saving.") : null,
+      t.action.kind === "followup" ? label("Follow-up date (UTC)", el("input", { type: "date", required: true, value: t.action.dueAt,
+        onInput: function (e) { t.action.dueAt = e.target.value; } })) :
+      t.action.kind !== "meeting" ? label("Text to copy", el("textarea", { value: t.action.text, maxlength: t.action.kind === "activity" ? "1000" : "2000", required: true,
+        onInput: function (e) { t.action.text = e.target.value; } })) :
+        label("Meeting date and time (UTC)", el("input", { type: "datetime-local", required: true, value: t.action.dueAt,
+          onInput: function (e) { t.action.dueAt = e.target.value; } })),
+      t.action.kind === "request" ? el("div", { class: "collaboration-message-options" },
+        label("Request type", el("select", { value: t.action.category, onChange: function (e) { t.action.category = e.target.value; } },
+          options(["action_required", "approval_required", "follow_up_required", "escalation"].map(function (type) {
+            return { value: type, label: collaborationType(type) };
+          })))),
+        label("Priority", el("select", { value: t.action.priority, onChange: function (e) { t.action.priority = e.target.value; } },
+          options([{ value: "urgent", label: "Urgent" }, { value: "high", label: "High" },
+            { value: "normal", label: "Normal" }, { value: "information", label: "Information" }]))),
+        label("Assigned recipient", el("select", { value: t.action.assignee, required: true, onChange: function (e) { t.action.assignee = e.target.value; } },
+          options([{ value: "", label: "Select recipient" }].concat(selected.members.filter(function (member) {
+            return member.id !== S.me.id && member.action_eligible;
+          }).map(function (member) { return { value: String(member.id), label: member.name }; }))))),
+        label("Due date and time (UTC, optional)", el("input", { type: "datetime-local", value: t.action.dueAt,
+          onInput: function (e) { t.action.dueAt = e.target.value; } }))) : null,
+      el("button", { type: "submit", disabled: t.busy }, t.action.kind === "request" ? "Send request" :
+        t.action.kind === "meeting" ? "Schedule" : t.action.kind === "followup" ? "Save follow-up" : "Save to lead"),
+      el("button", { type: "button", onClick: function () { t.action = null; render(); } }, "Cancel")) : null,
     el("div", { class: "row" },
       el("button", { disabled: t.messagePage <= 1, onClick: function () { return openThread(selected.id, t.messagePage - 1); } }, "Previous messages"),
       el("span", {}, "Page " + t.messagePage + " of " + Math.max(1, t.messagePages)),
@@ -2182,12 +2469,7 @@ function collaborationThreadsView() {
     t.summary ? el("div", {}, el("p", { class: "muted" }, "Recent excerpts only; not AI-generated or a transcription."),
       el("ul", {}, t.summary.excerpts.map(function (item) { return el("li", {}, item.author_name + ": " + item.body); }))) : null,
     S.me.role !== "viewer" && selected.kind !== "broadcast" ? el("div", {},
-      el("form", { onSubmit: function (event) { event.preventDefault(); return threadAction(t, async function () {
-        await api("POST", "/api/collaboration/threads/" + selected.id + "/messages", { body: t.draft });
-        t.draft = ""; await openThread(selected.id, 1); await loadThreads(t.page);
-      }); } },
-      label("Message", el("textarea", { value: t.draft, maxlength: "2000", required: true, onInput: function (e) { t.draft = e.target.value; } })),
-      el("button", { type: "submit", disabled: t.busy }, "Send")),
+      el("details", { open: t.voiceOpen, onToggle: function (event) { t.voiceOpen = event.target.open; } }, el("summary", {}, "Send voice note"),
       el("form", { onSubmit: function (event) { event.preventDefault(); return threadAction(t, async function () {
         if (!t.file || t.file.size > 5 * 1024 * 1024) throw new Error("Choose a recording up to 5 MB.");
         var data = await new Promise(function (resolve, reject) {
@@ -2205,9 +2487,10 @@ function collaborationThreadsView() {
       label("Searchable transcript (required)", el("textarea", { value: t.transcript, maxlength: "2000", required: true,
         onInput: function (e) { t.transcript = e.target.value; } })),
       el("p", { class: "muted" }, "Audio is retained for 90 days. The supplied transcript is not automatically verified."),
-      el("button", { type: "submit", disabled: t.busy }, "Send voice note"))) : null,
-    selected.created_by === S.me.id && ["channel", "war_room"].includes(selected.kind) ? el("div", {},
-      el("h5", {}, "Manage members"),
+      el("button", { type: "submit", disabled: t.busy }, "Send voice note")))) : null,
+    selected.created_by === S.me.id && ["channel", "war_room"].includes(selected.kind) ? el("details", {
+      open: t.membersOpen, onToggle: function (event) { t.membersOpen = event.target.open; } },
+      el("summary", {}, "Manage members"),
       el("button", { onClick: function () { return threadAction(t, async function () {
         t.people = await api("GET", "/api/leads/" + selected.lead_id + "/collaboration/people");
         t.recipients = [];
@@ -2227,38 +2510,42 @@ function collaborationThreadsView() {
       await api("POST", "/api/collaboration/threads/" + selected.id + "/leave", {});
       t.selected = null; t.messages = []; await loadThreads(1);
     }); } }, "Leave conversation"));
-  return el("section", { class: "card" }, el("h3", {}, "Private collaboration"),
+  return el("section", { class: "card collaboration-private" }, el("h3", {}, "Private collaboration"),
     t.error ? el("p", { class: "error" }, t.error) : null,
-    el("button", { onClick: function () { return loadThreads(t.page); } }, "Refresh private conversations"),
-    t.notifications.filter(function (n) { return !n.read_at; }).map(function (n) {
-      return el("p", {}, "New message · " + n.title + " · " + n.company + " ",
-        el("button", { onClick: function () { return threadAction(t, async function () {
-          await api("PATCH", "/api/collaboration/thread-notifications/" + n.id + "/read", {});
-          t.query = ""; await openThread(n.thread_id, 1); await loadThreads(t.page);
-        }); } }, "Open and mark read"));
-    }),
-    t.items.map(function (item) { return el("p", {},
-      el("button", { onClick: function () { t.query = ""; return openThread(item.id, 1); } }, item.title),
-      " · " + item.company + " · " + item.kind.replace("_", " ")); }),
-    el("div", { class: "row" }, el("button", { disabled: t.page <= 1, onClick: function () { return loadThreads(t.page - 1); } }, "Previous"),
-      el("span", {}, t.total + " conversations · page " + t.page + " of " + Math.max(1, t.pages)),
-      el("button", { disabled: t.page >= t.pages, onClick: function () { return loadThreads(t.page + 1); } }, "Next")),
-    conversation, create);
+    el("div", { class: "collaboration-layout" },
+      el("aside", { class: "collaboration-sidebar", "aria-label": "Conversations" },
+        el("button", { onClick: function () { return loadThreads(t.page); } }, "Refresh private conversations"),
+        t.items.map(function (item) { return el("div", { class: "collaboration-thread" },
+          el("button", { class: selected && selected.id === item.id ? "thread-active" : "", onClick: function () { t.query = ""; return openThread(item.id, 1); } }, item.title),
+          item.unread_count ? el("span", { class: "tag today" }, item.unread_count + " unread") : null,
+          el("small", {}, item.company + " · " + item.kind.replace("_", " ")),
+          item.latest ? el("small", { class: "thread-preview" }, item.latest.author_name + ": " + item.latest.body) : null);
+        }),
+        el("div", { class: "collaboration-toolbar" }, el("button", { disabled: t.page <= 1, onClick: function () { return loadThreads(t.page - 1); } }, "Previous"),
+          el("span", {}, t.page + " / " + Math.max(1, t.pages)),
+          el("button", { disabled: t.page >= t.pages, onClick: function () { return loadThreads(t.page + 1); } }, "Next")),
+        create ? el("details", { open: t.creating, onToggle: function (event) { t.creating = event.target.open; } },
+          el("summary", {}, "Start a conversation"), create) : null),
+      conversation));
 }
 
 function collaborationView() {
-  var state = S.collaboration, notifications = S.collaborationNotifications;
+  var state = S.collaboration, notifications = S.collaborationNotifications, t = threadState();
   var search = el("input", { type: "search", value: state.query, placeholder: "Comment or company",
     onInput: function (event) { state.query = event.target.value; } });
   return el("div", { class: "collaboration-hub" }, el("h2", {}, "Collaboration Hub"),
-    el("p", { class: "muted" }, "Lead, opportunity and customer conversations follow your current record permissions."),
-    customerConversationView(),
-    collaborationThreadsView(),
-    el("section", { class: "card" }, el("h3", {}, "Notifications"),
+    collaborationAttentionView(t, notifications),
+    el("div", { class: "collaboration-overview" },
+      el("span", { class: "tag" }, notifications ? notifications.unread_count + " unread mentions / instructions" : "Record alerts unavailable"),
+      el("span", { class: "tag" }, S.notificationThreads ? S.notificationThreads.unread_count + " unread private messages" : "Private alerts unavailable"),
+      S.me.role === "sales" ? el("button", { onClick: function () { go("dashboard"); } }, "Review overdue work in My Day") : null),
+    el("details", { class: "card collaboration-alerts", open: !!(notifications && notifications.unread_count) },
+      el("summary", {}, "Mentions and manager instructions"),
       S.collaborationNotificationsError ? el("p", { class: "error" }, "Notifications could not be loaded: " + S.collaborationNotificationsError) : null,
       el("button", { onClick: loadCollaborationNotifications }, "Refresh notifications"),
       notifications && notifications.items.length ? el("ul", { class: "collaboration-list" }, notifications.items.map(function (item) {
-        return el("li", {}, (item.kind === "instruction" ? "Manager instruction" : "Mention") + " · ",
+        return el("li", {}, el("span", { class: item.kind === "instruction" ? "tag today" : "tag" },
+          item.kind === "instruction" ? "Manager instruction" : "Mention"), " · " + (item.author_name || "Colleague") + " · ",
           el("button", { class: "quiet", onClick: function () {
             return item.customer_record_id ? openCustomerConversation(item.customer_record_id) : openMyDayLead(item.lead_id);
           } }, item.company),
@@ -2269,7 +2556,10 @@ function collaborationView() {
           } }, "Mark read"));
       })) : notifications ? el("p", {}, "No notifications.") : null,
       notifications ? el("small", {}, "Showing up to " + notifications.limit + " notifications.") : null),
-    el("section", { class: "card" }, el("h3", {}, "Search conversations"),
+    customerConversationView(),
+    collaborationThreadsView(),
+    el("details", { class: "card", open: state.searchOpen, onToggle: function (event) { state.searchOpen = event.target.open; } }, el("summary", {}, "Search record conversations"),
+      el("h3", {}, "Search conversations"),
       el("form", { class: "row", onSubmit: function (event) { event.preventDefault(); return loadCollaboration(1); } },
         label("Search comments", search), el("button", { type: "submit" }, "Search")),
       state.loading ? el("p", {}, "Loading conversations...") : null,
@@ -2330,7 +2620,7 @@ function notificationsView() {
     closing: "Expected close approaching", inactive: "Deal inactive", deferred_followup: "Follow-up deferred",
     missing_next_action: "Next action needed", manager_closing: "High-value opportunity closing soon",
     due_followup: "Follow-up due today", lead_assigned: "Lead assigned", meeting_created: "Meeting or demonstration created",
-    instruction: "Manager instruction", mention: "Mention received" };
+    instruction: "Manager instruction", mention: "Mention received", collaboration_action: "Action reminder" };
   var data = S.notifications;
   var items = [];
   if (data) data.items.forEach(function (item) { items.push({ source: "reminder", item: item }); });
@@ -2339,7 +2629,9 @@ function notificationsView() {
   items = items.filter(function (entry) {
     return S.notificationFilter === "all" || (S.notificationFilter === "unread" ? !entry.item.read_at : Boolean(entry.item.pinned_at));
   }).sort(function (a, b) {
-    return (a.item.pinned_at ? 0 : 1) - (b.item.pinned_at ? 0 : 1) || b.item.created_at.localeCompare(a.item.created_at);
+    var priority = { urgent: 0, high: 1, normal: 2, information: 3 };
+    return (a.item.pinned_at ? 0 : 1) - (b.item.pinned_at ? 0 : 1) ||
+      priority[a.item.priority || "normal"] - priority[b.item.priority || "normal"] || b.item.created_at.localeCompare(a.item.created_at);
   });
   return el("div", {}, el("h2", {}, "Notification Center"),
     el("p", { class: "muted" }, "Reminders and accessible collaboration alerts. Emails contain no customer details."),
@@ -2363,12 +2655,15 @@ function notificationsView() {
       items.length ? el("ul", { class: "reminder-list" }, items.map(function (entry) {
         var item = entry.item, source = entry.source;
         return el("li", {}, el("div", {}, el("strong", {}, source === "thread" ? "Conversation message" : labels[item.kind] || item.kind),
+          source === "thread" ? el("span", { class: "tag" + (item.priority === "urgent" ? " late" : "") }, item.priority || "normal") : null,
           " · ", el("button", { class: "quiet", onClick: function () {
             if (source === "thread") { go("collaboration"); return openThread(item.thread_id); }
             if (item.customer_record_id) return openCustomerConversation(item.customer_record_id);
             return openMyDayLead(item.lead_id);
           } }, item.company || item.title),
-          source === "reminder" ? el("div", {}, "Next action: ", dueTag(item)) : null,
+          source === "reminder" && item.kind === "collaboration_action" ?
+            el("div", {}, collaborationType(item.action_category) + " · " + item.action_priority + " · " + item.action_body) :
+            source === "reminder" ? el("div", {}, "Next action: ", dueTag(item)) : null,
           el("small", {}, item.created_at.slice(0, 16).replace("T", " ") + " UTC" + (item.email_status ? " · Email: " + item.email_status : ""))),
         el("div", { class: "my-day-actions" },
           item.read_at ? el("span", {}, "Read") : el("button", { disabled: S.notificationsSaving,
@@ -2742,6 +3037,7 @@ function myDayView() {
   return el("div", { class: "my-day" },
     el("h2", {}, "My Day"),
     el("p", { class: "muted" }, "Dates and scheduled times are UTC. Date-only reminders do not have a time."),
+    d.collaboration_actions ? collaborationActionSection(d.collaboration_actions, "Your collaboration actions") : null,
     el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Work"),
       el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
       groups.map(function (group) {
@@ -3079,9 +3375,11 @@ async function openForm(lead) {
     if (S.config.features && S.config.features.COLLABORATION) loadCollaborationLead(lead.id, 1);
     try {
       var d = await api("GET", "/api/leads/" + lead.id);
-      S.form.activities = d.activities;
-      if (actWrap) actWrap.replaceChildren(activitiesNode());
-    } catch (e) {}
+      if (S.form && S.form.id === lead.id) {
+        S.form.activities = d.activities; S.form.collaboration_actions = d.collaboration_actions;
+        if (S.view === "form") render();
+      }
+    } catch (e) { S.err = "Lead details could not be loaded: " + e.message; render(); }
   } else {
     S.form = { id: null, company: "", contact: "", email: "", phone: "", industry: "", website: "", source: "Website", stage: "New", owner_id: S.me.id, next_followup: "", followup_defer_reason: "", expected_close_date: "", country: "", region: "", city: "", postal_code: "", customer_record_id: "", customer_record_company: "", note: "", lost_reason: "", lines: [], activities: [], recommendations: null, history: null, duplicates: null };
     addLine();
@@ -3098,6 +3396,7 @@ function readonlyLeadView() {
     el("p", {}, "Contact: " + (lead.contact || "-") + " | Email: " + (lead.email || "-") + " | Phone: " + (lead.phone || "-")),
     el("p", {}, "Stage: " + lead.stage + " | Owner: " + lead.owner_name + " | Value: " + money(lead.value)),
     el("p", {}, "Next action: ", dueTag(lead), " | Expected close: " + (lead.expected_close_date || "Not set")),
+    lead.collaboration_actions ? collaborationActionSection(lead.collaboration_actions, "Your collaboration actions") : null,
     el("p", {}, lead.note || ""),
     S.config.features && S.config.features.COLLABORATION ? collaborationLeadView(lead.id) : null,
     el("h3", {}, "Activity"),
@@ -3433,6 +3732,7 @@ function formView() {
     : null;
   var node = el("div", {},
     el("h2", {}, f.id ? "Edit lead" : "New lead"),
+    f.id && f.collaboration_actions ? collaborationActionSection(f.collaboration_actions, "Your collaboration actions") : null,
     el("div", { class: "card" },
       el("div", { class: "grid" },
         text("Company", "company"), text("Contact", "contact"), text("Email", "email", "email"), text("Phone", "phone"),

@@ -1934,9 +1934,242 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal((await request(threadUrl + "/messages", "GET", undefined, salesCookie)).status, 404);
   assert.equal((await request(threadUrl + "/messages", "POST", { body: "While absent" }, managerCookie)).status, 201);
   assert.equal((await request(threadUrl + "/members", "POST", { recipients: [sales.id] }, managerCookie)).status, 201);
+  const rejoinedThread = (await json(await request("/api/collaboration/threads", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.id === threadId; });
+  assert.equal(rejoinedThread.latest.body, "First discussion");
+  assert.equal(rejoinedThread.unread_count, 1);
   assert.equal((await request(threadUrl + "/messages", "POST", { body: "After rejoining" }, managerCookie)).status, 201);
   const visibleMessages = await json(await request(threadUrl + "/messages", "GET", undefined, salesCookie));
   assert.deepEqual(visibleMessages.items.map(function (item) { return item.body; }), ["After rejoining", "First discussion"]);
+  const listedThread = (await json(await request("/api/collaboration/threads", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.id === threadId; });
+  assert.equal(listedThread.latest.body, "After rejoining");
+  assert.equal(listedThread.unread_count, 2);
+  const beforeRead = await json(await request(threadUrl + "/messages", "GET", undefined, managerCookie));
+  assert.deepEqual(beforeRead.items.find(function (item) { return item.body === "After rejoining"; }).receipts, { read: 0, total: 1 });
+  assert.equal((await request(threadUrl + "/read", "PATCH", {}, adminCookie)).status, 404);
+  assert.equal((await request(threadUrl + "/read", "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/collaboration/threads", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.id === threadId; }).unread_count, 0);
+  const afterRead = await json(await request(threadUrl + "/messages", "GET", undefined, managerCookie));
+  assert.deepEqual(afterRead.items.find(function (item) { return item.body === "After rejoining"; }).receipts, { read: 1, total: 1 });
+  assert.equal(afterRead.items.find(function (item) { return item.body === "While absent"; }).receipts.total, 0);
+  const approval = await request(threadUrl + "/messages", "POST", { body: "Approve renewal",
+    action: { category: "approval_required", priority: "urgent", assignee_id: sales.id, due_at: "2000-01-01T10:00" } }, managerCookie);
+  assert.equal(approval.status, 201);
+  const approvalId = (await json(approval)).id;
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "Invalid recipient",
+    action: { category: "action_required", priority: "high", assignee_id: otherSales.id } }, managerCookie)).status, 400);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "Invalid type",
+    action: { category: "completed", priority: "high", assignee_id: sales.id } }, managerCookie)).status, 400);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "Invalid due date",
+    action: { category: "action_required", priority: "normal", assignee_id: sales.id, due_at: 0 } }, managerCookie)).status, 400);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "Invalid information",
+    action: { category: "information", priority: "normal", assignee_id: 0 } }, managerCookie)).status, 400);
+  let actionCenter = await json(await request("/api/collaboration/actions", "GET", undefined, salesCookie));
+  assert.equal(actionCenter.counts.approvals, 1);
+  assert.equal(actionCenter.counts.overdue, 1);
+  assert.equal(actionCenter.items[0].body, "Approve renewal");
+  assert.equal(actionCenter.items[0].priority, "urgent");
+  assert.equal((await json(await request("/api/collaboration/actions", "GET", undefined, otherCookie))).counts.pending, 0);
+  const actionLegacyPath = path.join(tempDir, "legacy-actions.db");
+  const backupSource = new Database(dbPath, { readonly: true });
+  try { await backupSource.backup(actionLegacyPath); } finally { backupSource.close(); }
+  const legacyActions = new Database(actionLegacyPath);
+  try {
+    legacyActions.pragma("foreign_keys = OFF");
+    legacyActions.exec("DROP TRIGGER IF EXISTS collab_action_guard; DROP TRIGGER IF EXISTS collab_action_no_delete; " +
+      "DROP TRIGGER IF EXISTS collab_action_tenant_insert; " +
+      "CREATE TABLE old_actions (message_id INTEGER PRIMARY KEY REFERENCES collaboration_thread_messages(id), " +
+      "category TEXT NOT NULL, priority TEXT NOT NULL, assignee_id INTEGER REFERENCES users(id), due_at TEXT, " +
+      "status TEXT NOT NULL, resolved_at TEXT, resolved_by INTEGER REFERENCES users(id)); " +
+      "INSERT INTO old_actions SELECT message_id,category,priority,assignee_id,due_at,status,resolved_at,resolved_by FROM collaboration_message_actions; " +
+      "DROP TABLE collaboration_message_actions; ALTER TABLE old_actions RENAME TO collaboration_message_actions;");
+  } finally { legacyActions.close(); }
+  const migrationPort = await unusedPort();
+  const migrationServer = spawn(process.execPath, ["server.js"], { cwd: root, stdio: "ignore",
+    env: Object.assign({}, process.env, { PORT: String(migrationPort), DB_PATH: actionLegacyPath, NODE_ENV: "test",
+      COOKIE_SECURE: "false", SMTP_ENABLED: "false", ADMIN_EMAIL: "unused@example.test",
+      ADMIN_PASSWORD: "integration-test-password-2026", SUPERADMIN_EMAIL: "superadmin@example.test",
+      SUPERADMIN_PASSWORD: "integration-superadmin-password-2026" }) });
+  try {
+    await waitReady(migrationServer, "http://127.0.0.1:" + migrationPort);
+    const migrated = new Database(actionLegacyPath, { readonly: true });
+    try {
+      const row = migrated.prepare("SELECT status,version,reminder_at FROM collaboration_message_actions WHERE message_id=?").get(approvalId);
+      assert.deepEqual(row, { status: "pending", version: 1, reminder_at: null });
+      assert.deepEqual(migrated.pragma("foreign_key_check"), []);
+    } finally { migrated.close(); }
+  } finally {
+    if (migrationServer.exitCode === null && migrationServer.signalCode === null) {
+      migrationServer.kill();
+      await once(migrationServer, "exit");
+    }
+  }
+  const approvalUrl = threadUrl + "/messages/" + approvalId + "/action";
+  const actionSchedule = { priority: "high", due_at: "2000-01-02T10:00", reminder_at: "2000-01-01T10:00" };
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: actionSchedule, expected_version: 1 }, managerCookie)).status, 200);
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: actionSchedule, expected_version: 1 }, salesCookie)).status, 409);
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: actionSchedule, expected_version: 2 }, otherCookie)).status, 404);
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: Object.assign({}, actionSchedule, { due_at: "2026-02-30T10:00" }), expected_version: 2 }, salesCookie)).status, 400);
+  assert.equal((await request(approvalUrl, "PATCH", { status: "in_progress" }, salesCookie)).status, 200);
+  assert.equal((await request(approvalUrl, "PATCH", { status: "waiting" }, salesCookie)).status, 200);
+  actionCenter = await json(await request("/api/collaboration/actions", "GET", undefined, salesCookie));
+  assert.equal(actionCenter.items.find(function (item) { return item.message_id === approvalId; }).status, "waiting");
+  assert.equal(actionCenter.counts.approvals, 1);
+  assert.ok((await json(await request("/api/my-day", "GET", undefined, salesCookie))).collaboration_actions.items
+    .some(function (item) { return item.message_id === approvalId; }));
+  assert.ok((await json(await request("/api/leads/" + collaborationLead.id, "GET", undefined, salesCookie))).collaboration_actions.items
+    .some(function (item) { return item.message_id === approvalId; }));
+  const actionCalendar = "/api/calendar?from=2000-01-01&to=2000-01-03";
+  assert.ok((await json(await request(actionCalendar, "GET", undefined, salesCookie))).events
+    .some(function (event) { return event.action && event.action.message_id === approvalId; }));
+  assert.ok(!(await json(await request(actionCalendar, "GET", undefined, managerCookie))).events
+    .some(function (event) { return event.action && event.action.message_id === approvalId; }));
+  assert.equal((await request(approvalUrl, "PATCH", { status: "approved" }, tenantSalesCookie)).status, 404);
+  assert.ok(!(await json(await request("/api/collaboration/actions", "GET", undefined, tenantSalesCookie))).items
+    .some(function (item) { return item.message_id === approvalId; }));
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, tenantSalesCookie))).collaboration_actions.items
+    .some(function (item) { return item.message_id === approvalId; }));
+  assert.ok(!(await json(await request(actionCalendar, "GET", undefined, tenantSalesCookie))).events
+    .some(function (event) { return event.action && event.action.message_id === approvalId; }));
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, tenantSalesCookie))).items
+    .some(function (item) { return item.collaboration_message_id === approvalId; }));
+  let actionReminder = (await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.collaboration_message_id === approvalId; });
+  assert.ok(actionReminder);
+  assert.equal(actionReminder.email_status, "off");
+  assert.equal(actionReminder.action_body, "Approve renewal");
+  assert.equal((await request("/api/notifications/" + actionReminder.id + "/read", "PATCH", { action: "dismiss" }, salesCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .some(function (item) { return item.collaboration_message_id === approvalId; }));
+  const rescheduledAction = Object.assign({}, actionSchedule, { reminder_at: "2000-01-02T10:00" });
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: rescheduledAction, expected_version: 4 }, salesCookie)).status, 200);
+  const newReminder = (await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.collaboration_message_id === approvalId; });
+  assert.ok(newReminder && newReminder.id !== actionReminder.id);
+  try {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "COLLABORATION", enabled: false }] }, superCookie)).status, 200);
+    assert.equal((await request("/api/collaboration/actions", "GET", undefined, salesCookie)).status, 403);
+    assert.equal((await json(await request("/api/my-day", "GET", undefined, salesCookie))).collaboration_actions, null);
+    assert.ok(!(await json(await request(actionCalendar, "GET", undefined, salesCookie))).events
+      .some(function (event) { return event.action && event.action.message_id === approvalId; }));
+    assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+      .some(function (item) { return item.collaboration_message_id === approvalId; }));
+  } finally {
+    assert.equal((await request(featuresUrl, "PATCH", { features: [{ code: "COLLABORATION", enabled: null }] }, superCookie)).status, 200);
+  }
+  assert.ok((await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .some(function (item) { return item.collaboration_message_id === approvalId; }));
+  const alertsBeforeEscalation = (await json(await request("/api/collaboration/thread-notifications", "GET", undefined, managerCookie))).unread_count;
+  assert.equal((await request(approvalUrl, "PATCH", { status: "escalated" }, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/collaboration/thread-notifications", "GET", undefined, managerCookie))).unread_count, alertsBeforeEscalation);
+  assert.equal((await request(threadUrl + "/remove-member", "POST", { user_id: sales.id }, managerCookie)).status, 200);
+  assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).collaboration_actions.items
+    .some(function (item) { return item.message_id === approvalId; }));
+  assert.ok(!(await json(await request(actionCalendar, "GET", undefined, salesCookie))).events
+    .some(function (event) { return event.action && event.action.message_id === approvalId; }));
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .some(function (item) { return item.collaboration_message_id === approvalId; }));
+  assert.equal((await request(threadUrl + "/members", "POST", { recipients: [sales.id] }, managerCookie)).status, 201);
+  assert.ok((await json(await request("/api/my-day", "GET", undefined, salesCookie))).collaboration_actions.items
+    .some(function (item) { return item.message_id === approvalId; }));
+  assert.equal((await request(approvalUrl, "PATCH", { status: "approved" }, managerCookie)).status, 404);
+  assert.equal((await request(approvalUrl, "PATCH", { status: "completed" }, salesCookie)).status, 400);
+  assert.equal((await request(approvalUrl, "PATCH", { status: "rejected" }, salesCookie)).status, 200);
+  assert.equal((await request(approvalUrl, "PATCH", { status: "approved" }, salesCookie)).status, 409);
+  actionCenter = await json(await request("/api/collaboration/actions", "GET", undefined, salesCookie));
+  assert.equal(actionCenter.counts.completed, 0);
+  assert.equal(actionCenter.counts.rejected, 1);
+  assert.equal(actionCenter.items[0].status, "rejected");
+  assert.equal((await request(approvalUrl, "PATCH", { schedule: actionSchedule, expected_version: 6 }, salesCookie)).status, 409);
+  const taskResponse = await request(threadUrl + "/messages", "POST", { body: "Call customer",
+    action: { category: "follow_up_required", priority: "high", assignee_id: sales.id, reminder_at: "2099-01-01T10:00" } }, managerCookie);
+  const taskId = (await json(taskResponse)).id;
+  assert.equal(taskResponse.status, 201);
+  assert.ok(!(await json(await request("/api/notifications", "GET", undefined, salesCookie))).items
+    .some(function (item) { return item.collaboration_message_id === taskId; }));
+  assert.equal((await request(threadUrl + "/messages/" + taskId + "/action", "PATCH", { status: "completed" }, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/collaboration/actions", "GET", undefined, salesCookie))).counts.completed, 1);
+  const approvedResponse = await request(threadUrl + "/messages", "POST", { body: "Approve proposal",
+    action: { category: "approval_required", priority: "normal", assignee_id: sales.id } }, managerCookie);
+  assert.equal(approvedResponse.status, 201);
+  const approvedId = (await json(approvedResponse)).id;
+  const approvedUrl = threadUrl + "/messages/" + approvedId + "/action";
+  assert.equal((await request(approvedUrl, "PATCH", { status: "approved" }, salesCookie)).status, 200);
+  assert.equal((await request(approvedUrl, "PATCH", { status: "rejected" }, salesCookie)).status, 409);
+  assert.equal((await json(await request("/api/collaboration/actions", "GET", undefined, salesCookie))).counts.completed, 2);
+  const schedule = { kind: "meeting", due_at: "2099-01-01T10:00", source_thread_id: threadId, source_message_id: taskId };
+  const scheduleUrl = "/api/leads/" + collaborationLead.id + "/my-day-events";
+  assert.equal((await request(scheduleUrl, "POST", schedule, otherCookie)).status, 404);
+  assert.equal((await request(scheduleUrl, "POST", Object.assign({}, schedule, { source_message_id: 999999 }), managerCookie)).status, 404);
+  assert.equal((await request(scheduleUrl, "POST", schedule, managerCookie)).status, 201);
+  assert.equal((await request(scheduleUrl, "POST", schedule, managerCookie)).status, 409);
+  const eventDb = new Database(dbPath);
+  try {
+    assert.ok(eventDb.prepare("SELECT 1 FROM my_day_events WHERE lead_id=? AND kind='meeting' AND source_ref=?")
+      .get(collaborationLead.id, "thread:" + threadId + ":message:" + taskId));
+  } finally { eventDb.close(); }
+  const currentLead = await json(await request("/api/leads/" + collaborationLead.id, "GET", undefined, managerCookie));
+  const sourceFollowup = { thread_id: threadId, message_id: taskId, owner_id: currentLead.owner_id,
+    expected_followup: currentLead.next_followup, expected_defer_reason: currentLead.followup_defer_reason, due_date: "2099-01-03" };
+  const leadUrl = "/api/leads/" + collaborationLead.id;
+  assert.equal((await request(leadUrl, "PATCH", { collaboration_followup: Object.assign({}, sourceFollowup, { owner_id: otherSales.id }) }, managerCookie)).status, 409);
+  assert.equal((await request(leadUrl, "PATCH", { collaboration_followup: sourceFollowup }, otherCookie)).status, 404);
+  assert.equal((await request(leadUrl, "PATCH", { collaboration_followup: sourceFollowup }, managerCookie)).status, 200);
+  assert.equal((await json(await request(leadUrl, "GET", undefined, managerCookie))).next_followup, "2099-01-03");
+  assert.equal((await request(leadUrl, "PATCH", { collaboration_followup: sourceFollowup }, managerCookie)).status, 409);
+  const conversionDb = new Database(dbPath);
+  try {
+    const recorded = conversionDb.prepare("SELECT note FROM activities WHERE collaboration_message_id=?").get(taskId);
+    assert.equal(recorded.note, "Lead updated");
+  } finally { conversionDb.close(); }
+  const sessionDb = new Database(dbPath);
+  try {
+    sessionDb.prepare("UPDATE users SET last_login_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", sales.id);
+    sessionDb.prepare("UPDATE sessions SET previous_login_at=? WHERE user_id=?").run("2000-01-01T00:00:00.000Z", manager.id);
+  }
+  finally { sessionDb.close(); }
+  async function salesLoginForFeed() {
+    return fetch(baseUrl + "/api/login", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch", "X-Forwarded-For": "198.51.100.40" },
+      body: JSON.stringify({ email: "dashboard-sales@example.test", password: "dashboard-test-password-2026" }) });
+  }
+  const loginResponse = await salesLoginForFeed();
+  assert.equal(loginResponse.status, 200);
+  const feedCookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  const feed = await json(await request("/api/collaboration/since-login", "GET", undefined, feedCookie));
+  assert.equal(feed.since, "2000-01-01T00:00:00.000Z");
+  assert.ok(feed.items.some(function (item) { return item.type === "message" && item.thread_id === threadId; }));
+  assert.ok(feed.items.some(function (item) { return item.type === "approval" && item.thread_id === threadId; }));
+  assert.ok(feed.items.some(function (item) { return item.type === "task_assigned" && item.thread_id === threadId; }));
+  assert.ok(!feed.items.some(function (item) { return item.company === "Other Team Private Lead"; }));
+  const managerFeed = await json(await request("/api/collaboration/since-login", "GET", undefined, managerCookie));
+  assert.ok(managerFeed.items.some(function (item) { return item.type === "approval" && item.thread_id === threadId && item.subject === "approved"; }));
+  const nextLogin = await salesLoginForFeed();
+  assert.equal(nextLogin.status, 200);
+  assert.equal((await json(await request("/api/collaboration/since-login", "GET", undefined, feedCookie))).since, feed.since);
+  const bulkResponse = await request("/api/collaboration/threads", "POST", {
+    lead_id: collaborationLead.id, kind: "direct", title: "Many unread", body: "First", recipients: [sales.id]
+  }, managerCookie);
+  const bulkId = (await json(bulkResponse)).id;
+  const bulkDb = new Database(dbPath);
+  try {
+    bulkDb.transaction(function () {
+      const stamp = new Date().toISOString();
+      const message = bulkDb.prepare("INSERT INTO collaboration_thread_messages(thread_id,author_id,kind,body,created_at) VALUES (?,?,'text',?,?)");
+      const notify = bulkDb.prepare("INSERT INTO collaboration_thread_notifications(user_id,message_id,created_at) VALUES (?,?,?)");
+      for (let i = 0; i < 100; i++) {
+        const id = Number(message.run(bulkId, manager.id, "Message " + i, stamp).lastInsertRowid);
+        notify.run(sales.id, id, stamp);
+      }
+    })();
+  } finally { bulkDb.close(); }
+  assert.equal((await json(await request("/api/collaboration/threads", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.id === bulkId; }).unread_count, 101);
+  assert.equal((await request("/api/collaboration/threads/" + bulkId + "/read", "PATCH", {}, salesCookie)).status, 200);
+  assert.equal((await json(await request("/api/collaboration/threads", "GET", undefined, salesCookie))).items
+    .find(function (item) { return item.id === bulkId; }).unread_count, 0);
   const privateSearch = await json(await request(threadUrl + "/messages?q=absent", "GET", undefined, salesCookie));
   assert.equal(privateSearch.total, 0);
   const summary = await json(await request(threadUrl + "/summary", "GET", undefined, salesCookie));
@@ -1968,6 +2201,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal((await request(threadUrl + "/voice", "POST", { type: "audio/webm", data: maxVoice.toString("base64"), transcript: "Maximum size" }, salesCookie)).status, 201);
   assert.equal((await request(threadUrl + "/voice", "POST", { type: "audio/webm",
     data: Buffer.concat([maxVoice, Buffer.from([0])]).toString("base64"), transcript: "Too large" }, salesCookie)).status, 400);
+  assert.equal((await request(threadUrl + "/messages", "POST", { body: "Notification check" }, managerCookie)).status, 201);
   const threadNotifications = await json(await request("/api/collaboration/thread-notifications", "GET", undefined, salesCookie));
   const threadNotification = threadNotifications.items.find(function (item) { return item.thread_id === threadId; });
   assert.ok(threadNotification);
@@ -1987,6 +2221,7 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   }, managerCookie)).status, 400);
   assert.equal((await request("/api/leads/" + collaborationLead.id, "PATCH", { owner_id: otherSales.id }, adminCookie)).status, 200);
   assert.equal((await request(threadUrl, "GET", undefined, salesCookie)).status, 404);
+  assert.equal((await request(threadUrl + "/read", "PATCH", {}, salesCookie)).status, 404);
   assert.equal((await request(threadUrl + "/voice/" + voiceId, "GET", undefined, managerCookie)).status, 404);
   assert.ok(!(await json(await request("/api/collaboration/notifications", "GET", undefined, managerCookie))).items.some(function (item) { return item.lead_id === collaborationLead.id; }));
   assert.equal((await request("/api/collaboration/comments?lead_id=" + collaborationLead.id, "GET", undefined, salesCookie)).status, 404);
