@@ -211,7 +211,7 @@ test("My Day command summary uses capped changes and reports unavailable sources
   assert.match(changes.textContent, /Mentions 1/);
   assert.match(changes.textContent, /Customer updates 1/);
   assert.match(changes.textContent, /Approvals could not be loaded: Unavailable/);
-  assert.match(root.textContent, /Customer replies not tracked/);
+  assert.match(root.textContent, /Customer updates 1/);
   context.S.threads.changes = { since: null, items: [], limit: 50 };
   context.render();
   assert.match(root.textContent, /No previous login baseline is available yet/);
@@ -222,6 +222,30 @@ test("responsive table labels cells and does not activate a row for nested contr
   const context = vm.createContext({
     document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
       createTextNode: function (text) { return new Element("#text", text); } }
+  });
+
+  test("pipeline health cell shows the deterministic recommended next action", function () {
+    const root = new Element("root");
+    const context = vm.createContext({
+      URLSearchParams: URLSearchParams,
+      document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+        createTextNode: function (text) { return new Element("#text", text); } }
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+    context.S.me = { id: 2, name: "Sales", role: "sales" };
+    context.S.config = { currency: "$", territory_management_enabled: false, features: {} };
+    context.S.view = "leads";
+    context.S.filters = { stage: "", product: "", owner: "", q: "" };
+    context.S.leads = [{ id: 7, company: "Example", contact: "", lines: [], stage: "New", owner_name: "Sales",
+      value: 100, expected_close_date: null, next_followup: null, opportunity_health: { score: 100, status: "Healthy",
+        factors: [], recommended_next_action: "Set the expected close date." } }];
+    context.S.leadsPage = 1;
+    context.S.leadsTotal = 1;
+    context.S.leadsPageSize = 25;
+    context.S.products = [];
+    context.render();
+    assert.match(root.textContent, /100 · Healthy/);
+    assert.match(root.textContent, /Set the expected close date/);
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
   let opened = 0;
@@ -774,6 +798,12 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
   const root = new Element("root");
   let completed = false;
   const conversion = { percent: 50, numerator: 1, denominator: 2 };
+  const managerHealthOpportunity = { id: 7, company: "Follow-up lead", owner_name: "Team member", stage: "New", value: 100,
+    expected_close_date: null, opportunity_health: { score: 40, status: "Critical",
+      factors: [{ code: "missing_follow_up", label: "Missing Follow-Up", points: 10, reason: "No follow-up date is set." }],
+      recommended_next_action: "Create a follow-up and set its due date this week.",
+      recommended_action_code: "missing_follow_up", recommended_action_reason: "No date is set.",
+      unassessed_factors: [], score_basis: "100 minus listed penalties.", data_scope_note: "Logged data only." } };
   const dashboard = {
     today: "2026-03-01", tracking_started_at: "2026-02-01T00:00:00.000Z",
     totals: { open_value: 100, weighted_pipeline: 60, won_month: 20, lost_month: 0,
@@ -783,6 +813,9 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
     team: [{ name: "Team member", active: 1, won_value: 20, opportunities: 1, win_rate: 50, completed_month: 0, overdue: 1 }],
     funnel: [{ stage: "New", count: 1, value: 100, conversion: null }],
     health: [{ category: "Critical", count: 1, value: 100 }], age: [], old_leads: [],
+    opportunity_health: { total: 1, counts: { Healthy: 0, "Needs Attention": 0, "At Risk": 0, Critical: 1 }, unassessed_count: 1,
+      at_risk: [managerHealthOpportunity], critical_opportunities: [managerHealthOpportunity],
+      at_risk_opportunities: [], recommended_next_actions: [managerHealthOpportunity] },
     customers: { prospects: 0, customers: 0, dormant: 0, without_contact: 0, repeat_customers: 0 },
     territories: [], trends: { daily: [], weekly: [], monthly: [] }, recent: [], snapshots: [], whatsapp_enabled: false,
     followups: [{ id: 7, company: "Follow-up lead", owner_name: "Team member", stage: "New",
@@ -814,6 +847,13 @@ test("manager dashboard presents team alerts and completes a follow-up", async f
   assert.match(root.textContent, /Worst case/);
   assert.match(root.textContent, /50% \(1\/2\)/);
   assert.match(root.textContent, /Forecast accuracy and historical actuals are unavailable/);
+  assert.match(root.textContent, /Opportunity Health/);
+  assert.match(root.textContent, /40 · Critical/);
+  assert.match(root.textContent, /Missing Follow-Up/);
+  assert.match(root.textContent, /Critical Opportunities/);
+  assert.match(root.textContent, /At Risk Opportunities/);
+  assert.match(root.textContent, /Recommended Next Actions/);
+  assert.match(root.textContent, /Create a follow-up and set its due date this week/);
   const followup = findAll(root, function (node) { return node.attributes["aria-label"] === "Follow-up command center"; })[0];
   assert.equal(findAll(followup, function (node) { return node.tag === "a" && node.attributes.href === "tel:+123456789"; }).length, 1);
   assert.equal(findAll(followup, function (node) { return node.textContent === "WhatsApp"; }).length, 0);
@@ -880,11 +920,16 @@ test("sales My Day retains performance metrics and completes a scoped task", asy
 test("My Day shows accurate attention and productivity and saves a task note", async function () {
   const root = new Element("root");
   const requests = [];
-  const lead = { id: 7, company: "Example", value: 100 };
+  const health = { score: 45, status: "At Risk",
+    factors: [{ code: "stalled_stage", label: "Stalled Stage", points: 15, reason: "The current stage has not changed in 16 days." }],
+    recommended_next_action: "Review stage progress.", recommended_action_code: "stalled_stage",
+    recommended_action_reason: "Stage has not changed.", unassessed_factors: [],
+    score_basis: "100 minus the listed penalties.", data_scope_note: "Logged records only." };
+  const lead = { id: 7, company: "Example", value: 100, opportunity_health: health };
   const task = { key: "assignment:7:1", kind: "assignment", lead_id: 7, company: "Example",
     due_at: "2026-03-01", created_at: "2026-02-28T10:00:00Z", priority: "Normal" };
   const myDay = { today: "2026-03-01", tasks: [task], high_value: [lead], whatsapp_enabled: false,
-    attention: { inactive: [lead], missing_close: [lead], stale: [], high_value_at_risk: [lead] } };
+    attention: { inactive: [lead], missing_close: [lead], stale: [], high_value_at_risk: [lead], opportunity_health: [lead] } };
   const period = { counts: { tasks: 2, calls: 3, followups: 1, meetings: 1, pipeline: 0 },
     targets: { calls: 10, followups: 5, meetings: 2 } };
   const context = vm.createContext({
@@ -905,8 +950,10 @@ test("My Day shows accurate attention and productivity and saves a task note", a
   context.render();
   assert.match(root.textContent, /Today's completion score: 45/);
   assert.match(root.textContent, /Tasks completed: 3.*Calls logged: 3/);
-  assert.match(root.textContent, /Opportunities missing close date \(1\)/);
-  assert.match(root.textContent, /High-value opportunities at risk \(1\)/);
+  assert.match(root.textContent, /Missing Close Dates \(1\)/);
+  assert.match(root.textContent, /Pipeline At Risk \(1\)/);
+  assert.match(root.textContent, /Opportunity health · top five requiring attention/);
+  assert.match(root.textContent, /45 · At Risk/);
   assert.match(root.textContent, /Recently Assigned Leads \(1\)/);
   findAll(root, function (node) { return node.tag === "button" && node.textContent === "Search Product"; })[0].events.click();
   const productInput = findAll(root, function (node) { return node.attributes.placeholder === "Product name, code or category"; })[0];
@@ -923,6 +970,8 @@ test("My Day shows accurate attention and productivity and saves a task note", a
 
 test("My Day agenda orders overdue and high-value work before other current work", function () {
   const root = new Element("root");
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.parse(today + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
   const context = vm.createContext({
     URLSearchParams: URLSearchParams,
     document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
@@ -931,18 +980,88 @@ test("My Day agenda orders overdue and high-value work before other current work
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
   context.S.me = { id: 1, name: "Sales", role: "sales" };
   context.S.config = { currency: "$", features: {} };
-  context.S.myDay = { today: "2026-03-10", whatsapp_enabled: false, high_value: [{ id: 2, company: "Important", value: 100 }],
+  context.S.myDay = { today: today, whatsapp_enabled: false, high_value: [{ id: 2, company: "Important", value: 100 }],
     tasks: [
-      { key: "meeting:3:1", kind: "meeting", lead_id: 3, company: "Ordinary", due_at: "2026-03-10T08:00:00Z", priority: "Normal" },
-      { key: "followup:2:today", kind: "followup", lead_id: 2, company: "Important", due_at: "2026-03-10", priority: "Normal" },
-      { key: "followup:1:past", kind: "followup", lead_id: 1, company: "Overdue", due_at: "2026-03-09", priority: "High" }
+      { key: "meeting:3:1", kind: "meeting", lead_id: 3, company: "Ordinary", due_at: today, priority: "Normal" },
+      { key: "followup:2:today", kind: "followup", lead_id: 2, company: "Important", due_at: today, priority: "Normal" },
+      { key: "followup:1:past", kind: "followup", lead_id: 1, company: "Overdue", due_at: yesterday, priority: "High" }
     ] };
   context.render();
-  const agenda = findAll(root, function (node) { return node.attributes["aria-label"] === "Today's agenda"; })[0];
-  const rows = findAll(agenda, function (node) { return node.tag === "li"; }).map(function (node) { return node.textContent; });
+  const agenda = findAll(root, function (node) { return node.attributes["aria-label"] === "Top five critical actions"; })[0];
+  const rows = agenda.children.map(function (node) { return node.textContent; });
   assert.match(rows[0], /Overdue/);
   assert.match(rows[1], /Important/);
   assert.match(rows[2], /Ordinary/);
+});
+
+test("My Day command center limits critical items to five and reuses task actions", function () {
+  const root = new Element("root");
+  const context = vm.createContext({
+    URLSearchParams: URLSearchParams,
+    document: { getElementById: function () { return root; }, createElement: function (tag) { return new Element(tag); },
+      createTextNode: function (text) { return new Element("#text", text); } }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8").replace(/\bboot\(\);\s*$/, ""), context);
+  context.S.me = { id: 2, name: "Sales", role: "sales" };
+  context.S.config = { currency: "$", features: { COLLABORATION: true } };
+  context.S.myDay = {
+    today: "2026-03-10", whatsapp_enabled: true, high_value: [],
+    tasks: [
+      { key: "followup:1:overdue", kind: "followup", lead_id: 1, company: "Overdue customer", due_at: "2026-03-09",
+        priority: "High", phone: "+1 (555) 111-2222", email: "customer@example.test" },
+      { key: "meeting:2:today", kind: "meeting", lead_id: 2, company: "Meeting customer", due_at: "2026-03-10T10:00:00Z",
+        priority: "Normal", phone: "", email: "" },
+      { key: "call:3:today", kind: "call", lead_id: 3, company: "Call customer", due_at: "2026-03-10T11:00:00Z",
+        priority: "Normal", phone: "", email: "" },
+      { key: "followup:4:today", kind: "followup", lead_id: 4, company: "Follow-up customer", due_at: "2026-03-10",
+        priority: "Normal", phone: "", email: "" },
+      { key: "call:5:today", kind: "call", lead_id: 5, company: "Second call customer", due_at: "2026-03-10T12:00:00Z",
+        priority: "Normal", phone: "", email: "" },
+      { key: "call:6:today", kind: "call", lead_id: 6, company: "Sixth customer", due_at: "2026-03-10T13:00:00Z",
+        priority: "Normal", phone: "", email: "" }
+    ],
+    attention: { inactive: [], missing_close: [], stale: [], high_value_at_risk: [] },
+    upcoming: [
+      { key: "meeting:12:upcoming", kind: "meeting", lead_id: 12, company: "Upcoming meeting", due_at: "2026-03-11T09:00:00Z" },
+      { key: "call:13:upcoming", kind: "call", lead_id: 13, company: "Upcoming call", due_at: "2026-03-12T10:00:00Z" }
+    ], collaboration_actions: { total: 2, limit: 50, items: [
+      { message_id: 90, thread_id: 10, lead_id: 10, author_name: "Manager", company: "Urgent customer",
+        body: "Review this request", category: "action_required", priority: "urgent", status: "pending", due_at: "2026-03-10T09:00:00Z" },
+      { message_id: 91, thread_id: 10, lead_id: 10, author_name: "Manager", company: "Later customer",
+        body: "Review next week", category: "action_required", priority: "normal", status: "pending", due_at: "2026-03-20T09:00:00Z" }
+    ] }
+  };
+  context.S.threads = { attention: { counts: { approvals: 1 } }, changes: {
+    since: "2026-03-09T00:00:00Z", limit: 50,
+    items: [{ type: "instruction", actor: "Manager", company: "Overdue customer", lead_id: 1, created_at: "2026-03-09T10:00:00Z" }]
+  } };
+  context.S.notifications = { unread_count: 2 };
+  context.S.collaborationNotifications = { unread_count: 3 };
+  context.S.notificationThreads = { unread_count: 4 };
+  context.S.calendar = {
+    undated_total: 1, undated_actions: [{ id: 20, company: "Missing follow-up customer" }]
+  };
+  context.render();
+  const priorityList = findAll(root, function (node) { return node.attributes["aria-label"] === "Top five critical actions"; })[0];
+  assert.equal(priorityList.children.length, 5);
+  assert.equal(findAll(priorityList.children[0], function (node) { return node.tag === "li"; }).length, 1);
+  assert.match(priorityList.children[0].textContent, /Urgent customer/);
+  assert.ok(priorityList.textContent.includes("Overdue customer"));
+  assert.ok(!priorityList.textContent.includes("Sixth customer"));
+  assert.ok(!priorityList.textContent.includes("Later customer"));
+  assert.ok(findAll(priorityList, function (node) { return node.tag === "button" && node.textContent === "Complete"; }).length > 0);
+  assert.ok(findAll(priorityList, function (node) { return node.tag === "button" && node.textContent === "Reschedule"; }).length > 0);
+  assert.ok(findAll(priorityList, function (node) { return node.attributes.href === "tel:%2B15551112222"; }).length > 0);
+  assert.ok(findAll(priorityList, function (node) { return node.attributes.href === "mailto:customer%40example.test"; }).length > 0);
+  assert.ok(findAll(priorityList, function (node) { return node.attributes.href === "https://wa.me/15551112222"; }).length > 0);
+  assert.match(root.textContent, /1Approvals/);
+  assert.match(root.textContent, /Today's actions.*Meetings.*Approvals.*Urgent items.*Overdue items/);
+  assert.match(root.textContent, /Unread reminders & alerts: 9/);
+  assert.match(root.textContent, /Missing Follow-Ups \(1\)/);
+  assert.match(root.textContent, /Missing follow-up customer/);
+  assert.match(root.textContent, /Upcoming Agenda/);
+  assert.match(root.textContent, /Upcoming meeting/);
+  assert.match(root.textContent, /Upcoming call/);
 });
 
 test("notification center combines sources and updates notification state", async function () {

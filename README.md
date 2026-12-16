@@ -300,7 +300,7 @@ Sales Managers see team-scoped operational alerts, revenue and conversion measur
 
 All reporting dates use UTC. Open pipeline includes the existing open stages. Won and lost monthly revenue uses current lead values and the current `closed_at` date; edits, reassignments, reopening or deletion can change these reports. Calls, emails and meetings count logged lead activities; contacted leads are distinct leads with a logged call, email or meeting this month. Lead updates count actual changes made through the lead edit API after this feature is installed. Active/inactive means the user account's active flag, not recent activity.
 
-Pipeline health uses the latest lead update or logged activity: under 7 days is healthy, 7 to under 14 days at risk, and 14 days or more critical. Aging is based on elapsed whole days since creation: 0–7, 8–15, 16–30, and 31+. The dashboard lists the five highest-value open leads aged 31+ days. The closing-soon alert means a close date in the next seven UTC dates, **not** a prediction. Team win rate is current won divided by current won plus lost; rankings can be sorted by won value, lead count, win rate, or completed-follow-up count. "Needs attention" means at least one currently overdue follow-up, not a personnel evaluation.
+The manager dashboard's **Activity recency** chart uses the latest lead update or logged activity: under 7 days is healthy, 7 to under 14 days at risk, and 14 days or more critical. It is an activity-age summary, separate from the explainable Opportunity Health score below. Aging is based on elapsed whole days since creation: 0–7, 8–15, 16–30, and 31+. The dashboard lists the five highest-value open leads aged 31+ days. The closing-soon alert means a close date in the next seven UTC dates, **not** a prediction. Team win rate is current won divided by current won plus lost; rankings can be sorted by won value, lead count, win rate, or completed-follow-up count. "Needs attention" means at least one currently overdue follow-up, not a personnel evaluation.
 
 The follow-up section shows up to ten open leads due today or overdue, oldest date first and higher value first within a date. **Complete** explicitly records the due date and actor, clears the current follow-up date, and logs a task in the same transaction. The user can set a new date on the lead afterward. Historical completed or missed follow-ups cannot be reconstructed; overdue means an open lead's current follow-up date is before today. Call and email links open external applications and do not automatically record an activity. The WhatsApp link is shown only when the tenant's `WHATSAPP` flag is enabled and opens an external service with the phone number; it is not an integration. Schedule/edit opens the existing lead editor and does not send a meeting invitation.
 
@@ -322,7 +322,13 @@ Mutations require the existing `X-Requested-With: fetch` header. The dashboard d
 
 ## Sales Executive My Day
 
-Sales Executives see My Day first; their existing dashboard, KPIs, forecasts and targets remain under the collapsed **Sales Performance** section. Tasks are scoped to open leads currently owned by the signed-in executive in the current tenant. The agenda and task dates use UTC. Calls and meetings have an explicit UTC time; existing follow-up and expected-close dates do not, and are displayed without an invented time. The agenda puts overdue work first, then high-value leads and action types; it is not a chronological calendar.
+Sales Executives see My Day first; their existing dashboard, KPIs, forecasts and targets remain under the collapsed **Sales Performance** section. The consolidated workspace puts **Today's Actions**, **Since Last Login**, **Pipeline At Risk**, and **Upcoming Agenda** before the full task groups. Its attention strip shows actions due today, meetings, approvals, urgent items, and overdue items. The action list combines existing My Day tasks and accessible active collaboration actions, capped at five and prioritizing urgent/escalated actions, overdue work, the five highest-value open leads, and task priority. It reuses existing open, call, email, WhatsApp, complete, reschedule, note, approval, and action-lifecycle controls. All assigned collaboration actions and all task groups remain available in expandable sections; the full due-today/overdue list is also expandable. No tasks, APIs, tables, permissions, or completion workflows are duplicated or changed.
+
+The workspace shows the unread count from existing reminder and collaboration notification sources when available; if a collaboration source fails, it reports that the count is partial. My Day tasks remain the actionable source of truth for due work, so a reminder is not added as a duplicate task. Since Last Login groups assignments, messages, mentions, customer updates, and opportunity updates, but its source feed is capped at the latest 50 events and depends on a previous successful login. Approvals and urgent-action counts include only accessible collaboration actions; the section is feature-gated. Replies to customers are not separately tracked as an event.
+
+The pipeline overview reuses existing signals: at-risk deals are restricted to the five highest-value open leads with seven days without activity or an overdue follow-up; high-value deals are the top five by value; missing follow-ups use Calendar's undated-action count and show at most 100 records; missing close dates use the existing open-lead attention list. Seven-day activity and 14-day stale-lead lists remain expandable. Upcoming Agenda uses existing My Day tasks due in the next six UTC dates and due collaboration actions in that period. All due-today/overdue tasks remain available in an expandable list. Calendar data is loaded through the existing Calendar API; no new API or schema is introduced.
+
+Tasks are scoped to open leads currently owned by the signed-in executive in the current tenant. The agenda and task dates use UTC. Calls and meetings have an explicit UTC time; existing follow-up and expected-close dates do not, and are displayed without an invented time. The agenda puts overdue work first, then high-value leads and action types; it is not a chronological calendar.
 
 - Current follow-up dates generate overdue or today reminders. Completing one records completion history and requires either a new date or a documented deferral reason; rescheduling changes its follow-up date.
 - Open leads with an expected close date within the next seven UTC dates, or already past it, generate a closing reminder. Rescheduling this reminder does not change the lead's expected close date.
@@ -333,9 +339,9 @@ Sales Executives see My Day first; their existing dashboard, KPIs, forecasts and
 
 Tasks remain visible until completed, rescheduled, or their underlying lead or reminder source changes; rescheduled tasks reappear when due, except closing reminders also appear within seven days. Today's Work appears first, followed by quick actions, productivity, attention and the agenda. Each due task can be opened, completed, rescheduled or given a note; contact actions appear when contact details and permissions permit. Call, email and feature-enabled WhatsApp links open external applications and do not send or record communications. Completing a reminder records a task activity, not a call or meeting outcome. Scheduling a meeting does not send an invitation.
 
-The attention center lists open leads without updates or logged activity for seven days, opportunities missing a close date, stale opportunities (14 or more days), and at-risk opportunities among the five highest-value open leads with positive value (seven days of inactivity or an overdue follow-up). My Day's own task completion and rescheduling logs do not reset inactivity. Recently assigned lists pending, due manager-assignment reminders created in the last seven UTC dates; it is not a complete historical assignment list. High-priority task rows are due tasks linked to the five highest-value open leads. High-value leads without a due task remain accessible in the attention center but are not fabricated as completable tasks. A lead can appear in multiple groups.
+My Day's own task completion and rescheduling logs do not reset inactivity. Recently assigned lists pending, due manager-assignment reminders created in the last seven UTC dates; it is not a complete historical assignment list. High-priority task rows are due tasks linked to the five highest-value open leads. High-value leads without a due task remain visible in the pipeline overview but are not fabricated as completable tasks. A lead can appear in multiple groups.
 
-Upcoming Priorities lists pending work due during the next six UTC dates, including future scheduled events. Customer search uses the executive's existing manager-owned registry permissions; product search uses loaded active products. New lead creation already supports searching and selecting registry records, copying their fields and checking accessible potential duplicates across leads and prospects. Similar records are exact/normalized duplicate matches, not a broader similarity recommendation engine. Daily, weekly and monthly productivity reuses the Coaching Center; the displayed completion score also includes pipeline activity and is not simply completed tasks divided by assigned tasks. No fixed times are invented for date-only reminders.
+Upcoming Agenda lists work due during the next six UTC dates, including future scheduled events and active collaboration actions. Customer search uses the executive's existing manager-owned registry permissions; product search uses loaded active products. New lead creation already supports searching and selecting registry records, copying their fields and checking accessible potential duplicates across leads and prospects. Similar records are exact/normalized duplicate matches, not a broader similarity recommendation engine. Daily, weekly and monthly productivity reuses the Coaching Center; the displayed completion score also includes pipeline activity and is not simply completed tasks divided by assigned tasks. No fixed times are invented for date-only reminders.
 
 Startup adds `my_day_events` and `my_day_reminders` without backfilling history. Events retain their assignee, creator, due date/time, proposal sent date and completion/cancellation status. Closing or reassigning a lead cancels its pending scheduled events and assignment reminders; deleted leads cascade their My Day records. Derived closing and inactivity reminders are keyed to the underlying close date or latest activity and may be completed or rescheduled independently. Follow-up completions continue to use `followup_completions`.
 
@@ -344,6 +350,32 @@ Startup adds `my_day_events` and `my_day_reminders` without backfilling history.
 - `GET /api/my-day`: Sales Executive only; returns the caller's current tasks, `upcoming`, top open leads, attention lists and WhatsApp entitlement. Event-backed tasks include their creation timestamp.
 - `POST /api/leads/:id/my-day-events`: an authorized lead owner, manager or admin records `{ "kind": "call" | "meeting" | "demo", "due_at": "YYYY-MM-DDTHH:mm" }` in UTC, or `{ "kind": "proposal", "sent_date": "YYYY-MM-DD" }`. The lead must be open and owned by a Sales Executive. Proposal dates cannot be in the future.
 - `POST /api/my-day/actions`: Sales Executive only; accepts `{ "key": "...", "action": "complete" }` or `{ "key": "...", "action": "reschedule", "due_at": "..." }`, including future accessible events. Follow-up completion additionally requires `next_followup` or `followup_defer_reason`. Use a date for date-only reminders and a UTC `YYYY-MM-DDTHH:mm` value for calls, meetings and demonstrations. Stale or inaccessible tasks return 409. All mutations require the existing `X-Requested-With: fetch` header.
+
+## Explainable Opportunity Health
+
+The Opportunity Health score is calculated at request time from existing lead, activity, stage-history, My Day event and accessible collaboration-action records. It is deterministic and non-AI: start at 100, subtract the penalties below, and clamp the result at zero.
+
+| Signal | Penalty |
+| --- | ---: |
+| No follow-up date | 10 |
+| No follow-up date, active scheduled task or visible collaboration action | 10 |
+| No LeadOx activity logged, or latest logged activity is 14+ days old | 20 |
+| Expected close date is today, within the next seven UTC dates, or already passed | 10 |
+| Current stage has not changed in 14+ days | 15 |
+| Overdue follow-up, owner-assigned scheduled event, or visible collaboration action | 10 each, capped at 20 |
+| Active visible escalation (escalated status or escalation category) | 25 |
+
+Score bands are **Healthy 91–100**, **Needs Attention 76–90**, **At Risk 51–75**, and **Critical 0–50**. The response includes each applied factor, its evidence/reason, points, and one recommended next action selected by a fixed rule order: escalation, overdue work, missing next action, missing follow-up, missing close date, activity gap, close-date review, then stage review. A missing close date remains unassessed and does not change the score; it can still produce a recommendation to set the date.
+
+The recommendation is advisory and deterministic, and includes a stable action code and reason. Rules include creating a dated follow-up when none is set, setting an expected close date when absent, scheduling customer contact after a 14+ day activity gap, and resolving a visible escalated action. No task, date, opportunity field or workflow is changed automatically, and the engine does not infer customer intent. The Manager Dashboard separates Critical and At Risk opportunities and shows the prioritized recommended actions alongside the existing score and reasons.
+
+Unavailable evidence is not treated as healthy or as a negative. A missing close date, missing stage-history record, or disabled Collaboration feature appears under `unassessed_factors` with an explanation and does not subtract points. Activity means activity logged in LeadOx, not proof of real-world customer contact; My Day's own task-log entries and assistant drafts are excluded from activity recency. Scheduled tasks are matched to the opportunity owner. Collaboration action signals use the current user's existing thread and assignment visibility, so scores may have different collaboration evidence for different authorized users.
+
+The health card appears on My Day (top five needing attention), each active Pipeline/list result and Opportunity Detail, Forecast (in-period counts and up to ten highest-risk deals), and the Manager Dashboard (team-wide counts and up to ten highest-risk deals). Existing `GET /api/leads`, `GET /api/leads/:id`, `GET /api/my-day`, `GET /api/forecast`, and `GET /api/manager/dashboard` responses add `opportunity_health` data; no route, permission, workflow, or database structure is added. List endpoints remain paginated. Forecast health applies to open opportunities with expected-close dates inside the selected period; the manager summary assesses all visible team opportunities.
+
+Stage history is recorded for new leads and later stage changes, but existing history is not backfilled. Therefore an older opportunity without a recorded transition has stage age marked unassessed. The implementation uses bounded batches for per-opportunity signal queries; it adds read-time work but stores no score or history. Migration risk is low because no migration is required. Validate response latency against large tenants before deployment; rollback is an application-version rollback with no database rollback step.
+
+Focused integration coverage checks score/status calculation, individual factor reasons and penalties, unassessed signals, API-surface visibility, and manager tenant/team scoping. Additional production-scale latency and mobile/device testing remain deployment checks; no deployment has been performed.
 
 ### Sales execution gap analysis and rollout
 
@@ -536,6 +568,78 @@ The provided systemd unit is in `deploy/lead-management.service`. Before startin
 On startup, an existing single-tenant database is migrated into the `default` workspace without changing existing user IDs, sessions, leads, or related records. Take and verify a SQLite-aware backup before upgrading a production database. New tenant databases are not created: tenant records are isolated in the same database using tenant IDs.
 
 Back up the SQLite database using a SQLite-aware backup method and test restoration regularly; do not assume copying only the `.db` file while the application is running is a complete backup when WAL mode is enabled.
+
+### Automated production deployment
+
+`.github/workflows/deploy-production.yml` deploys every push to `main` (including merged pull requests). GitHub Actions runs `npm ci`, `npm audit --audit-level=critical`, and `npm test` before connecting to the VPS. It then stages the deployment scripts over SSH, verifies that the VPS `main` branch exactly matches the triggering commit, stops PM2, creates and verifies a timestamped backup under `/root/leadox-backups`, installs the release, repeats the dependency audit and tests, checks SQLite integrity and foreign keys, restarts PM2, and verifies the HTTPS health endpoint. Concurrent production runs are serialized and never cancel a deployment in progress.
+
+```mermaid
+flowchart TD
+  A[Push or merge to main] --> B[GitHub Actions: npm ci, audit, tests]
+  B -->|pass| C[SSH with pinned host key]
+  C --> D[Verify clean VPS checkout and exact commit]
+  D --> E[Stop PM2 and create SQLite-aware backup]
+  E --> F[Reset to origin/main, install, audit, test]
+  F --> G[SQLite integrity and foreign-key checks]
+  G --> H[Restart PM2 and verify online]
+  H --> I[HTTPS health check: 5 attempts, 30s timeout]
+  I -->|pass| J[Persist deployment report]
+  F -->|failure| K[Restore prior code, .env, database; restart]
+  G -->|failure| K
+  H -->|failure| K
+  I -->|failure| K
+```
+
+#### GitHub secrets and pinned SSH trust
+
+Add these Actions secrets under **Repository Settings → Secrets and variables → Actions**:
+
+| Secret | Value |
+| --- | --- |
+| `VPS_HOST` | `145.223.90.247` |
+| `VPS_USER` | Dedicated non-root deployment account |
+| `VPS_PORT` | SSH port, normally `22` |
+| `SSH_PRIVATE_KEY` | Private key for that deployment account; never commit or paste it into chat |
+| `VPS_KNOWN_HOSTS` | Verified SSH host-key line for this host and port |
+
+Obtain the VPS host public key and fingerprint through the provider console or another trusted out-of-band channel. Verify the fingerprint, then store the correctly formatted `known_hosts` line in `VPS_KNOWN_HOSTS` (`host key` for port 22, `[host]:port key` for a non-default port). Do not use an unverified `ssh-keyscan` result as the trust anchor. The workflow requires strict host-key checking and will fail closed if the pinned entry does not match.
+
+Use an SSH key dedicated to deployment and a non-root `VPS_USER`. On the VPS, that account must be able to fetch `Gopik11/Leadox`, write `/opt/leadox`, and run the existing PM2 daemon for `leadox`. The PM2 application must be managed under the same account used by the workflow. To keep backups at `/root/leadox-backups` without granting root SSH access, an administrator can provision the narrow directory access once:
+
+```sh
+VPS_USER=leadox-deploy
+VPS_GROUP="$(id -gn "$VPS_USER")"
+setfacl -m "u:$VPS_USER:--x" /root
+install -d -o "$VPS_USER" -g "$VPS_GROUP" -m 700 /root/leadox-backups
+sudo -u "$VPS_USER" test -w /root/leadox-backups
+sudo -u "$VPS_USER" test ! -r /root
+```
+
+Verify the ACL with `getfacl /root`; the deployment account must be able to traverse to the named backup directory but not list `/root`. Configure and verify the existing PM2 startup integration under `VPS_USER` once before enabling the workflow; do not blindly change ownership of a live application or database. If the repository is private, configure a read-only GitHub deploy key for the VPS checkout.
+
+The workflow does not access or modify `.env` values. It copies `.env` into each backup with mode `0600`; backup and report directories are mode `0700`. Deployment reports and logs are stored under `/root/leadox-backups/reports/` as `<deployment-id>.json` and `<deployment-id>.log`. Backups are retained for operator-managed retention and must be included in the VPS backup policy.
+
+#### VPS scripts, checks, and recovery
+
+- `deploy/deploy-production.sh` performs the locked release, pre-deploy backup, post-update checks, PM2 restart, health verification, report writing, and automatic rollback on failure.
+- `deploy/rollback-production.sh BACKUP_DIR SQLITE_HELPER` can restore a selected verified backup. It stops PM2, restores the matching commit and `.env`, atomically replaces the SQLite database, checks it, reinstalls the locked dependencies, restarts PM2, and checks health.
+- `deploy/sqlite-maintenance.js` creates SQLite-consistent backups through `better-sqlite3` and verifies both `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+
+The VPS release uses `npm ci` (the lockfile-exact equivalent of `npm install`), audits critical vulnerabilities, runs `npm test`, and aborts on any failure. The app is stopped while the VPS-side release checks run to prevent database writes during the backup/upgrade window. GitHub Actions also retains its run logs and summary; a failure in the hosted pre-deploy checks does not connect to or alter the VPS.
+
+PM2 operator checks (run as `VPS_USER`):
+
+```sh
+pm2 status
+pm2 describe leadox
+pm2 jlist
+```
+
+The deployment verifies that the named process is `online`. It then makes up to five HTTPS requests to `https://app.leadox.cloud/api/health`, each with a 30-second timeout and 10 seconds between attempts, and requires a JSON response containing `"ok": true`. TLS verification stays enabled.
+
+If dependency installation, audit, tests, SQLite checks, PM2, or health verification fails after the backup, the script restores the previous commit, `.env`, and database, then restarts and rechecks the previous release. Reports include the target commit, timestamp, backup path, audit/test/database/PM2/health outcomes, rollback outcome, and final status. A failed rollback is reported as a deployment failure and requires operator recovery from the report/log and the preserved backup.
+
+**Data-loss warning:** automatic database restoration returns to the pre-deploy snapshot. If the new release briefly accepts writes before its health check fails, those post-snapshot writes can be lost. Keep the health endpoint fast, monitor failed rollbacks, and reconcile any writes before restoring a backup manually.
 
 ## Annual targets and territory management
 

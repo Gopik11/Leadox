@@ -83,6 +83,7 @@ var marketVersion = 0;
 var marketSaveVersion = 0;
 var notificationsBadge = null;
 var mobileNotificationsBadge = null;
+var myDayAlertSummary = null;
 var collaborationBadge = null;
 var collaborationVersion = 0;
 var collaborationNotificationsVersion = 0;
@@ -173,6 +174,62 @@ function dueTag(l) {
     if (d === 0) return el("span", {}, l.next_followup + " ", el("span", { class: "tag today" }, "today"));
   }
   return l.next_followup;
+}
+
+function opportunityHealthBadge(health) {
+  if (!health) return "Not scored";
+  var statusClass = health.status.toLowerCase().replace(/\s+/g, "-");
+  var reasons = health.factors.map(function (factor) { return factor.label + ": " + factor.reason; }).join("; ");
+  return el("span", { class: "tag opportunity-health-badge health-" + statusClass,
+    title: reasons || "No scored risk factors. Score may have unassessed signals." },
+  health.score + " · " + health.status);
+}
+
+function opportunityHealthCell(health) {
+  if (!health) return "Not scored";
+  return el("div", { class: "opportunity-health-cell" },
+    opportunityHealthBadge(health),
+    el("small", { class: "opportunity-health-recommendation" }, health.recommended_next_action));
+}
+
+function opportunityHealthPanel(lead) {
+  var health = lead && lead.opportunity_health;
+  if (!health) return null;
+  return el("section", { class: "card opportunity-health-panel", "aria-label": "Opportunity health" },
+    el("div", { class: "opportunity-health-heading" },
+      el("h3", {}, "Opportunity Health"),
+      el("strong", {}, health.score + " / 100"),
+      opportunityHealthBadge(health)),
+    el("p", { class: "muted" }, "Rule-based score. " + health.score_basis),
+    health.factors.length ? el("ul", { class: "opportunity-health-factors" }, health.factors.map(function (factor) {
+      return el("li", {}, el("strong", {}, factor.label + " (−" + factor.points + ")"), ": " + factor.reason);
+    })) : el("p", {}, "No risk factors found in the assessed records."),
+    el("p", {}, el("strong", {}, "Recommended next action: "), health.recommended_next_action),
+    el("p", { class: "muted" }, health.recommended_action_reason),
+    health.unassessed_factors.length ? el("details", {}, el("summary", {}, "Unassessed signals (" + health.unassessed_factors.length + ")"),
+      el("ul", {}, health.unassessed_factors.map(function (factor) {
+        return el("li", {}, factor.reason);
+      }))) : null,
+    el("p", { class: "muted" }, health.data_scope_note));
+}
+
+function opportunityHealthList(title, rows, ariaLabel) {
+  return el("section", { class: "card opportunity-health-list", "aria-label": ariaLabel || title },
+    el("h3", {}, title),
+    el("p", { class: "muted" }, "Explainable rule-based health; only logged activity and visible scheduled actions are assessed."),
+    rows && rows.length ? el("ul", {}, rows.map(function (lead) {
+      var health = lead.opportunity_health;
+      return el("li", {},
+        el("div", { class: "opportunity-health-heading" },
+          el("button", { type: "button", onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
+          opportunityHealthBadge(health)),
+        el("p", {}, health.factors.length ?
+          health.factors.slice(0, 2).map(function (factor) { return factor.label + ": " + factor.reason; }).join(" · ") :
+          "No scored risk factors in the assessed records."),
+        el("small", {}, "Next: " + health.recommended_next_action),
+        health.recommended_action_reason ? el("small", { class: "opportunity-health-recommendation-reason" },
+          health.recommended_action_reason) : null);
+    })) : el("p", {}, "None."));
 }
 
 function options(list, selected) {
@@ -328,6 +385,7 @@ async function loadAll() {
   if (S.me.role === "manager") await loadManagerDashboard();
   if (S.me.role === "sales") {
     await loadMyDay();
+    loadCalendar();
     if (S.config.features && S.config.features.COLLABORATION) loadCollaborationAttention();
     await loadCoaching();
   }
@@ -358,6 +416,7 @@ async function loadMyDay() {
 function scrollMyDayTasks() {
   var target = document.getElementById("my-day-tasks");
   if (target && target.scrollIntoView) {
+    if (target.tagName === "DETAILS") target.open = true;
     S.mobileTaskFocus = false;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -373,6 +432,10 @@ async function myDayAction(task, action, due, nextDate, reason) {
     S.overview = await api("GET", "/api/overview");
     await loadMyDay();
     await loadCoaching();
+    if (S.view === "dashboard") {
+      await loadCalendar();
+      await loadNotifications();
+    }
     S.msg = action === "complete" ? "Task completed." : "Task rescheduled.";
     succeeded = true;
   } catch (error) { S.err = error.message; }
@@ -431,6 +494,19 @@ async function loadCalendar() {
   S.calendarLoading = false; render();
 }
 
+function unreadAlertSummary() {
+  if (!S.notifications) return S.notificationsError ? "Unread reminders unavailable" : "Loading unread reminders...";
+  var count = S.notifications.unread_count;
+  if (!(S.config.features && S.config.features.COLLABORATION)) return "Unread reminders: " + count;
+  if (S.collaborationNotificationsError || S.notificationThreadsError) {
+    return "Unread reminders: " + count + " · collaboration alert count unavailable";
+  }
+  if (!S.collaborationNotifications || !S.notificationThreads) {
+    return "Unread reminders: " + count + " · collaboration alert count loading";
+  }
+  return "Unread reminders & alerts: " + (count + S.collaborationNotifications.unread_count + S.notificationThreads.unread_count);
+}
+
 function updateNotificationsBadge() {
   var count = (S.notifications ? S.notifications.unread_count : 0) +
     (S.collaborationNotifications ? S.collaborationNotifications.unread_count : 0) +
@@ -441,6 +517,7 @@ function updateNotificationsBadge() {
     mobileNotificationsBadge.textContent = "Alerts" + (error ? " (!)" : count ? " (" + count + ")" : "");
     mobileNotificationsBadge.setAttribute("aria-label", error ? "Some notifications unavailable" : "Reminders" + (count ? ": " + count + " unread" : ""));
   }
+  if (myDayAlertSummary) myDayAlertSummary.textContent = unreadAlertSummary();
   updateCollaborationBadge();
 }
 
@@ -1001,6 +1078,7 @@ function go(view) {
   if (view === "dashboard" && S.me.role === "manager") loadManagerDashboard();
   if (view === "dashboard" && S.me.role === "sales") {
     loadMyDay();
+    loadCalendar();
     if (S.config.features && S.config.features.COLLABORATION) loadCollaborationAttention();
   }
   if (view === "calendar") loadCalendar();
@@ -1875,7 +1953,18 @@ function forecastView(metric) {
     table(["Open stage", "Leads", "Pipeline value", "Probability", "Weighted value"],
       f.by_stage.map(function (row) {
         return [row.stage, String(row.count), money(row.value), row.probability + "%", money(row.weighted_value)];
-      }), [1, 2, 3, 4], function (i) { openStageLeads(f.by_stage[i].stage); }));
+      }), [1, 2, 3, 4], function (i) { openStageLeads(f.by_stage[i].stage); }),
+    f.opportunity_health ? el("div", {},
+      el("h4", {}, "Opportunity health in this forecast period"),
+      el("div", { class: "grid" },
+        metric(String(f.opportunity_health.counts.Healthy), "Healthy"),
+        metric(String(f.opportunity_health.counts["Needs Attention"]), "Needs Attention"),
+        metric(String(f.opportunity_health.counts["At Risk"]), "At Risk"),
+        metric(String(f.opportunity_health.counts.Critical), "Critical")),
+      el("p", { class: "muted" }, f.opportunity_health.unassessed_count +
+        " opportunities have at least one signal that cannot be assessed from available records."),
+      opportunityHealthList("Highest health risks in the forecast", f.opportunity_health.at_risk,
+        "Forecast opportunity health")) : null);
 }
 
 // ---------- dashboard ----------
@@ -2249,6 +2338,7 @@ async function updateCollaborationAction(item, body) {
     else if (S.view === "dashboard") {
       await loadMyDay();
       await loadCollaborationAttention();
+      await loadNotifications();
     }
     else if (S.view === "form" && S.form && S.form.id === item.lead_id) {
       var lead = await api("GET", "/api/leads/" + item.lead_id);
@@ -2277,13 +2367,13 @@ function collaborationSchedule(item) {
     } }, "Save schedule"));
 }
 
-function collaborationActionRow(item) {
+function collaborationActionRow(item, listItem) {
   var active = activeCollaborationStatus(item.status), today = new Date().toISOString().slice(0, 10);
   var tomorrow = new Date(Date.parse(today + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
   var overdue = active && item.due_at && item.due_at < new Date().toISOString();
   var dueLabel = !item.due_at ? "No due date" : overdue ? "Overdue" :
     item.due_at.slice(0, 10) === today ? "Due today" : item.due_at.slice(0, 10) === tomorrow ? "Due tomorrow" : "Upcoming";
-  return el("li", { class: "collaboration-action-item" },
+  return el(listItem === false ? "div" : "li", { class: "collaboration-action-item" },
     el("div", {}, el("strong", {}, item.author_name + " · " + collaborationType(item.category)),
       " · " + item.company + " ", el("span", { class: "tag" + (item.priority === "urgent" || overdue ? " late" : " today") }, item.priority),
       active ? el("span", { class: "tag status-" + item.status + (overdue ? " late" : "") }, dueLabel + " · " + item.status.replace(/_/g, " ")) : null,
@@ -2307,7 +2397,9 @@ function collaborationActionRow(item) {
 function collaborationActionSection(data, title) {
   return el("section", { class: "card", "aria-label": title }, el("h3", {}, title + " (" + data.total + ")"),
     data.total > data.limit ? el("p", { class: "muted" }, "Showing the first " + data.limit + " actions.") : null,
-    data.items.length ? el("ul", { class: "collaboration-list collaboration-action-list" }, data.items.map(collaborationActionRow)) :
+    data.items.length ? el("ul", { class: "collaboration-list collaboration-action-list" }, data.items.map(function (item) {
+      return collaborationActionRow(item);
+    })) :
       el("p", {}, "No active actions."));
 }
 
@@ -3168,21 +3260,85 @@ function myDayView() {
       a.due_at.localeCompare(b.due_at) || a.key.localeCompare(b.key);
   });
   var attention = d.attention;
+  var upcoming = d.upcoming || [];
+  var missingFollowups = S.calendar ? S.calendar.undated_actions : null;
   var collaborationEnabled = S.config.features && S.config.features.COLLABORATION;
   var thread = collaborationEnabled ? S.threads : null;
   var changes = thread && thread.changes;
   var counts = thread && thread.attention && thread.attention.counts;
+  var currentUtc = new Date().toISOString();
+  function isOverdue(item) {
+    var due = item.due_at || "", day = due.slice(0, 10);
+    return day && (day < d.today || (day === d.today && due.length > 10 && due < currentUtc));
+  }
+  var activeActions = d.collaboration_actions ? d.collaboration_actions.items.filter(function (item) {
+    return activeCollaborationStatus(item.status);
+  }) : [];
+  var upcomingEnd = new Date(Date.parse(d.today + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
+  var upcomingAgenda = upcoming.map(function (item) {
+    return { kind: item.kind, lead_id: item.lead_id, company: item.company, due_at: item.due_at };
+  }).concat(activeActions.filter(function (item) {
+    var day = (item.due_at || "").slice(0, 10);
+    return day > d.today && day <= upcomingEnd;
+  }).map(function (item) {
+    return { kind: "collaboration_action", lead_id: item.lead_id, thread_id: item.thread_id,
+      company: item.company, due_at: item.due_at, category: item.category };
+  })).sort(function (a, b) {
+    return a.due_at.localeCompare(b.due_at) || a.company.localeCompare(b.company);
+  });
+  var urgentActionCount = activeActions.filter(function (item) {
+    return item.priority === "urgent" || item.status === "escalated";
+  }).length;
+  var todayActionCount = d.tasks.filter(function (item) {
+    return item.due_at.slice(0, 10) === d.today;
+  }).length + activeActions.filter(function (item) {
+    return item.due_at && item.due_at.slice(0, 10) === d.today;
+  }).length;
+  var todayMeetingCount = d.tasks.filter(function (item) {
+    return item.kind === "meeting" && item.due_at.slice(0, 10) === d.today;
+  }).length;
+  var overdueTaskCount = agenda.filter(isOverdue).length;
+  var overdueActionCount = activeActions.filter(isOverdue).length;
+  var criticalItems = agenda.map(function (item) { return { kind: "task", item: item }; }).concat(
+    activeActions.map(function (item) { return { kind: "collaboration", item: item }; }));
+  function criticalRank(entry) {
+    var item = entry.item, day = item.due_at ? item.due_at.slice(0, 10) : "";
+    var overdue = isOverdue(item);
+    if (entry.kind === "collaboration" && (item.priority === "urgent" || item.status === "escalated")) return 0;
+    if (overdue) return 1;
+    if (highIds.has(item.lead_id)) return 2;
+    if (item.priority === "high" || item.priority === "High") return 3;
+    if (day === d.today) return 4;
+    if (item.priority === "medium" || item.priority === "Medium") return 5;
+    return 6;
+  }
+  criticalItems.sort(function (a, b) {
+    return criticalRank(a) - criticalRank(b) ||
+      ((a.item.due_at || "9999").localeCompare(b.item.due_at || "9999")) ||
+      a.item.company.localeCompare(b.item.company);
+  });
   var recentKinds = [
     ["Messages", ["message", "announcement"]], ["Mentions", ["mention"]],
     ["Assignments", ["assignment", "task_assigned", "instruction"]],
     ["Customer updates", ["customer_update"]], ["Opportunity updates", ["opportunity_update", "lead_update"]]
   ];
-  function attentionList(title, leads) {
-    return el("details", {}, el("summary", {}, title + " (" + leads.length + ")"),
-      leads.length ? el("ul", {}, leads.map(function (lead) {
-        return el("li", {}, el("button", { type: "button", onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
-          " · " + money(lead.value));
-      })) : el("p", {}, "None."));
+  function pipelineInsight(title, rows, total, unavailableMessage) {
+    if (rows === null) return el("section", { class: "pipeline-insight" }, el("h4", {}, title + " (—)"),
+      el("p", { class: unavailableMessage && S.calendarError ? "error" : "muted" },
+        unavailableMessage || "Loading pipeline data..."),
+      unavailableMessage && S.calendarError ? el("button", { type: "button", onClick: loadCalendar }, "Retry calendar data") : null);
+    var count = total === undefined ? rows.length : total;
+    function row(lead) {
+      return el("li", {}, el("button", { type: "button", onClick: function () { return openMyDayLead(lead.id); } }, lead.company),
+        Number.isFinite(lead.value) ? " · " + money(lead.value) : null,
+        lead.opportunity_health ? " · " : null,
+        lead.opportunity_health ? opportunityHealthBadge(lead.opportunity_health) : null);
+    }
+    return el("section", { class: "pipeline-insight" }, el("h4", {}, title + " (" + count + ")"),
+      rows.length ? el("ul", { class: "pipeline-lead-list" }, rows.slice(0, 3).map(row)) : el("p", {}, "None."),
+      rows.length > 3 ? el("details", {}, el("summary", {}, "Show " + (rows.length - 3) + " more"),
+        el("ul", { class: "pipeline-lead-list" }, rows.slice(3).map(row))) : null,
+      count > rows.length ? el("p", { class: "muted" }, "Showing " + rows.length + " of " + count + " open leads.") : null);
   }
   var productivity = S.coaching ? el("div", {},
     el("p", {}, "Today's completion score: " + S.coaching.score + " / 100"),
@@ -3199,24 +3355,31 @@ function myDayView() {
   return el("div", { class: "my-day" },
     el("h2", {}, "My Day"),
     el("section", { class: "attention-strip", "aria-label": "My Day at a glance" },
-      el("div", { class: "attention-tile" }, el("strong", {}, agenda.length), el("span", {}, "Tasks due / overdue")),
-      el("div", { class: "attention-tile" }, el("strong", {}, groups[3][1].length), el("span", {}, "Meetings due")),
-      el("div", { class: "attention-tile" }, el("strong", {}, groups[0][1].length + groups[1][1].length), el("span", {}, "Follow-ups due")),
-      el("div", { class: "attention-tile" }, el("strong", {}, counts ? counts.approvals : "—"), el("span", {}, "Approvals")),
-      el("div", { class: "attention-tile" }, el("strong", {}, "—"), el("span", {}, "Customer replies not tracked")),
-      el("div", { class: "attention-tile" }, el("strong", {}, attention ? attention.high_value_at_risk.length : "—"), el("span", {}, "At risk among top 5"))),
-    el("section", { class: "card command-priorities", "aria-label": "What to do now" },
-      el("h3", {}, "What to do now"),
-      el("p", { class: "muted" }, "Task agenda: overdue work first, then high-value opportunities. Dates and scheduled times are UTC."),
-      d.collaboration_actions && d.collaboration_actions.items.length ?
-        el("div", {}, el("strong", {}, "Assigned action"), el("ul", { class: "collaboration-list collaboration-action-list" },
-          collaborationActionRow(d.collaboration_actions.items[0]))) : null,
-      agenda.length ? el("ol", { class: "command-agenda" }, agenda.slice(0, 3).map(function (task) {
-        return el("li", {}, el("span", { class: "tag" + (task.due_at.slice(0, 10) < d.today ? " late" : " today") },
-          task.due_at.slice(0, 10) < d.today ? "Overdue" : "Due today"),
-          " " + labels[task.kind] + " · " + dateText(task.due_at) + " · ",
-          el("button", { type: "button", onClick: function () { return openMyDayLead(task.lead_id); } }, task.company));
-      })) : el("p", {}, "No tasks due today or overdue.")),
+      el("div", { class: "attention-tile" }, el("strong", {}, todayActionCount), el("span", {}, "Today's actions")),
+      el("div", { class: "attention-tile" }, el("strong", {}, todayMeetingCount), el("span", {}, "Meetings")),
+      el("div", { class: "attention-tile" }, el("strong", {}, counts ? counts.approvals : collaborationEnabled ? "—" : "N/A"), el("span", {}, "Approvals")),
+      el("div", { class: "attention-tile" }, el("strong", {}, collaborationEnabled ? urgentActionCount : "N/A"), el("span", {}, "Urgent items")),
+      el("div", { class: "attention-tile" }, el("strong", {}, overdueTaskCount + overdueActionCount), el("span", {}, "Overdue items"))),
+    el("section", { class: "card command-priorities", "aria-label": "Today's actions" },
+      el("h3", {}, "Today's Actions"),
+      el("p", { class: "muted" }, "What to do now · up to five priorities. Overdue and urgent work comes first; dates and scheduled times are UTC."),
+      myDayAlertSummary = el("p", { class: "muted my-day-alert-summary", "aria-live": "polite" }, unreadAlertSummary()),
+      criticalItems.length ? el("ol", { class: "command-agenda critical-list", "aria-label": "Top five critical actions" },
+        criticalItems.slice(0, 5).map(function (entry) {
+          if (entry.kind === "collaboration") return el("li", { class: "critical-item critical-collaboration" },
+            collaborationActionRow(entry.item, false));
+          var task = entry.item, fields = taskRow(task), overdue = isOverdue(task);
+          return el("li", { class: "critical-item" },
+            el("div", { class: "critical-item-heading" },
+              el("span", { class: "tag" + (overdue ? " late" : task.priority === "High" ? " today" : "") },
+                overdue ? "Overdue" : task.priority),
+              el("strong", {}, labels[task.kind]),
+              el("button", { type: "button", onClick: function () { return openMyDayLead(task.lead_id); } }, task.company),
+              el("span", { class: "critical-due" }, dateText(task.due_at))),
+            fields[4]);
+        })) : el("p", {}, "No urgent, overdue, or due-today actions."),
+      d.collaboration_actions ? el("details", {}, el("summary", {}, "All assigned collaboration actions (" + d.collaboration_actions.total + ")"),
+        collaborationActionSection(d.collaboration_actions, "Your collaboration actions")) : null),
     collaborationEnabled ? el("section", { class: "card since-login", "aria-label": "Since last login" },
       el("h3", {}, "Since last login"),
       thread && thread.changesError ? el("p", { class: "error" }, "Changes could not be loaded: " + thread.changesError) :
@@ -3234,9 +3397,49 @@ function myDayView() {
       thread && thread.attentionError ? el("p", { class: "error" }, "Approvals could not be loaded: " + thread.attentionError) : null,
       thread && (thread.changesError || thread.attentionError) ?
         el("button", { type: "button", onClick: loadCollaborationAttention }, "Retry updates") : null) : null,
-    d.collaboration_actions ? el("details", {}, el("summary", {}, "All assigned collaboration actions (" + d.collaboration_actions.total + ")"),
-      collaborationActionSection(d.collaboration_actions, "Your collaboration actions")) : null,
-    el("section", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" }, el("h3", {}, "Today's Work"),
+    el("section", { class: "card pipeline-overview", "aria-label": "Pipeline at risk" },
+      el("h3", {}, "Pipeline At Risk"),
+      el("p", { class: "muted" }, "Rule-based opportunity health uses logged activity, follow-ups, stage history, close dates, scheduled tasks, and visible escalations."),
+      el("div", { class: "pipeline-overview-grid" },
+        pipelineInsight("Pipeline At Risk", attention ? attention.high_value_at_risk : [], undefined),
+        pipelineInsight("High Value Deals", d.high_value),
+        pipelineInsight("Missing Follow-Ups", missingFollowups,
+          S.calendar ? S.calendar.undated_total : null,
+          S.calendarError ? "Calendar data unavailable: " + S.calendarError : "Loading follow-up coverage..."),
+        pipelineInsight("Missing Close Dates", attention ? attention.missing_close : [])),
+      attention && attention.opportunity_health ?
+        opportunityHealthList("Opportunity health · top five requiring attention", attention.opportunity_health,
+          "Opportunity health requiring attention") : null,
+      attention ? el("details", { class: "pipeline-activity-details" }, el("summary", {}, "Activity aging · 7+ days (" +
+        attention.inactive.length + ") · 14+ days (" + attention.stale.length + ")"),
+        pipelineInsight("No recent activity · 7+ days", attention.inactive),
+        pipelineInsight("Stale opportunities · 14+ days", attention.stale)) : null),
+    el("section", { class: "card upcoming-agenda", "aria-label": "Upcoming agenda" },
+      el("h3", {}, "Upcoming Agenda"),
+      el("p", { class: "muted" }, "Scheduled meetings, calls and tasks in the next six UTC dates."),
+      upcomingAgenda.length ? el("ol", { class: "upcoming-agenda-list" }, upcomingAgenda.slice(0, 6).map(function (item) {
+        return el("li", {}, el("span", { class: "tag" }, item.kind === "collaboration_action" ?
+          collaborationType(item.category) : labels[item.kind] || item.kind),
+          el("span", {}, dateText(item.due_at)),
+          el("button", { type: "button", onClick: function () {
+            if (item.thread_id) { go("collaboration"); return openThread(item.thread_id); }
+            return openMyDayLead(item.lead_id);
+          } }, item.company));
+      }), upcomingAgenda.length > 6 ? el("details", {}, el("summary", {}, "View " + (upcomingAgenda.length - 6) + " more"),
+        el("ol", {}, upcomingAgenda.slice(6).map(function (item) { return el("li", {},
+          (item.kind === "collaboration_action" ? collaborationType(item.category) : labels[item.kind] || item.kind) +
+            " · " + dateText(item.due_at) + " · ",
+          el("button", { type: "button", onClick: function () {
+            if (item.thread_id) { go("collaboration"); return openThread(item.thread_id); }
+            return openMyDayLead(item.lead_id);
+          } }, item.company)); }))) : null) :
+        el("p", {}, "No meetings, calls or tasks scheduled in the next six UTC dates."),
+      agenda.length ? el("details", {}, el("summary", {}, "All due today and overdue tasks (" + agenda.length + ")"),
+        el("ol", {}, agenda.map(function (item) { return el("li", {},
+          dateText(item.due_at) + " · " + (labels[item.kind] || item.kind) + " · ",
+          el("button", { type: "button", onClick: function () { return openMyDayLead(item.lead_id); } }, item.company)); }))) : null),
+    el("details", { id: "my-day-tasks", class: "card", "aria-label": "Today's tasks" },
+      el("summary", {}, "All task groups (" + d.tasks.length + ")"),
       el("p", { class: "muted" }, "Call, email and WhatsApp open external applications; they do not log activity or send invitations."),
       groups.map(function (group) {
         return el("details", { open: group[1].length > 0 },
@@ -3252,31 +3455,7 @@ function myDayView() {
         el("button", { onClick: function () { S.myDaySearchOpen = !S.myDaySearchOpen; render(); } }, "Search Customer"),
         el("button", { onClick: function () { S.myDayProductSearchOpen = !S.myDayProductSearchOpen; render(); } }, "Search Product")),
       searchForm, productSearchForm),
-    el("section", { class: "card", "aria-label": "Productivity" }, el("h3", {}, "Productivity"), productivity),
-    el("section", { class: "card", "aria-label": "Attention center" }, el("h3", {}, "Attention Center"),
-      el("div", { class: "grid" },
-        el("div", { class: "metric" }, el("strong", {}, groups[0][1].length), el("span", {}, "Overdue follow-ups")),
-        el("div", { class: "metric" }, el("strong", {}, attention ? attention.inactive.length : groups[7][1].length), el("span", {}, "Leads without update or activity for 7 days")),
-        el("div", { class: "metric" }, el("strong", {}, groups[6][1].length), el("span", {}, "Upcoming closures")),
-        el("div", { class: "metric" }, el("strong", {}, d.high_value.length), el("span", {}, "Highest-value open opportunities"))),
-      attention ? el("div", {},
-        attentionList("Opportunities missing close date", attention.missing_close),
-        attentionList("Stale opportunities (14+ days)", attention.stale),
-        attentionList("High-value opportunities at risk", attention.high_value_at_risk)) : null,
-      d.high_value.length ? el("ul", {}, d.high_value.map(function (l) {
-        return el("li", {}, el("button", { onClick: function () { return openMyDayLead(l.id); } }, l.company), " " + money(l.value));
-      })) : null),
-    el("section", { class: "card", "aria-label": "Today's agenda" }, el("h3", {}, "Today's Agenda"),
-      el("p", { class: "muted" }, "Overdue work comes first, then high-value opportunities and action type; date-only work has no assumed time."),
-      agenda.length ? el("ol", {}, agenda.map(function (t) { return el("li", {},
-        dateText(t.due_at) + " · " + labels[t.kind] + " · ",
-        el("button", { type: "button", onClick: function () { return openMyDayLead(t.lead_id); } }, t.company)); })) :
-        el("p", {}, "No tasks due today.")),
-    el("section", { class: "card", "aria-label": "Upcoming priorities" }, el("h3", {}, "Upcoming Priorities"),
-      d.upcoming && d.upcoming.length ? el("ul", {}, d.upcoming.map(function (t) { return el("li", {},
-        dateText(t.due_at) + " · " + labels[t.kind] + " · ",
-        el("button", { type: "button", onClick: function () { return openMyDayLead(t.lead_id); } }, t.company)); })) :
-        el("p", {}, "No priorities due in the next six UTC dates.")));
+    el("section", { class: "card", "aria-label": "Productivity" }, el("h3", {}, "Productivity"), productivity));
 }
 
 function managerDashboardView() {
@@ -3389,8 +3568,8 @@ function managerDashboardView() {
         table(["Stage", "Current", "Value", "Tracked conversion"], d.funnel.map(function (row) {
           return [row.stage, String(row.count), money(row.value), row.conversion ? conversionText(row.conversion) : "n/a"];
         }), [1, 2, 3])),
-      el("section", { class: "card", "aria-label": "Pipeline health" }, el("h3", {}, "Pipeline health"),
-        el("p", {}, "Healthy: under 7 days; at risk: 7–under 14; critical: 14+ days since the latest update or logged activity."),
+      el("section", { class: "card", "aria-label": "Activity recency" }, el("h3", {}, "Activity recency"),
+        el("p", {}, "Activity recency only: under 7 days; at risk: 7–under 14; critical: 14+ days since the latest update or logged activity."),
         table(["Health", "Leads", "Value", "Share"], categoryRows(d.health, ["Healthy", "At risk", "Critical"]).map(function (row) {
           var total = d.health.reduce(function (sum, item) { return sum + item.count; }, 0);
           return row.concat(total ? Math.round(Number(row[1]) * 100 / total) + "%" : "n/a");
@@ -3400,6 +3579,21 @@ function managerDashboardView() {
         d.territories.length ? table(["Territory", "Pipeline", "Won", "Win rate"], d.territories.map(function (row) {
           return [row.name, money(row.pipeline), money(row.won), pct(row.win_rate)];
         }), [1, 2, 3]) : el("p", {}, "No team territories yet.")) : null),
+    d.opportunity_health ? el("section", { class: "card", "aria-label": "Rule-based opportunity health" },
+      el("h3", {}, "Opportunity Health"),
+      el("p", { class: "muted" }, d.opportunity_health.total + " active opportunities assessed · " +
+        d.opportunity_health.unassessed_count + " have at least one unassessed signal."),
+      el("div", { class: "grid" },
+        metric(String(d.opportunity_health.counts.Healthy), "Healthy"),
+        metric(String(d.opportunity_health.counts["Needs Attention"]), "Needs Attention"),
+        metric(String(d.opportunity_health.counts["At Risk"]), "At Risk"),
+        metric(String(d.opportunity_health.counts.Critical), "Critical")),
+      opportunityHealthList("Critical Opportunities", d.opportunity_health.critical_opportunities,
+        "Critical opportunities"),
+      opportunityHealthList("At Risk Opportunities", d.opportunity_health.at_risk_opportunities,
+        "At risk opportunities"),
+      opportunityHealthList("Recommended Next Actions", d.opportunity_health.recommended_next_actions,
+        "Recommended next actions")) : null,
     el("section", { class: "card", "aria-label": "Team performance" },
       el("h3", {}, "Team performance"),
       el("p", {}, "Won revenue and lead counts are all-time. Completed follow-ups are this month. Needs attention means at least one overdue follow-up."),
@@ -3455,11 +3649,12 @@ function refreshLeadList(page) {
 function leadsTable() {
   var list = filteredLeads();
   if (!list.length) return el("p", {}, "No leads match these filters.");
-  var columns = ["Company", "Contact", "Products", "Stage", "Owner"];
+  var columns = ["Company", "Contact", "Products", "Stage", "Health", "Owner"];
   if (S.config.territory_management_enabled) columns.push("Territory");
   columns.push("Value", "Expected close", "Next follow-up", "Quick actions");
   var leadTable = table(columns, list.map(function (l) {
-    var row = [l.company, l.contact, l.lines.map(function (x) { return x.product_name + " x" + x.qty; }).join(", "), l.stage, l.owner_name];
+    var row = [l.company, l.contact, l.lines.map(function (x) { return x.product_name + " x" + x.qty; }).join(", "),
+      l.stage, opportunityHealthCell(l.opportunity_health), l.owner_name];
     if (S.config.territory_management_enabled) row.push(l.territory_name || "-");
     var phone = (l.phone || "").replace(/[^0-9+]/g, "");
     var whatsapp = (l.phone || "").replace(/\D/g, "");
@@ -3471,7 +3666,7 @@ function leadsTable() {
           target: "_blank", rel: "noopener noreferrer" }, "WhatsApp") : null,
         el("button", { type: "button", onClick: function () { return openForm(l); } }, S.me.role === "viewer" ? "Open" : "Edit")));
     return row;
-  }), [S.config.territory_management_enabled ? 6 : 5], function (i) { openForm(list[i]); });
+  }), [S.config.territory_management_enabled ? 7 : 6], function (i) { openForm(list[i]); });
   leadTable.className += " lead-table";
   return leadTable;
 }
@@ -3566,7 +3761,8 @@ async function openForm(lead) {
       customer_record_id: lead.customer_record_id || "", customer_record_company: lead.customer_record_company || "",
       note: lead.note, lost_reason: lead.lost_reason,
       lines: lead.lines.map(function (x) { return { product_id: x.product_id, qty: x.qty, unit_price: x.unit_price }; }),
-      activities: []
+      activities: [],
+      opportunity_health: lead.opportunity_health || null
     };
     S.collaborationLead = null;
     S.view = "form"; render();
@@ -3575,6 +3771,7 @@ async function openForm(lead) {
       var d = await api("GET", "/api/leads/" + lead.id);
       if (S.form && S.form.id === lead.id) {
         S.form.activities = d.activities; S.form.collaboration_actions = d.collaboration_actions;
+        S.form.opportunity_health = d.opportunity_health;
         if (S.view === "form") render();
       }
     } catch (e) { S.err = "Lead details could not be loaded: " + e.message; render(); }
@@ -3593,6 +3790,7 @@ function readonlyLeadView() {
     el("p", {}, "Read-only lead details"),
     el("p", {}, "Contact: " + (lead.contact || "-") + " | Email: " + (lead.email || "-") + " | Phone: " + (lead.phone || "-")),
     el("p", {}, "Stage: " + lead.stage + " | Owner: " + lead.owner_name + " | Value: " + money(lead.value)),
+    opportunityHealthPanel(lead),
     el("p", {}, "Next action: ", dueTag(lead), " | Expected close: " + (lead.expected_close_date || "Not set")),
     lead.collaboration_actions ? collaborationActionSection(lead.collaboration_actions, "Your collaboration actions") : null,
     el("p", {}, lead.note || ""),
@@ -3666,6 +3864,7 @@ function activitiesNode() {
         await api("POST", "/api/leads/" + S.form.id + "/activities", { type: type.value, note: note.value });
         var d = await api("GET", "/api/leads/" + S.form.id);
         S.form.activities = d.activities;
+        S.form.opportunity_health = d.opportunity_health;
         actWrap.replaceChildren(activitiesNode());
       } catch (e) { alert(e.message); }
     }
@@ -3930,6 +4129,7 @@ function formView() {
     : null;
   var node = el("div", {},
     el("h2", {}, f.id ? "Edit lead" : "New lead"),
+    f.id ? opportunityHealthPanel(f) : null,
     f.id && f.collaboration_actions ? collaborationActionSection(f.collaboration_actions, "Your collaboration actions") : null,
     el("div", { class: "card" },
       el("div", { class: "grid" },

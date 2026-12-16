@@ -313,7 +313,7 @@ button.pipeline-lost { border-top: 3px solid #b42318; }
 .density-ultra th, .density-ultra td { padding-top: 2px; padding-bottom: 2px; }
 .density-ultra .my-day details summary { padding: 4px 0; }
 .density-ultra .grid { gap: 8px; }
-.attention-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+.attention-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
 .attention-tile { min-width: 0; padding: 8px 12px; border: 1px solid var(--workspace-border); border-radius: 8px; background: #f8faff; }
 .attention-tile strong { display: block; color: #173c80; font-size: 20px; line-height: 1.2; }
 .attention-tile span { color: #46566d; font-size: 12px; }
@@ -321,6 +321,41 @@ button.pipeline-lost { border-top: 3px solid #b42318; }
 .command-priorities .collaboration-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .command-agenda { margin: 8px 0 0; padding-left: 24px; }
 .command-agenda li { margin: 4px 0; }
+.critical-list { padding-left: 24px; }
+.critical-item { padding: 8px 0; border-top: 1px solid var(--workspace-border); }
+.critical-item-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.critical-due { color: #58677c; font-size: 12px; }
+.critical-item > .my-day-actions { margin-top: 6px; }
+.critical-collaboration > .collaboration-action-item { padding: 0; border: 0; }
+.critical-list button, .critical-list a { min-height: 36px; }
+.my-day-alert-summary { margin: 4px 0 8px; }
+.pipeline-overview-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.pipeline-insight { min-width: 0; padding: 8px; border: 1px solid var(--workspace-border); border-radius: 8px; background: #f8faff; }
+.pipeline-insight h4 { margin: 0 0 6px; font-size: 13px; }
+.pipeline-insight p { margin: 4px 0; font-size: 12px; }
+.opportunity-health-badge { display: inline-block; font-weight: 600; white-space: nowrap; }
+.health-healthy { background: #e8f5ec; color: #14532d; }
+.health-needs-attention { background: #fff3d6; color: #8a5a00; }
+.health-at-risk, .health-critical { background: #fde8e6; color: #b42318; }
+.opportunity-health-panel { border-left: 4px solid #1d4ed8; }
+.opportunity-health-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.opportunity-health-heading h3 { margin: 0; }
+.opportunity-health-panel > p { margin: 8px 0; }
+.opportunity-health-factors { margin: 8px 0; padding-left: 20px; }
+.opportunity-health-factors li { margin: 4px 0; }
+.opportunity-health-list > ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.opportunity-health-list > ul > li { border-top: 1px solid #e6e9ee; padding: 8px 0; }
+.opportunity-health-list p { margin: 4px 0; font-size: 13px; }
+.opportunity-health-list small { color: #5b6572; }
+.opportunity-health-recommendation { display: block; margin-top: 3px; font-size: 12px; }
+.opportunity-health-recommendation-reason { display: block; }
+.opportunity-health-cell { min-width: 180px; }
+.opportunity-health-cell small { display: block; margin-top: 4px; max-width: 260px; color: #5b6572; }
+.pipeline-lead-list { margin: 4px 0; padding-left: 18px; }
+.pipeline-lead-list li { margin: 4px 0; overflow-wrap: anywhere; }
+.upcoming-agenda-list { display: grid; gap: 4px; padding-left: 22px; }
+.upcoming-agenda-list li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: 8px; padding: 4px 0; }
+.upcoming-agenda-list button { justify-self: start; overflow-wrap: anywhere; }
 .change-counts { display: flex; flex-wrap: wrap; gap: 4px; }
 .status-waiting { background: #fff3d6; color: #704300; }
 .status-completed, .status-approved { background: #e5f6ea; color: #17613a; }
@@ -345,9 +380,15 @@ button.pipeline-lost { border-top: 3px solid #b42318; }
   .workspace-shell main { width: 100%; padding: 12px 12px calc(88px + env(safe-area-inset-bottom)); }
   .workspace-shell .my-day details summary { min-height: 44px; }
   .attention-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .command-dialog button, .command-dialog input { min-height: 44px; }
+  .pipeline-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .command-dialog button, .command-dialog input, .critical-list button, .critical-list a { min-height: 44px; }
 }
 @media (max-width: 600px) {
   .attention-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pipeline-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .upcoming-agenda-list li { grid-template-columns: auto minmax(0, 1fr); }
+  .upcoming-agenda-list li button { grid-column: 2; }
   .density-compact .table-wrap td, .density-ultra .table-wrap td { padding: 6px 0; }
+  .critical-item-heading { align-items: flex-start; }
+  .critical-due { flex-basis: 100%; padding-left: 2px; }
 }

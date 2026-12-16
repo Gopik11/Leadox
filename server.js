@@ -2575,6 +2575,7 @@ function listLeads(user, query) {
       "WHERE ll.lead_id IN (" + placeholders + ") ORDER BY ll.id"
     ).all(...ids).forEach(function (line) { byId[line.lead_id].lines.push(line); });
   }
+  attachOpportunityHealth(user, leads);
   return { items: leads, total: total, page: page, page_size: pageSize, pages: Math.ceil(total / pageSize) };
 }
 
@@ -2657,6 +2658,58 @@ function forecastRange(period) {
   };
 }
 
+function opportunityHealthSummary(user, candidates, limit) {
+  attachOpportunityHealth(user, candidates);
+  const counts = { Healthy: 0, "Needs Attention": 0, "At Risk": 0, Critical: 0 };
+  candidates.forEach(function (lead) { counts[lead.opportunity_health.status] += 1; });
+  const ranked = candidates.filter(function (lead) { return lead.opportunity_health.status !== "Healthy"; })
+    .sort(function (a, b) {
+      return a.opportunity_health.score - b.opportunity_health.score || b.value - a.value || a.id - b.id;
+    });
+  function summaryLead(lead) {
+      return {
+        id: lead.id,
+        company: lead.company,
+        owner_name: lead.owner_name,
+        stage: lead.stage,
+        value: lead.value,
+        expected_close_date: lead.expected_close_date,
+        opportunity_health: lead.opportunity_health
+      };
+  }
+  const priority = ranked.slice(0, limit).map(summaryLead);
+  return {
+    total: candidates.length,
+    counts: counts,
+    at_risk: priority,
+    critical_opportunities: ranked.filter(function (lead) { return lead.opportunity_health.status === "Critical"; })
+      .slice(0, limit).map(summaryLead),
+    at_risk_opportunities: ranked.filter(function (lead) { return lead.opportunity_health.status === "At Risk"; })
+      .slice(0, limit).map(summaryLead),
+    recommended_next_actions: priority,
+    unassessed_count: candidates.filter(function (lead) { return lead.opportunity_health.unassessed_factors.length > 0; }).length
+  };
+}
+
+function openOpportunityCandidates(user, from, to) {
+  const visibility = userScope(user, "l");
+  let where = " WHERE l.stage IN (" + OPEN_STAGE_SQL + ")";
+  const params = [];
+  if (from && to) {
+    where += " AND l.expected_close_date >= ? AND l.expected_close_date <= ?";
+    params.push(from, to);
+  }
+  if (visibility.sql) {
+    where += " AND " + visibility.sql;
+    params.push(...visibility.params);
+  }
+  return db.prepare(
+    "SELECT l.*, u.name AS owner_name, COALESCE(SUM(ll.qty * ll.unit_price), 0) AS value " +
+    "FROM leads l JOIN users u ON u.id=l.owner_id AND u.tenant_id=l.tenant_id " +
+    "LEFT JOIN lead_lines ll ON ll.lead_id=l.id" + where + " GROUP BY l.id ORDER BY value DESC,l.id"
+  ).all(...params);
+}
+
 function revenueForecast(user, period) {
   const range = forecastRange(period);
   const visibility = userScope(user, "l");
@@ -2700,6 +2753,7 @@ function revenueForecast(user, period) {
     "FROM leads l LEFT JOIN lead_lines ll ON ll.lead_id = l.id " +
     "WHERE l.stage IN (" + OPEN_STAGE_SQL + ") AND l.expected_close_date IS NULL" + scopeSql
   ).get(...visibility.params);
+  const opportunityHealth = opportunityHealthSummary(user, openOpportunityCandidates(user, range.from, range.to), 10);
   return {
     period: { type: range.period, from: range.from, to: range.to },
     totals: {
@@ -2713,7 +2767,8 @@ function revenueForecast(user, period) {
       undated_count: undated.count,
       undated_value: undated.value
     },
-    by_stage: byStage
+    by_stage: byStage,
+    opportunity_health: opportunityHealth
   };
 }
 
@@ -2852,10 +2907,12 @@ function managerDashboard(user) {
   stages.forEach(function (item, index) {
     item.conversion = index ? conversion(stages[index - 1].stage, item.stage) : null;
   });
+  const opportunityHealth = opportunityHealthSummary(user, openOpportunityCandidates(user), 10);
   return { today: today, tracking_started_at: tracking, tracked_leads: tracked, totals: totals, health: health, age: age,
     old_leads: oldLeads, followups: due, team: team, territories: territories, activity: activity,
     trends: { daily: trend("%Y-%m-%d", "-7 days"), weekly: trend("%Y-W%W", "-56 days"), monthly: trend("%Y-%m", "-6 months") },
     recent: recent, customers: customers, funnel: stages, whatsapp_enabled: featureEnabled(user.tenant_id, "WHATSAPP"),
+    opportunity_health: opportunityHealth,
     conversions: { lead_to_opportunity: conversion(null, "Qualified"), opportunity_to_proposal: conversion("Qualified", "Proposal"),
       proposal_to_won: conversion("Proposal", "Won") }, snapshots: snapshots };
 }
@@ -4180,6 +4237,183 @@ function activeCollaborationActions(user, leadId, from, to) {
   return { items: items, total: total, limit: 100 };
 }
 
+function attachOpportunityHealth(user, leads) {
+  const active = leads.filter(function (lead) { return OPEN_STAGES.includes(lead.stage); });
+  leads.forEach(function (lead) { lead.opportunity_health = null; });
+  if (!active.length) return leads;
+
+  const today = now().slice(0, 10);
+  const currentTime = Date.parse(now());
+  const todayTime = Date.parse(today + "T00:00:00.000Z");
+  const byId = new Map();
+  active.forEach(function (lead) {
+    byId.set(lead.id, {
+      lead: lead,
+      activity: null,
+      stageChanged: null,
+      events: [],
+      actions: []
+    });
+  });
+  const ids = active.map(function (lead) { return lead.id; });
+  const chunks = [];
+  for (let index = 0; index < ids.length; index += 300) chunks.push(ids.slice(index, index + 300));
+
+  chunks.forEach(function (chunk) {
+    const placeholders = chunk.map(function () { return "?"; }).join(",");
+    db.prepare(
+      "SELECT lead_id, MAX(created_at) AS latest FROM activities WHERE lead_id IN (" + placeholders + ") " +
+      "AND type <> 'assistant_draft' AND NOT (type = 'task' AND note LIKE 'My Day %') GROUP BY lead_id"
+    ).all(...chunk).forEach(function (row) { byId.get(row.lead_id).activity = row.latest; });
+    db.prepare(
+      "SELECT lead_id, MAX(created_at) AS latest FROM lead_stage_history WHERE lead_id IN (" + placeholders + ") GROUP BY lead_id"
+    ).all(...chunk).forEach(function (row) { byId.get(row.lead_id).stageChanged = row.latest; });
+    db.prepare(
+      "SELECT e.lead_id, e.kind, e.due_at FROM my_day_events e JOIN leads l ON l.id=e.lead_id " +
+      "WHERE l.tenant_id=? AND e.assigned_to=l.owner_id AND e.completed_at IS NULL AND e.cancelled_at IS NULL " +
+      "AND e.lead_id IN (" + placeholders + ")"
+    ).all(user.tenant_id, ...chunk).forEach(function (row) { byId.get(row.lead_id).events.push(row); });
+  });
+
+  const collaborationEnabled = featureEnabled(user.tenant_id, "COLLABORATION");
+  if (collaborationEnabled) {
+    const scoped = collaborationActionScope(user, null);
+    chunks.forEach(function (chunk) {
+      const placeholders = chunk.map(function () { return "?"; }).join(",");
+      db.prepare(
+        "SELECT l.id AS lead_id, a.category, a.due_at, a.status" + scoped.from +
+        " AND a.status IN (" + ACTIVE_ACTION_SQL + ") AND l.id IN (" + placeholders + ")"
+      ).all(...scoped.params, ...chunk).forEach(function (row) { byId.get(row.lead_id).actions.push(row); });
+    });
+  }
+
+  function daysSince(value) {
+    const timestamp = Date.parse(value);
+    if (!Number.isFinite(timestamp)) return null;
+    return Math.floor((todayTime - Date.parse(new Date(timestamp).toISOString().slice(0, 10) + "T00:00:00.000Z")) / 86400000);
+  }
+  function isOverdue(value) {
+    if (!value) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value < today;
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) && timestamp < currentTime;
+  }
+  function healthFor(record) {
+    const lead = record.lead;
+    const factors = [];
+    const unassessed = [];
+    let penalty = 0;
+    const recommendations = Object.create(null);
+    function add(code, label, points, reason, recommendation) {
+      factors.push({ code: code, label: label, points: points, reason: reason });
+      penalty += points;
+      recommendations[code] = { code: code, action: recommendation, reason: reason };
+    }
+
+    if (!lead.next_followup) {
+      add("missing_follow_up", "Missing Follow-Up", 10,
+        lead.followup_defer_reason ? "No follow-up date is set; deferral reason: " + lead.followup_defer_reason : "No follow-up date is set.",
+        "Create a follow-up and set its due date this week, or record a deferral reason.");
+    }
+    if (!lead.next_followup && !record.events.length && !record.actions.length) {
+      add("missing_next_action", "Missing Next Action", 10,
+        "No follow-up date or active scheduled task visible to this user is recorded.",
+        "Create a dated follow-up this week or schedule a task.");
+    }
+
+    const activityAge = record.activity ? daysSince(record.activity) : null;
+    if (!record.activity || activityAge >= 14) {
+      add("no_activity", "No Activity", 20,
+        record.activity ? "The latest logged activity was " + activityAge + " days ago." : "No activity is logged for this opportunity.",
+        "Schedule customer contact and record the outcome.");
+    }
+
+    if (lead.expected_close_date) {
+      const closeDays = daysSince(lead.expected_close_date + "T00:00:00.000Z");
+      if (closeDays !== null && closeDays <= 7) {
+        add("close_date_approaching", "Expected Close Date Approaching", 10,
+          closeDays < 0 ? "The expected close date passed " + Math.abs(closeDays) + " days ago." :
+            "The expected close date is " + closeDays + " days away.",
+          "Review the expected close date and agree the next close step.");
+      }
+    } else {
+      unassessed.push({ code: "close_date_approaching", reason: "No expected close date is set, so proximity cannot be assessed." });
+    }
+
+    const stageAge = record.stageChanged ? daysSince(record.stageChanged) : null;
+    if (stageAge === null) {
+      unassessed.push({ code: "stalled_stage", reason: "No recorded stage transition is available to establish stage age." });
+    } else if (stageAge >= 14) {
+      add("stalled_stage", "Stalled Stage", 15,
+        "The current stage has not changed in " + stageAge + " days.",
+        "Review stage progress; update the stage only when supported by recorded evidence.");
+    }
+
+    const overdueItems = [];
+    if (isOverdue(lead.next_followup)) overdueItems.push("follow-up");
+    record.events.forEach(function (event) {
+      if (isOverdue(event.due_at)) overdueItems.push("scheduled " + event.kind.replace(/_/g, " "));
+    });
+    record.actions.forEach(function (action) {
+      if (isOverdue(action.due_at)) overdueItems.push("collaboration action");
+    });
+    if (overdueItems.length) {
+      const points = Math.min(20, overdueItems.length * 10);
+      add("overdue_tasks", "Overdue Tasks", points,
+        overdueItems.length + " overdue item" + (overdueItems.length === 1 ? "" : "s") + ": " + overdueItems.join(", ") + ".",
+        "Complete or reschedule the overdue work.");
+    }
+
+    if (!collaborationEnabled) {
+      unassessed.push({ code: "manager_escalations", reason: "Collaboration is disabled, so manager escalations cannot be assessed." });
+    } else {
+      const escalated = record.actions.filter(function (action) {
+        return action.status === "escalated" || action.category === "escalation";
+      });
+      if (escalated.length) {
+        add("manager_escalations", "Manager Escalations", 25,
+          escalated.length + " active escalation" + (escalated.length === 1 ? "" : "s") + " is visible to this user.",
+          "Resolve the pending escalated action.");
+      }
+    }
+
+    const score = Math.max(0, 100 - penalty);
+    const status = score >= 91 ? "Healthy" : score >= 76 ? "Needs Attention" : score >= 51 ? "At Risk" : "Critical";
+    if (!lead.expected_close_date) {
+      recommendations.missing_close_date = {
+        code: "missing_close_date",
+        action: "Set the expected close date.",
+        reason: "No expected close date is recorded; set one using the current opportunity evidence."
+      };
+    }
+    const recommendationOrder = ["manager_escalations", "overdue_tasks", "missing_next_action", "missing_follow_up",
+      "missing_close_date", "no_activity", "close_date_approaching", "stalled_stage"];
+    const chosenRecommendation = recommendationOrder.map(function (code) { return recommendations[code]; })
+      .filter(Boolean)[0];
+    const recommendation = chosenRecommendation || {
+      code: "maintain_next_action",
+      action: unassessed.length ? "Maintain the recorded next action and review the unassessed signals." :
+        "Maintain the current follow-up and review progress at the next customer touchpoint.",
+      reason: unassessed.length ? "Some health signals cannot be assessed from available records." :
+        "No rule-based action is currently indicated."
+    };
+    return {
+      score: score,
+      status: status,
+      factors: factors,
+      recommended_next_action: recommendation.action,
+      recommended_action_code: recommendation.code,
+      recommended_action_reason: recommendation.reason,
+      unassessed_factors: unassessed,
+      score_basis: "100 minus the listed rule-based penalties; score is capped at 0.",
+      data_scope_note: "Activity means activity logged in LeadOx. Scheduled tasks are assigned to the opportunity owner; collaboration actions respect this user's existing access."
+    };
+  }
+
+  active.forEach(function (lead) { lead.opportunity_health = healthFor(byId.get(lead.id)); });
+  return leads;
+}
+
 app.get("/api/collaboration/actions", auth, h(function (req, res) {
   requireCollaboration(req.user);
   const leadId = req.query.lead_id === undefined ? null : positiveInt(req.query.lead_id, null, "Lead", Number.MAX_SAFE_INTEGER);
@@ -4455,11 +4689,12 @@ function myDayTasks(user, includeFuture) {
   const closeLimit = new Date(Date.parse(today + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
   const horizon = new Date(Date.parse(today + "T00:00:00Z") + 7 * 86400000).toISOString().slice(0, 10);
   const leads = db.prepare(
-    "SELECT l.id, l.company, l.phone, l.email, l.next_followup, l.expected_close_date, l.updated_at, " +
+    "SELECT l.id, l.company, l.phone, l.email, l.stage, l.next_followup, l.followup_defer_reason, l.expected_close_date, l.updated_at, " +
     "COALESCE((SELECT SUM(qty * unit_price) FROM lead_lines WHERE lead_id = l.id), 0) AS value, " +
     "(SELECT MAX(created_at) FROM activities WHERE lead_id = l.id AND type <> 'assistant_draft' AND NOT (type = 'task' AND note LIKE 'My Day %')) AS last_activity " +
     "FROM leads l WHERE l.tenant_id = ? AND l.owner_id = ? AND l.stage IN (" + OPEN_STAGE_SQL + ")"
   ).all(user.tenant_id, user.id);
+  attachOpportunityHealth(user, leads);
   const byId = new Map(leads.map(function (lead) { return [lead.id, lead]; }));
   const states = db.prepare(
     "SELECT r.* FROM my_day_reminders r JOIN leads l ON l.id = r.lead_id " +
@@ -4503,8 +4738,15 @@ function myDayTasks(user, includeFuture) {
   function inactiveFor(lead, days) {
     return currentTime - Date.parse(lastChange(lead)) >= days * 86400000;
   }
-  function summary(lead) { return { id: lead.id, company: lead.company, value: lead.value }; }
+  function summary(lead) {
+    return { id: lead.id, company: lead.company, value: lead.value, stage: lead.stage,
+      opportunity_health: lead.opportunity_health };
+  }
   const highValue = leads.slice().sort(function (a, b) { return b.value - a.value || a.id - b.id; }).slice(0, 5);
+  const healthOpportunities = leads.filter(function (lead) { return lead.opportunity_health.status !== "Healthy"; })
+    .sort(function (a, b) {
+      return a.opportunity_health.score - b.opportunity_health.score || b.value - a.value || a.id - b.id;
+    }).slice(0, 5);
   return { today: today, tasks: tasks, upcoming: upcoming,
     collaboration_actions: featureEnabled(user.tenant_id, "COLLABORATION") ? activeCollaborationActions(user, null) : null,
     high_value: highValue.map(summary),
@@ -4514,7 +4756,8 @@ function myDayTasks(user, includeFuture) {
       stale: leads.filter(function (lead) { return inactiveFor(lead, 14); }).map(summary),
       high_value_at_risk: highValue.filter(function (lead) {
         return lead.value > 0 && (inactiveFor(lead, 7) || (lead.next_followup && lead.next_followup < today));
-      }).map(summary)
+      }).map(summary),
+      opportunity_health: healthOpportunities.map(summary)
     },
     whatsapp_enabled: featureEnabled(user.tenant_id, "WHATSAPP") };
 }
@@ -4824,6 +5067,7 @@ app.get("/api/leads/duplicates", auth, h(function (req, res) {
 app.get("/api/leads/:id", auth, h(function (req, res) {
   const lead = fetchLeads(req.user, idParam(req))[0];
   if (!lead) throw new HttpError(404, "Lead not found");
+  attachOpportunityHealth(req.user, [lead]);
   lead.collaboration_actions = featureEnabled(req.user.tenant_id, "COLLABORATION") ? activeCollaborationActions(req.user, lead.id) : null;
   lead.activities = db.prepare(
     "SELECT a.id, a.type, a.note, a.created_at, COALESCE(u.name, 'System') AS user_name " +

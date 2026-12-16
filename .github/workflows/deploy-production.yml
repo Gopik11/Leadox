@@ -1,0 +1,158 @@
+name: Deploy production
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leadox-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test and deploy LeadOx
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DEPLOYMENT_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out release
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify Node.js runtime
+        run: |
+          node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 20 || (major === 20 && minor < 6)) process.exit(1);'
+          node --version
+          npm --version
+
+      - name: Install locked dependencies
+        id: dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        id: audit
+        run: npm audit --audit-level=critical
+
+      - name: Run test suite
+        id: tests
+        run: npm test
+
+      - name: Configure pinned SSH access
+        id: ssh-setup
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]]
+          (( VPS_PORT >= 1 && VPS_PORT <= 65535 ))
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$VPS_KNOWN_HOSTS"
+
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/leadox_deploy_key"
+          chmod 600 "$RUNNER_TEMP/leadox_deploy_key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/leadox_known_hosts"
+          chmod 600 "$RUNNER_TEMP/leadox_known_hosts"
+          ssh-keygen -y -f "$RUNNER_TEMP/leadox_deploy_key" >/dev/null
+
+          {
+            echo "VPS_HOST=$VPS_HOST"
+            echo "VPS_USER=$VPS_USER"
+            echo "VPS_PORT=$VPS_PORT"
+            echo "REMOTE_STAGE=/tmp/leadox-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage deployment scripts on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          ssh -i "$RUNNER_TEMP/leadox_deploy_key" \
+            -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/leadox_known_hosts" \
+            "$VPS_USER@$VPS_HOST" \
+            "umask 077; mkdir -m 700 -p '$REMOTE_STAGE'"
+          scp -i "$RUNNER_TEMP/leadox_deploy_key" \
+            -P "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/leadox_known_hosts" \
+            deploy/deploy-production.sh deploy/rollback-production.sh deploy/sqlite-maintenance.js \
+            "$VPS_USER@$VPS_HOST:$REMOTE_STAGE/"
+
+      - name: Deploy exact main commit
+        id: remote-deploy
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -euo pipefail
+          ssh -i "$RUNNER_TEMP/leadox_deploy_key" \
+            -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/leadox_known_hosts" \
+            "$VPS_USER@$VPS_HOST" \
+              "APP_DIR=/opt/leadox PM2_APP_NAME=leadox BACKUP_ROOT=/root/leadox-backups HEALTH_URL=https://app.leadox.cloud/api/health DEPLOYMENT_ID='$DEPLOYMENT_ID' bash '$REMOTE_STAGE/deploy-production.sh' '$GITHUB_SHA' '$REMOTE_STAGE/rollback-production.sh' '$REMOTE_STAGE/sqlite-maintenance.js'"
+
+      - name: Publish deployment report
+        if: always() && steps.ssh-setup.outcome == 'success'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          set -u
+          report="$RUNNER_TEMP/leadox-deployment-report.json"
+          if ssh -i "$RUNNER_TEMP/leadox_deploy_key" \
+            -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/leadox_known_hosts" \
+            "$VPS_USER@$VPS_HOST" \
+            "test -f /root/leadox-backups/reports/$DEPLOYMENT_ID.json && cat /root/leadox-backups/reports/$DEPLOYMENT_ID.json" \
+            > "$report"; then
+            {
+              echo "### VPS deployment report"
+              echo '```json'
+              cat "$report"
+              echo
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No VPS deployment report was available. Review the deploy step and VPS report directory." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ssh -i "$RUNNER_TEMP/leadox_deploy_key" \
+            -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/leadox_known_hosts" \
+            "$VPS_USER@$VPS_HOST" \
+            "case '$REMOTE_STAGE' in /tmp/leadox-deploy-[0-9]*-[0-9]*) rm -f -- '$REMOTE_STAGE/deploy-production.sh' '$REMOTE_STAGE/rollback-production.sh' '$REMOTE_STAGE/sqlite-maintenance.js'; rmdir -- '$REMOTE_STAGE' 2>/dev/null || true ;; *) echo 'Refusing unexpected temporary path' >&2; exit 1 ;; esac" \
+            || echo "Temporary deployment scripts could not be removed; review VPS cleanup."
+
+      - name: Summarize pre-deployment checks
+        if: always()
+        run: |
+          {
+            echo "### CI/CD run"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Trigger: push to \`main\`"
+            echo "- Dependencies: \`${{ steps.dependencies.outcome || 'not started' }}\`"
+            echo "- Dependency audit: \`${{ steps.audit.outcome || 'not started' }}\`"
+            echo "- Tests: \`${{ steps.tests.outcome || 'not started' }}\`"
+            echo "- Deployment: \`${{ steps.remote-deploy.outcome || 'not started' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

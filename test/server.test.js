@@ -410,6 +410,8 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   const negotiationList = await json(await request("/api/leads?stage=Negotiation&page=1&page_size=100", "GET", undefined, cookie));
   assert.equal(negotiationList.total, 1);
   assert.equal(negotiationList.items[0].id, negotiationLead.id);
+  assert.ok(negotiationList.items[0].opportunity_health.factors.some(function (factor) { return factor.code === "missing_follow_up"; }));
+  assert.ok(negotiationList.items[0].opportunity_health.recommended_next_action);
   const openLeads = await json(await request("/api/leads?open_only=true&page=1&page_size=100", "GET", undefined, cookie));
   assert.ok(openLeads.items.some(function (lead) { return lead.id === negotiationLead.id; }));
 
@@ -425,6 +427,8 @@ test("validates inputs, paginates results, and keeps dashboard/report aggregates
   assert.equal(forecast.totals.won_revenue, 100);
   assert.equal(forecast.totals.undated_count, 4);
   assert.equal(forecast.by_stage.filter(function (item) { return item.stage === "Negotiation"; })[0].probability, 80);
+  assert.equal(forecast.opportunity_health.total, 1);
+  assert.equal(forecast.opportunity_health.at_risk[0].id, negotiationLead.id);
   assert.equal((await request("/api/forecast?period=year", "GET", undefined, cookie)).status, 400);
   const quarterForecast = await json(await request("/api/forecast?period=quarter", "GET", undefined, cookie));
   assert.equal(quarterForecast.period.type, "quarter");
@@ -1594,8 +1598,83 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
   assert.equal(dashboard.conversions.proposal_to_won.percent, 0);
   assert.equal(dashboard.team.length, 1);
   assert.equal(dashboard.team[0].name, "Dashboard Sales");
+  assert.equal(dashboard.opportunity_health.total, 1);
+  assert.equal(dashboard.opportunity_health.at_risk[0].id, lead.id);
+  assert.equal(dashboard.opportunity_health.at_risk[0].opportunity_health.score, 80);
+  assert.equal(dashboard.opportunity_health.at_risk[0].opportunity_health.status, "Needs Attention");
   assert.ok(!JSON.stringify(dashboard).includes("Other Team Private Lead"));
   assert.ok(!JSON.stringify(dashboard).includes("Northwind Dashboard Private"));
+  const healthLeadResponse = await request("/api/leads", "POST", {
+    company: "Explainable health test",
+    next_followup: new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10),
+    lines: [{ product_id: product.id, qty: 1, unit_price: 100 }]
+  }, salesCookie);
+  assert.equal(healthLeadResponse.status, 201, await healthLeadResponse.clone().text());
+  const healthLead = await json(healthLeadResponse);
+  const healthDb = new Database(dbPath);
+  try {
+    const healthy = (await json(await request("/api/leads/" + healthLead.id, "GET", undefined, salesCookie))).opportunity_health;
+    assert.equal(healthy.score, 100);
+    assert.equal(healthy.status, "Healthy");
+    assert.equal(healthy.recommended_action_code, "missing_close_date");
+    assert.equal(healthy.recommended_next_action, "Set the expected close date.");
+    const closeSoon = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+    healthDb.prepare("UPDATE leads SET expected_close_date=? WHERE id=?").run(closeSoon, healthLead.id);
+    const closeHealth = (await json(await request("/api/leads/" + healthLead.id, "GET", undefined, salesCookie))).opportunity_health;
+    assert.equal(closeHealth.score, 90);
+    assert.equal(closeHealth.status, "Needs Attention");
+    assert.deepEqual(closeHealth.factors.map(function (factor) { return factor.code; }), ["close_date_approaching"]);
+    const old = new Date(Date.now() - 15 * 86400000).toISOString();
+    const nonApproachingClose = new Date(Date.now() - 20 * 86400000).toISOString().slice(0, 10);
+    healthDb.prepare("UPDATE leads SET expected_close_date=? WHERE id=?").run(nonApproachingClose, healthLead.id);
+    healthDb.prepare("UPDATE activities SET created_at=? WHERE lead_id=?").run(old, healthLead.id);
+    const noActivity = (await json(await request("/api/leads/" + healthLead.id, "GET", undefined, salesCookie))).opportunity_health;
+    assert.equal(noActivity.score, 80);
+    assert.deepEqual(noActivity.factors.map(function (factor) { return factor.code; }), ["no_activity"]);
+    assert.equal(noActivity.recommended_action_code, "no_activity");
+    assert.equal(noActivity.recommended_next_action, "Schedule customer contact and record the outcome.");
+    healthDb.prepare("UPDATE leads SET next_followup=NULL,followup_defer_reason=?,expected_close_date=?,updated_at=? WHERE id=?")
+      .run("Customer requested a delay", yesterday, old, healthLead.id);
+    healthDb.prepare("UPDATE lead_stage_history SET created_at=? WHERE lead_id=?").run(old, healthLead.id);
+    healthDb.prepare(
+      "INSERT INTO my_day_events (lead_id,assigned_to,kind,due_at,created_at,created_by) VALUES (?,?, 'call', ?, ?, ?)"
+    ).run(healthLead.id, sales.id, yesterday, old, sales.id);
+    const health = (await json(await request("/api/leads/" + healthLead.id, "GET", undefined, salesCookie))).opportunity_health;
+    assert.equal(health.score, 35);
+    assert.equal(health.status, "Critical");
+    assert.deepEqual(health.factors.map(function (factor) { return factor.code; }),
+      ["missing_follow_up", "no_activity", "close_date_approaching", "stalled_stage", "overdue_tasks"]);
+    assert.equal(health.factors.find(function (factor) { return factor.code === "missing_follow_up"; }).points, 10);
+    assert.equal(health.factors.find(function (factor) { return factor.code === "overdue_tasks"; }).points, 10);
+    assert.equal(health.recommended_action_code, "overdue_tasks");
+    assert.equal(health.recommended_next_action, "Complete or reschedule the overdue work.");
+    const managerHealth = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+    assert.ok(managerHealth.opportunity_health.at_risk.some(function (item) {
+      return item.id === healthLead.id && item.opportunity_health.score === 35;
+    }));
+    assert.equal(managerHealth.opportunity_health.critical_opportunities[0].id, healthLead.id);
+    assert.ok(managerHealth.opportunity_health.recommended_next_actions.some(function (item) {
+      return item.id === healthLead.id && item.opportunity_health.recommended_action_code === "overdue_tasks";
+    }));
+    assert.ok(!JSON.stringify(managerHealth.opportunity_health).includes("Other Team Private Lead"));
+    healthDb.prepare("DELETE FROM lead_stage_history WHERE lead_id=?").run(healthLead.id);
+    healthDb.prepare("UPDATE leads SET expected_close_date=NULL WHERE id=?").run(healthLead.id);
+    const incompleteEvidence = (await json(await request("/api/leads/" + healthLead.id, "GET", undefined, salesCookie))).opportunity_health;
+    assert.equal(incompleteEvidence.score, 60);
+    assert.ok(incompleteEvidence.unassessed_factors.some(function (factor) { return factor.code === "stalled_stage"; }));
+    assert.ok(incompleteEvidence.unassessed_factors.some(function (factor) { return factor.code === "close_date_approaching"; }));
+    assert.ok(!incompleteEvidence.factors.some(function (factor) { return factor.code === "stalled_stage" || factor.code === "close_date_approaching"; }));
+    assert.equal(incompleteEvidence.status, "At Risk");
+    const managerAtRisk = await json(await request("/api/manager/dashboard", "GET", undefined, managerCookie));
+    assert.ok(managerAtRisk.opportunity_health.at_risk_opportunities.some(function (item) {
+      return item.id === healthLead.id && item.opportunity_health.score === 60;
+    }));
+    const myDayHealth = await json(await request("/api/my-day", "GET", undefined, salesCookie));
+    assert.equal(myDayHealth.attention.opportunity_health.find(function (item) { return item.id === healthLead.id; }).opportunity_health.score, 60);
+  } finally {
+    healthDb.prepare("DELETE FROM leads WHERE id=?").run(healthLead.id);
+    healthDb.close();
+  }
   const managerAlerts = await json(await request("/api/notifications", "GET", undefined, managerCookie));
   const closeAlert = managerAlerts.items.find(function (item) { return item.kind === "manager_closing" && item.lead_id === lead.id; });
   assert.ok(closeAlert);
@@ -2063,6 +2142,10 @@ test("manager command center tracks team-scoped activity, conversions, follow-up
     .some(function (item) { return item.collaboration_message_id === approvalId; }));
   const alertsBeforeEscalation = (await json(await request("/api/collaboration/thread-notifications", "GET", undefined, managerCookie))).unread_count;
   assert.equal((await request(approvalUrl, "PATCH", { status: "escalated" }, salesCookie)).status, 200);
+  const escalationHealth = (await json(await request("/api/leads/" + collaborationLead.id, "GET", undefined, salesCookie))).opportunity_health;
+  assert.equal(escalationHealth.factors.find(function (factor) { return factor.code === "manager_escalations"; }).points, 25);
+  assert.equal(escalationHealth.recommended_action_code, "manager_escalations");
+  assert.equal(escalationHealth.recommended_next_action, "Resolve the pending escalated action.");
   assert.equal((await json(await request("/api/collaboration/thread-notifications", "GET", undefined, managerCookie))).unread_count, alertsBeforeEscalation);
   assert.equal((await request(threadUrl + "/remove-member", "POST", { user_id: sales.id }, managerCookie)).status, 200);
   assert.ok(!(await json(await request("/api/my-day", "GET", undefined, salesCookie))).collaboration_actions.items
